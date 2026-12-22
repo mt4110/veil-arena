@@ -1,0 +1,9 @@
+# OSV-Scanner configuration.
+# Only advisories that cannot be resolved by updating dependencies belong here.
+# Every entry must include a concrete reason and an effectiveUntil review date.
+#
+# Example:
+# [[IgnoredVulns]]
+# id = "RUSTSEC-YYYY-NNNN"
+# effectiveUntil = 2027-03-31
+# reason = "Explain why an update is currently impossible and how it is mitigated."

@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Run osv-scanner against both Rust lockfiles before allowing a commit.
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+if ! command -v osv-scanner >/dev/null 2>&1; then
+  echo "pre-commit: osv-scanner is not installed; install it to run vulnerability checks." >&2
+  exit 1
+fi
+
+config_args=""
+if [ -f osv-scanner.toml ]; then
+  config_args="--config osv-scanner.toml"
+fi
+
+# shellcheck disable=SC2086
+osv-scanner scan source $config_args \
+  --lockfile Cargo.lock \
+  --lockfile tools/vm-controller/Cargo.lock
