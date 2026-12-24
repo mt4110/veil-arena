@@ -298,8 +298,8 @@ impl LedgerEntry {
 pub enum SignerBackend {
     LocalSeed(SigningKey),
     /// Executes an external signer command passing hex-encoded signing bytes on
-    /// stdin and reading a single line containing `PUBLIC_KEY_HEX SIGNATURE_HEX`
-    /// (or just `SIGNATURE_HEX` when `public_key_hex` is supplied) on stdout.
+    /// stdin and reading a single line containing the 128-hex Ed25519 signature
+    /// (`SIGNATURE_HEX`) on stdout, paired with the caller-pinned `public_key_hex`.
     ExternalCommand {
         program: PathBuf,
         args: Vec<String>,

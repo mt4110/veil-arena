@@ -337,12 +337,11 @@ fn workflow(launcher: &Path, mode: &str, root: &Path) -> io::Result<i32> {
     Ok(final_code)
 }
 
-fn diagnose(python: &Path, script: &Path, root: &Path) -> io::Result<()> {
+fn diagnose(program: &Path, subcommand: &Path, root: &Path) -> io::Result<()> {
     // workflow() has already waited for the launcher and saved its summary.
     // This reader must never participate in VM cleanup or change the verdict.
-    let mut child = Command::new(python)
-        .arg("-B")
-        .arg(script)
+    let mut child = Command::new(program)
+        .arg(subcommand)
         .arg(root)
         .stdin(Stdio::null())
         .spawn()?;
@@ -380,7 +379,7 @@ fn main() {
         )
     {
         eprintln!(
-            "usage: prepared-launcher daily|acceptance|watchdog-daily|watchdog-acceptance NEW_OUTPUT_DIRECTORY [--diagnose PYTHON SCRIPT]"
+            "usage: prepared-launcher daily|acceptance|watchdog-daily|watchdog-acceptance NEW_OUTPUT_DIRECTORY [--diagnose PROGRAM SUBCOMMAND]"
         );
         std::process::exit(2);
     }

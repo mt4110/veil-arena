@@ -3,4 +3,5 @@
 set -euo pipefail
 arena_root="$(cd "$(dirname "$0")/.." && pwd -P)"
 exec nix --offline --extra-experimental-features 'nix-command flakes' develop "$arena_root" \
-  --no-update-lock-file --command python3 -B "$arena_root/scripts/blackhole_workflow.py" "$@"
+  --no-update-lock-file --command cargo run --offline --locked --manifest-path "$arena_root/Cargo.toml" \
+  --bin veil-arena-ops -- blackhole-workflow "$@"

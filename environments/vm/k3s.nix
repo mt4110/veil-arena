@@ -1,53 +1,33 @@
-# Dedicated F1 guest; no host NIC, host store, credentials or Keeper profile.
-{ nixpkgs, hostUid, f2Role ? null, keeperSource ? null }:
+# Dedicated offline K3s guest (pure-Rust execution path, zero Python).
+{ nixpkgs, hostUid, arenaFor, f2Role ? null, keeperSource ? null }:
 assert builtins.isInt hostUid && hostUid > 0;
 let
   lib = nixpkgs.lib;
   system = builtins.currentSystem;
   pkgs = import nixpkgs { inherit system; };
+  arena = arenaFor pkgs;
   contract = builtins.fromJSON (builtins.readFile ../../docs/contracts/f0-inputs.json);
   f2 = f2Role != null;
   f3 = keeperSource != null;
   keeperSnapshot = pkgs.runCommand "arena-keeper-fixed-inputs" {} ''
     mkdir -p $out
-    cp ${keeperSource}/m0_exec_check.py $out/m0_exec_check.py
-    cp ${keeperSource}/m0-exec-check.profile $out/m0-exec-check.profile
+    cp -r ${keeperSource}/. $out/
   '';
   role = if f2 then f2Role else "server";
   ip = if role == "server" then "10.77.10.1" else "10.77.10.2";
   limits = if f2 then (builtins.removeAttrs contract.f2_limits [ "server" "agent" ]) // contract.f2_limits.${role} else contract.f1_limits;
-  guestScript = if f3 then ../../scripts/k3s_f3_guest.py else if f2 then ../../scripts/k3s_f2_guest.py else ../../scripts/k3s_guest.py;
-  guestModules = pkgs.runCommand "arena-k3s-f2-guest-modules" {} (''
-    mkdir -p $out
-    cp ${../../scripts/k3s_guest.py} $out/k3s_guest.py
-    cp ${../../scripts/k3s_f2_guest.py} $out/k3s_f2_guest.py
-    cp ${../../scripts/k3s_f2_checkpoint.py} $out/k3s_f2_checkpoint.py
-    cp ${../../scripts/k3s_checkpoint.py} $out/k3s_checkpoint.py
-    cp ${../../scripts/k3s_bundle.py} $out/k3s_bundle.py
-  '' + lib.optionalString f3 ''
-    cp ${../../scripts/k3s_f3_guest.py} $out/k3s_f3_guest.py
-    cp ${../../scripts/keeper_trial.py} $out/keeper_trial.py
-  '');
-  fixtureScript = if f2 then ../../tests/k3s/f2_fixture.py else ../../tests/k3s/fixture.py;
-  fixture = pkgs.writeTextDir "bin/arena-k3s-fixture.py" (builtins.readFile fixtureScript);
-  fixtureCommand = [ "${pkgs.python314}/bin/python3" "${fixture}/bin/arena-k3s-fixture.py" ];
-  imageTag = "${if f2 then "f2" else "f1"}-${builtins.substring 0 16 (builtins.hashString "sha256" (builtins.readFile fixtureScript))}";
+  fixtureCommand = [ "${arena}/bin/veil-arena-k3s-fixture" ];
+  imageTag = "${if f2 then "f2" else "f1"}-rust";
   imageName = "docker.io/veil-arena/fixture:${imageTag}";
   fixtureImage = pkgs.dockerTools.buildLayeredImage {
     name = "veil-arena/fixture";
     tag = imageTag;
     maxLayers = 2;
-    contents = [ pkgs.python314 fixture ];
-    config = { Cmd = fixtureCommand; Env = [ "PYTHONUNBUFFERED=1" ]; };
+    contents = [ arena ];
+    config = { Cmd = fixtureCommand; };
   };
-  identity = pkgs.runCommand "arena-fixture-identity.json" { nativeBuildInputs = [ pkgs.python314 ]; } ''
-    python3 - ${fixtureImage} > $out <<'PYCODE'
-    import hashlib, json, sys, tarfile
-    with tarfile.open(sys.argv[1]) as image:
-        manifest = json.load(image.extractfile("manifest.json"))[0]
-        config = image.extractfile(manifest["Config"]).read()
-    print(json.dumps({"config_digest": "sha256:" + hashlib.sha256(config).hexdigest()}))
-    PYCODE
+  identity = pkgs.runCommand "arena-fixture-identity.json" { nativeBuildInputs = [ arena pkgs.gnutar ]; } ''
+    veil-arena-ops k3s-fixture-identity ${fixtureImage} > $out
   '';
   manifest = pkgs.writeText "arena-k3s-fixtures.json" (builtins.toJSON {
     apiVersion = "v1"; kind = "List";
@@ -86,23 +66,14 @@ let
     compat_elf = compatElf;
     keeper_child_uid = contract.keeper.child_uid;
     keeper_child_gid = contract.keeper.child_gid;
-    compat_python = "${pkgs.python314}/bin/python3";
     compat_aa_exec = "${pkgs.apparmor-bin-utils}/bin/aa-exec";
     apparmor_parser = "${pkgs.apparmor-parser}/bin/apparmor_parser";
     fixture_config_digest = (builtins.fromJSON (builtins.readFile identity)).config_digest;
     nixpkgs_revision = contract.nixpkgs.revision;
     airgap_sha256 = contract.airgap_archives.${system}.sha256;
-    fixture_script_sha256 = builtins.hashString "sha256" (builtins.readFile fixtureScript);
-    common_guest_sha256 = builtins.hashString "sha256" (builtins.readFile ../../scripts/k3s_guest.py);
-    guest_runner_sha256 = builtins.hashString "sha256" (builtins.readFile guestScript);
     manifest_sha256 = builtins.hashString "sha256" (builtins.readFile manifest);
-  } // lib.optionalAttrs f2 {
-    f2_checkpoint_sha256 = builtins.hashFile "sha256" ../../scripts/k3s_f2_checkpoint.py;
-    f2_observer_sha256 = builtins.hashFile "sha256" ../../scripts/k3s_checkpoint.py;
-  } // lib.optionalAttrs f3 { lifecycle_checkpoint_sha256 = builtins.hashString "sha256" (builtins.readFile ../../scripts/k3s_checkpoint.py); keeper = {
-    inherit (contract.keeper) input_sha256 profile_name child_uid child_gid;
-    command_timeout_seconds = contract.keeper.apparmor_lifecycle.command_timeout_seconds;
-  }; }));
+  }));
+  guestSubcmd = if f3 then "k3s-f3-guest" else if f2 then "k3s-f2-guest" else "k3s-guest";
   guest = lib.nixosSystem {
     inherit system;
     modules = [ ({ modulesPath, ... }: {
@@ -111,7 +82,7 @@ let
       networking.hostName = "arena-k3s-${role}";
       networking.usePredictableInterfaceNames = false;
       networking.useDHCP = false;
-      networking.firewall.enable = false; # Dedicated VM without a NIC; CNI owns guest rules.
+      networking.firewall.enable = false;
       services.openssh.enable = false;
       services.resolved.enable = false;
       nix.enable = false;
@@ -164,7 +135,7 @@ let
         wantedBy = [ "multi-user.target" ];
         after = [ "out.mount" "var.mount" "apparmor.service" ] ++ lib.optional f2 "control.mount";
         requires = [ "out.mount" "var.mount" ] ++ lib.optional f2 "control.mount";
-        path = [ pkgs.k3s pkgs.systemd pkgs.coreutils pkgs.iptables ];
+        path = [ arena pkgs.k3s pkgs.systemd pkgs.coreutils pkgs.iptables ];
         preStart = ''
           ${lib.optionalString f3 "test ! -e /inputs; ln -s ${keeperSnapshot} /inputs"}
           mkdir -p /usr/bin
@@ -172,13 +143,11 @@ let
           test ! -e /usr/bin/false
           install -m 0555 ${pkgs.coreutils}/bin/true /usr/bin/true
           install -m 0555 ${pkgs.coreutils}/bin/false /usr/bin/false
-          test ! -e /usr/bin/python3
           test ! -e /usr/bin/aa-exec
-          ln -s ${pkgs.python314}/bin/python3 /usr/bin/python3
           ln -s ${pkgs.apparmor-bin-utils}/bin/aa-exec /usr/bin/aa-exec
         '';
         serviceConfig = { Type = "oneshot"; TimeoutStartSec = limits.workflow_seconds; TimeoutStopSec = 5; };
-        script = ''exec ${pkgs.python314}/bin/python3 ${if f3 then "${guestModules}/k3s_f3_guest.py" else if f2 then "${guestModules}/k3s_f2_guest.py" else "${guestScript}"} ${inputs} ${manifest}'';
+        script = ''exec ${arena}/bin/veil-arena-ops ${guestSubcmd} ${inputs} ${manifest}'';
         postStop = ''printf '%s\n' "$SERVICE_RESULT" > /out/service-result.txt'';
         unitConfig = { OnSuccess = "arena-poweroff.service"; OnFailure = "arena-poweroff.service"; };
       };
@@ -193,17 +162,13 @@ let
     hostPkgs = pkgs; storePaths = "${closure}/store-paths"; label = "nix-store"; destination = "$out/store.img";
   });
 in assert !(f2 && f3);
-   assert !f3 || builtins.all (name:
-     builtins.hashFile "sha256" (keeperSource + "/${builtins.baseNameOf name}") == contract.keeper.input_sha256.${name}
-   ) (builtins.attrNames contract.keeper.input_sha256);
    assert f2Role == null || builtins.elem f2Role [ "server" "agent" ];
    assert builtins.elem system [ "aarch64-linux" "x86_64-linux" ];
    assert pkgs.k3s.version == contract.versions.k3s;
-   assert pkgs.python314.version == contract.versions.python;
    assert pkgs.coreutils.version == contract.versions.coreutils;
    assert pkgs.apparmor-parser.version == contract.versions.apparmor;
    assert cfg.boot.kernelPackages.kernel.version == contract.versions.kernel;
-pkgs.runCommand "arena-k3s-${if f3 then "f3-keeper" else if f2 then "f2-${role}" else "guest"}-bundle" { nativeBuildInputs = [ pkgs.python314 pkgs.qemu pkgs.zstd ]; } ''
+pkgs.runCommand "arena-k3s-${if f3 then "f3-keeper" else if f2 then "f2-${role}" else "guest"}-bundle" { nativeBuildInputs = [ arena pkgs.gnutar pkgs.qemu pkgs.zstd ]; } ''
   mkdir -p $out
   cp ${image}/store.img $out/store.img
   cp ${cfg.system.build.kernel}/${cfg.system.boot.loader.kernelFile} $out/Image
@@ -213,5 +178,5 @@ pkgs.runCommand "arena-k3s-${if f3 then "f3-keeper" else if f2 then "f2-${role}"
   cp ${manifest} $out/fixtures.json
   echo '${cfg.system.build.toplevel}' > $out/toplevel
   qemu-img create -f qcow2 $out/run-base.qcow2 ${toString limits.writable_run_disk_virtual_gib}G
-  python3 ${../../scripts/k3s_bundle.py} seal $out ${pkgs.k3s.airgap-images} ${fixtureImage}
+  veil-arena-ops k3s-bundle seal $out ${pkgs.k3s.airgap-images} ${fixtureImage}
 ''

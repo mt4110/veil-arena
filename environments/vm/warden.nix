@@ -1,10 +1,11 @@
 # Dedicated offline Warden guest. Existing Warden scope guards remain unchanged.
-{ nixpkgs, hostUid, wardenInputs, guestSystem ? "aarch64-linux" }:
+{ nixpkgs, hostUid, arenaFor, wardenInputs, guestSystem ? "aarch64-linux" }:
 assert builtins.isInt hostUid && hostUid > 0;
 assert guestSystem == "aarch64-linux";
 let
   pkgs = import nixpkgs { system = guestSystem; };
   lib = nixpkgs.lib;
+  arena = arenaFor pkgs;
   inputs = builtins.path { path = wardenInputs; name = "arena-warden-inputs"; };
   # The owned cached CLI uses the older Warden Nix libc. Rebase only its ELF
   # loader/libraries in a new derivation; retain original bytes and both hashes.
@@ -38,20 +39,19 @@ let
         options = lib.mkForce [ "trans=virtio" "version=9p2000.L" "msize=1048576" "rw" "x-systemd.requires=modprobe@9pnet_virtio.service" ]; };
       systemd.slices.warden = { description = "Arena Warden test parent"; };
       systemd.slices.warden-test = { description = "Arena Warden synthetic clients only"; };
-      environment.systemPackages = [ pkgs.python314 pkgs.bpftools pkgs.iproute2 pkgs.coreutils ];
+      environment.systemPackages = [ arena pkgs.bpftools pkgs.iproute2 pkgs.coreutils ];
       systemd.services.arena-warden = {
         wantedBy = [ "multi-user.target" ];
         after = [ "out.mount" "warden-test.slice" ];
         requires = [ "out.mount" "warden-test.slice" ];
-        path = [ pkgs.python314 pkgs.bpftools pkgs.systemd pkgs.coreutils pkgs.iproute2 ];
-        environment = { PYTHONDONTWRITEBYTECODE = "1"; PYTHONNOUSERSITE = "1"; };
+        path = [ arena pkgs.bpftools pkgs.systemd pkgs.coreutils pkgs.iproute2 ];
         serviceConfig = { Type = "oneshot"; User = "root"; RuntimeMaxSec = 180;
           TimeoutStartSec = 180; TimeoutStopSec = 10; KillMode = "control-group"; };
         script = ''
           cat /proc/sys/kernel/random/boot_id > /out/guest-boot-id.txt
           cp ${inputs}/inputs.json /out/warden-inputs.json
           sha256sum ${cli}/bin/veil-warden ${inputs}/veil-warden-ebpf > /out/runtime-inputs.sha256
-          ${pkgs.python314}/bin/python3 ${../../scripts/warden_guest.py} ${cli}/bin/veil-warden ${inputs} /out
+          ${arena}/bin/veil-arena-ops warden-guest ${cli}/bin/veil-warden ${inputs} /out
         '';
         postStop = ''printf '%s\n' "$SERVICE_RESULT" > /out/service-result.txt'';
         unitConfig.OnSuccess = "arena-poweroff.service";
