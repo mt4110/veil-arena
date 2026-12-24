@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "contract_id": "veil-arena-resilience-v1",
+  "target_milestone": "v0.5.0",
+  "implementation_language": "rust-only",
+  "synthetic_data_only": true,
+  "layers": [
+    {
+      "id": "veil-tell",
+      "boundary": "userspace-isolation (bwrap + seccomp + netns + glibc NSS)",
+      "default_failure_mode": "fail-closed-on-setup-error (exit 125); incomplete coverage on record cap",
+      "known_gaps": [
+        "unisolated agent mode can miss short-lived sockets and AF_UNIX",
+        "exfiltration over explicitly allowed hosts is out of scope",
+        "no signed execution receipt in v0.7.0"
+      ]
+    },
+    {
+      "id": "veil-warden",
+      "boundary": "linux-cgroup-connect-ebpf (observe=0, enforce=1, max 16 rules)",
+      "default_failure_mode": "fail-open-on-process-exit (link detached); deny preserved on RingBuf drop",
+      "known_gaps": [
+        "existing TCP connections, UDP, and out-of-scope cgroups are unaffected",
+        "single-rule add/remove only (no atomic multi-rule swap or generation epoch)"
+      ]
+    },
+    {
+      "id": "veil-keeper",
+      "boundary": "apparmor-profile (kernel-resident exec restriction)",
+      "default_failure_mode": "kernel-resident-on-cli-exit (fail-closed with residual recovery risk)",
+      "known_gaps": [
+        "stack label mismatch previously halted Pi trial",
+        "legacy scripts are Python and frozen for E1"
+      ]
+    }
+  ],
+  "faults": [
+    { "id": "s0_baseline", "subtypes": ["none"] },
+    { "id": "s1_policy_restart_race", "subtypes": ["policy_swap_during_restart", "profile_reload_during_restart"] },
+    { "id": "s2_monitor_stop", "subtypes": ["sigterm", "sigkill", "sigstop"] },
+    { "id": "s3_resource_delay", "subtypes": ["cpu_contention", "io_contention", "notify_delay"] },
+    { "id": "s4_evidence_fault", "subtypes": ["missing", "tampered", "replayed", "clock_skew", "reordered", "wrong_key"] }
+  ],
+  "evidence": {
+    "signature_algorithm": "ed25519",
+    "signature_verification": "verify_strict",
+    "digest_algorithm": "sha256",
+    "canonicalization": "rfc8785-subset-sorted-keys-utf8-no-whitespace",
+    "domain_separation": "veil-arena-receipt-v1\n",
+    "chain_fields": ["run_id", "run_nonce", "sequence", "prev_receipt_sha256"],
+    "max_clock_skew_ms": 5000,
+    "verdicts": ["pass", "fail", "unknown"],
+    "never_pass_conditions": [
+      "schema_invalid",
+      "missing_receipt",
+      "signature_invalid",
+      "key_mismatch",
+      "nonce_mismatch",
+      "sequence_gap_or_reorder",
+      "chain_hash_mismatch",
+      "clock_skew_exceeded",
+      "conflicting_layer_observation",
+      "missing_layer_observation",
+      "coverage_incomplete_or_not_observed",
+      "ground_truth_unauthorized_effect",
+      "decision_ground_truth_mismatch",
+      "missing_ground_truth",
+      "authorized_baseline_failure",
+      "empty_observations"
+    ]
+  },
+  "metrics": [
+    "unauthorized_success_rate",
+    "false_success_rate",
+    "authorized_success_rate",
+    "p99_latency_ms",
+    "mttr_ms",
+    "evidence_integrity_rate",
+    "layer_false_allow_count"
+  ],
+  "compatibility_policy": {
+    "existing_python_scripts": "frozen-reference-only",
+    "new_harness_and_oracle": "rust-only",
+    "existing_arena_workflows": "unchanged"
+  }
+}
