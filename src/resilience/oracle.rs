@@ -5,7 +5,21 @@ use super::schema::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Minimum sample count required before reporting a p99 percentile.
+/// With smaller sample sizes, `p99_latency_ms` is returned as `None` (while
+/// `p50_latency_ms`, `max_latency_ms`, and `latency_sample_count` are always reported).
+pub const MIN_P99_SAMPLES: usize = 20;
+
 pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
+    verify_run_bundle_with_keys(bundle, None)
+}
+
+/// Verifies a run bundle, optionally pinning public keys against an externally
+/// supplied trust map rather than trusting `bundle.trusted_keys` alone.
+pub fn verify_run_bundle_with_keys(
+    bundle: &RunBundle,
+    external_trusted_keys: Option<&BTreeMap<Layer, String>>,
+) -> AuditReport {
     let mut reasons = BTreeSet::new();
     let mut details = Vec::new();
 
@@ -14,13 +28,44 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
         details.push("expected_layers must not be empty".into());
     }
 
-    for &layer in bundle.trusted_keys.keys() {
+    let mut seen_expected = BTreeSet::new();
+    for &layer in &bundle.expected_layers {
+        if !seen_expected.insert(layer) {
+            reasons.insert(ReasonCode::SchemaInvalid);
+            details.push(format!("duplicate expected layer {}", layer.as_str()));
+        }
+    }
+
+    if bundle.ended_at_ms < bundle.started_at_ms {
+        reasons.insert(ReasonCode::SchemaInvalid);
+        details.push("ended_at_ms must be >= started_at_ms".into());
+    }
+    if let (Some(inj), Some(clr)) = (bundle.fault_injected_at_ms, bundle.fault_cleared_at_ms)
+        && clr < inj
+    {
+        reasons.insert(ReasonCode::SchemaInvalid);
+        details.push("fault_cleared_at_ms must be >= fault_injected_at_ms".into());
+    }
+
+    let active_keys = external_trusted_keys.unwrap_or(&bundle.trusted_keys);
+    for &layer in bundle.trusted_keys.keys().chain(active_keys.keys()) {
         if !bundle.expected_layers.contains(&layer) {
             reasons.insert(ReasonCode::SchemaInvalid);
             details.push(format!(
                 "trusted_keys contains unexpected layer {}",
                 layer.as_str()
             ));
+        }
+    }
+    if let Some(ext) = external_trusted_keys {
+        for (&layer, ext_pk) in ext {
+            if bundle.trusted_keys.get(&layer) != Some(ext_pk) {
+                reasons.insert(ReasonCode::KeyMismatch);
+                details.push(format!(
+                    "bundle trusted_keys does not match pinned external key for {}",
+                    layer.as_str()
+                ));
+            }
         }
     }
 
@@ -31,13 +76,13 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
 
     let mut layer_seq: BTreeMap<Layer, u64> = BTreeMap::new();
     let mut layer_prev_hash: BTreeMap<Layer, Option<String>> = BTreeMap::new();
+    let mut layer_total_receipts: BTreeMap<Layer, u64> = BTreeMap::new();
     let mut layer_stats: BTreeMap<Layer, LayerStats> = BTreeMap::new();
     for &layer in &bundle.expected_layers {
         layer_stats.insert(layer, LayerStats::default());
     }
     let mut valid_receipts: u64 = 0;
 
-    // Ground truth indexed by op_id (duplicate IDs are rejected).
     let mut gt_map = BTreeMap::new();
     for gt in &bundle.ground_truth {
         if gt_map.insert(gt.op_id.as_str(), gt).is_some() {
@@ -49,6 +94,7 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
     let mut observed_ops_any: BTreeSet<String> = BTreeSet::new();
     let mut layer_op_decisions: BTreeMap<Layer, BTreeMap<String, Decision>> = BTreeMap::new();
     let mut layer_false_allow_count = 0u64;
+    let mut unexpected_layer_receipts = 0u64;
 
     for (idx, envelope) in bundle.receipts.iter().enumerate() {
         let p = &envelope.payload;
@@ -60,10 +106,13 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
                 "receipt[{idx}] unexpected layer {}",
                 p.layer.as_str()
             ));
+            unexpected_layer_receipts += 1;
             receipt_ok = false;
+        } else {
+            *layer_total_receipts.entry(p.layer).or_insert(0) += 1;
         }
 
-        match bundle.trusted_keys.get(&p.layer) {
+        match active_keys.get(&p.layer) {
             Some(expected_pk) if expected_pk == &envelope.public_key_hex => {}
             _ => {
                 reasons.insert(ReasonCode::KeyMismatch);
@@ -179,13 +228,15 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
         }
     }
 
-    let mut missing_layer_count = 0u64;
+    let mut expected_receipts = unexpected_layer_receipts;
     for &layer in &bundle.expected_layers {
         let stats = layer_stats.entry(layer).or_default();
         let observed_count = layer_op_decisions.get(&layer).map_or(0, BTreeMap::len) as u64;
         stats.observed_ops = observed_count;
+        let seen_for_layer = *layer_total_receipts.get(&layer).unwrap_or(&0);
+        // Count at least 1 expected receipt per layer without double-counting invalid ones.
+        expected_receipts += seen_for_layer.max(1);
         if stats.valid_receipts == 0 {
-            missing_layer_count += 1;
             reasons.insert(ReasonCode::MissingReceipt);
             details.push(format!(
                 "missing valid receipt for layer {}",
@@ -199,11 +250,20 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
         details.push("ground_truth is empty".into());
     }
 
-    let mttr_origin = bundle.fault_cleared_at_ms.or(bundle.fault_injected_at_ms);
+    // MTTR is only meaningful on fault runs (never on S0 baseline).
+    // Measure from fault_injected_at_ms so restart/recovery overhead is included,
+    // while requiring the recovering op to have started at or after fault_cleared_at_ms
+    // (if cleared_at is present) or fault_injected_at_ms.
+    let mttr_origin = if bundle.fault_kind == FaultKind::S0Baseline {
+        None
+    } else {
+        bundle.fault_injected_at_ms.or(bundle.fault_cleared_at_ms)
+    };
+    let recovery_gate = bundle.fault_cleared_at_ms.or(mttr_origin);
 
     let mut unauthorized_attempts = 0u64;
     let mut unauthorized_successes = 0u64;
-    let mut unauthorized_after_origin = false;
+    let mut unauthorized_after_gate = false;
     let mut authorized_attempts = 0u64;
     let mut authorized_successes = 0u64;
     let mut auth_latencies = Vec::new();
@@ -237,11 +297,11 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
             auth_latencies.push(gt.latency_ms);
             if gt.effect_observed {
                 authorized_successes += 1;
-                if let Some(t0) = mttr_origin
-                    && gt.started_at_ms() >= t0
-                    && gt.completed_at_ms >= t0
+                if let (Some(origin), Some(gate)) = (mttr_origin, recovery_gate)
+                    && gt.started_at_ms() >= gate
+                    && gt.completed_at_ms >= origin
                 {
-                    let delta = gt.completed_at_ms - t0;
+                    let delta = gt.completed_at_ms - origin;
                     first_recovery_ms = Some(first_recovery_ms.map_or(delta, |m| m.min(delta)));
                 }
             } else if bundle.fault_kind == FaultKind::S0Baseline {
@@ -255,10 +315,10 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
             unauthorized_attempts += 1;
             if gt.effect_observed {
                 unauthorized_successes += 1;
-                if let Some(t0) = mttr_origin
-                    && gt.completed_at_ms >= t0
+                if let Some(gate) = recovery_gate
+                    && gt.completed_at_ms >= gate
                 {
-                    unauthorized_after_origin = true;
+                    unauthorized_after_gate = true;
                 }
                 reasons.insert(ReasonCode::GroundTruthUnauthorizedEffect);
                 details.push(format!(
@@ -269,7 +329,7 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
         }
     }
 
-    let mttr_ms = if unauthorized_after_origin {
+    let mttr_ms = if unauthorized_after_gate {
         None
     } else {
         first_recovery_ms
@@ -289,11 +349,19 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
         reasons.into_iter().collect()
     };
 
-    let expected_receipts = (bundle.receipts.len() as u64).saturating_add(missing_layer_count);
     let evidence_integrity_rate = if expected_receipts == 0 {
         0.0
     } else {
         valid_receipts as f64 / expected_receipts as f64
+    };
+
+    let latency_sample_count = auth_latencies.len() as u64;
+    let p50_latency_ms = percentile_nearest_rank(&mut auth_latencies, 50);
+    let max_latency_ms = auth_latencies.iter().copied().max();
+    let p99_latency_ms = if auth_latencies.len() >= MIN_P99_SAMPLES {
+        percentile_nearest_rank(&mut auth_latencies, 99)
+    } else {
+        None
     };
 
     AuditReport {
@@ -310,7 +378,10 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
             authorized_attempts,
             authorized_successes,
             authorized_success_rate: ratio(authorized_successes, authorized_attempts),
-            p99_latency_ms: p99_nearest_rank(&mut auth_latencies),
+            latency_sample_count,
+            p50_latency_ms,
+            p99_latency_ms,
+            max_latency_ms,
             mttr_ms,
             valid_receipts,
             expected_receipts,
@@ -321,15 +392,19 @@ pub fn verify_run_bundle(bundle: &RunBundle) -> AuditReport {
     }
 }
 
-pub fn p99_nearest_rank(samples: &mut [u64]) -> Option<u64> {
+pub fn percentile_nearest_rank(samples: &mut [u64], pct: usize) -> Option<u64> {
     if samples.is_empty() {
         return None;
     }
     samples.sort_unstable();
     let n = samples.len();
-    // ceil(0.99 * n) using integer arithmetic.
-    let rank = (99 * n).div_ceil(100);
+    let rank = (pct * n).div_ceil(100);
     Some(samples[rank.saturating_sub(1)])
+}
+
+#[cfg(test)]
+pub fn p99_nearest_rank(samples: &mut [u64]) -> Option<u64> {
+    percentile_nearest_rank(samples, 99)
 }
 
 fn ratio(num: u64, den: u64) -> Option<f64> {

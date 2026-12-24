@@ -463,9 +463,13 @@ impl RunBundle {
                 .as_str()
                 .ok_or("expected_layers entries must be strings")?;
             let layer = Layer::parse(s)?;
-            if !expected_layers.contains(&layer) {
-                expected_layers.push(layer);
+            if expected_layers.contains(&layer) {
+                return Err(format!(
+                    "duplicate layer '{}' in expected_layers",
+                    layer.as_str()
+                ));
             }
+            expected_layers.push(layer);
         }
         let fault_injected_at_ms = opt_u64(obj, "fault_injected_at_ms")?;
         let fault_cleared_at_ms = opt_u64(obj, "fault_cleared_at_ms")?;
@@ -547,7 +551,10 @@ pub struct Metrics {
     pub authorized_attempts: u64,
     pub authorized_successes: u64,
     pub authorized_success_rate: Option<f64>,
+    pub latency_sample_count: u64,
+    pub p50_latency_ms: Option<u64>,
     pub p99_latency_ms: Option<u64>,
+    pub max_latency_ms: Option<u64>,
     pub mttr_ms: Option<u64>,
     pub valid_receipts: u64,
     pub expected_receipts: u64,
@@ -569,7 +576,10 @@ impl Metrics {
             "authorized_attempts": self.authorized_attempts,
             "authorized_successes": self.authorized_successes,
             "authorized_success_rate": self.authorized_success_rate,
+            "latency_sample_count": self.latency_sample_count,
+            "p50_latency_ms": self.p50_latency_ms,
             "p99_latency_ms": self.p99_latency_ms,
+            "max_latency_ms": self.max_latency_ms,
             "mttr_ms": self.mttr_ms,
             "valid_receipts": self.valid_receipts,
             "expected_receipts": self.expected_receipts,

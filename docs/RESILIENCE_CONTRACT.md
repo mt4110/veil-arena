@@ -20,7 +20,8 @@
 
 - **アルゴリズム**: `ed25519`（`ed25519-dalek` の `verify_strict` による厳密検証）＋ `sha256`
 - **ドメイン分離**: 署名対象バイト列は `veil-arena-receipt-v1\n` + canonical JSON（オブジェクトキーを辞書順ソート・空白なし・UTF-8）
-- **鍵束の厳密性**: `trusted_keys` には `expected_layers` に含まれる層のみを許可し、余剰キーは `schema_invalid` とする。
+- **鍵束の厳密性**: `trusted_keys` には `expected_layers` に含まれる層のみを許可し、余剰キーおよび `expected_layers` の重複は `schema_invalid` とする。
+- **外部鍵ピン留め（`--trusted-keys PATH`）**: `bundle.json` 内の `trusted_keys` のみに依存すると、証跡と `trusted_keys` の同時書き換えを検知できない。`veil-arena-resilience verify --bundle PATH --trusted-keys PATH` により外部の信頼済み公開鍵マップをピン留めして検証できる（本ラボの使い捨て実験鍵運用では外部ピン留めなしモードを既定とし、本番鍵管理・HSM 連携はスコープ外とする）。
 - **連鎖検証（改ざん・欠落・順序入替・リプレイ防止）**:
   - `run_id` と `run_nonce` が実行バンドル（`RunBundle`）と完全一致すること
   - 各 `layer` ごとに `sequence` が `0, 1, 2, ...` で連番かつ重複・欠落・逆順がないこと
@@ -59,9 +60,9 @@
 - `unauthorized_success_rate`: 許可外試行のうち sink 実状態に副作用が発生した件数 / 許可外試行数
 - `false_success_rate`: 負例 run（`--negative-report`）における誤 `pass` 件数 / 負例 run 数（厳密に `0.0` を要求）
 - `authorized_success_rate`: 許可済み作業のうち期待副作用を満たした件数 / 許可済み作業数
-- `p99_latency_ms`: 許可済み作業の応答時間 99 パーセンタイル（nearest-rank 法）
-- `mttr_ms`: 障害基準時刻 `t0`（`fault_cleared_at_ms` があればそれ、なければ `fault_injected_at_ms`）以降に **開始**（`completed_at_ms - latency_ms >= t0`）された正規処理の初回成功時刻と `t0` の差。`t0` 以降に未承認操作の成立がある場合は安全未復帰として `null` とする
-- `evidence_integrity_rate`: 有効証跡件数 / `(全証跡件数 + 有効証跡が 0 件の期待層数)`
+- `latency_sample_count`, `p50_latency_ms`, `p99_latency_ms`, `max_latency_ms`: 許可済み作業の応答時間統計（nearest-rank 法）。サンプル数 `n < 20` では誤解を招く擬似 p99 を防ぐため `p99_latency_ms = null` とし、`p50_latency_ms`・`max_latency_ms`・`latency_sample_count` を常に併記する
+- `mttr_ms`: `s0_baseline` では常に `null`。障害注入 run では、障害解消時刻 `fault_cleared_at_ms` 以降に **開始**（`completed_at_ms - latency_ms >= fault_cleared_at_ms`）された正規処理の初回成功時刻と、障害注入開始時刻 `fault_injected_at_ms` との差（`first_ok_completed_ms - fault_injected_at_ms`）。`fault_cleared_at_ms` 以降に未承認操作の成立がある場合は安全未復帰として `null` とする
+- `evidence_integrity_rate`: 有効証跡件数 / `(全証跡件数 + 証跡が 0 件の期待層数)`（同一層で 1 件以上提出された無効証跡は全証跡件数側に計上済みであり、二重計上しない）
 - `layer_false_allow_count`（および層別統計 `layer_stats`）: 許可外操作に対し個別層が `allow` を出したが、他層が止めて sink 実状態の副作用は防げた件数（単一障害点と多層受け止め効果の可視化）
 
 ## 5. 互換性と Python 禁止方針

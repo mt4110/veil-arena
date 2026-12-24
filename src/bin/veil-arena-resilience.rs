@@ -3,13 +3,14 @@ mod resilience;
 
 use resilience::crypto::{generate_keypair, hex_encode};
 use resilience::faults::RuntimeFault;
-use resilience::oracle::verify_run_bundle;
+use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
 };
-use resilience::schema::{RunBundle, Verdict};
+use resilience::schema::{Layer, RunBundle, Verdict};
 use resilience::workload::{WorkerConfig, run_forbidden_tool, run_worker, timings_to_json};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,7 +21,7 @@ veil-arena-resilience (v0.5.0 resilience lab, fault matrix & independent oracle)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
-  veil-arena-resilience verify --bundle PATH
+  veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
   veil-arena-resilience run-lab --mode MODE --out DIR
                                 [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]]
@@ -122,12 +123,46 @@ fn cmd_keygen(args: &[String]) -> i32 {
     0
 }
 
-fn cmd_verify(args: &[String]) -> i32 {
-    if args.len() != 2 || args[0] != "--bundle" {
-        eprintln!("usage: veil-arena-resilience verify --bundle PATH");
-        return 2;
+fn load_trusted_keys(path: &Path) -> Result<BTreeMap<Layer, String>, String> {
+    let val = read_json(path)?;
+    let obj = val
+        .as_object()
+        .ok_or("trusted keys file must be a JSON object mapping layer -> hex public key")?;
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        let layer = Layer::parse(k)?;
+        let pk = v
+            .as_str()
+            .ok_or_else(|| format!("trusted key for {k} must be a hex string"))?;
+        map.insert(layer, pk.to_owned());
     }
-    let value = match read_json(Path::new(&args[1])) {
+    Ok(map)
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let mut bundle_path: Option<&str> = None;
+    let mut keys_path: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--bundle" if bundle_path.is_none() => bundle_path = Some(val.as_str()),
+            "--trusted-keys" if keys_path.is_none() => keys_path = Some(val.as_str()),
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let Some(bundle_path) = bundle_path else {
+        eprintln!("usage: veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]");
+        return 2;
+    };
+    let value = match read_json(Path::new(bundle_path)) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("{err}");
@@ -141,7 +176,17 @@ fn cmd_verify(args: &[String]) -> i32 {
             return 3;
         }
     };
-    let report = verify_run_bundle(&bundle);
+    let pinned_keys = match keys_path {
+        Some(p) => match load_trusted_keys(Path::new(p)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                eprintln!("trusted keys error: {err}");
+                return 3;
+            }
+        },
+        None => None,
+    };
+    let report = verify_run_bundle_with_keys(&bundle, pinned_keys.as_ref());
     println!(
         "{}",
         serde_json::to_string_pretty(&report.to_json()).unwrap()
@@ -352,7 +397,11 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
                 }))
                 .unwrap()
             );
-            0
+            if outcome.summary.error_cells.is_empty() {
+                0
+            } else {
+                3
+            }
         }
         Err(err) => {
             eprintln!("{err}");

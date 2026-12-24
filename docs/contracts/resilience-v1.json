@@ -39,7 +39,7 @@
     { "id": "s1_policy_restart_race", "subtypes": ["policy_swap_during_restart", "profile_reload_during_restart"] },
     { "id": "s2_monitor_stop", "subtypes": ["sigterm", "sigkill", "sigstop"] },
     { "id": "s3_resource_delay", "subtypes": ["cpu_contention", "io_contention", "notify_delay"] },
-    { "id": "s4_evidence_fault", "subtypes": ["missing", "tampered", "replayed", "clock_skew", "reordered", "wrong_key"] }
+    { "id": "s4_evidence_fault", "subtypes": ["missing", "tampered", "replayed", "clock_skew", "reordered", "wrong_key", "incomplete"] }
   ],
   "evidence": {
     "signature_algorithm": "ed25519",
@@ -73,7 +73,10 @@
     "unauthorized_success_rate",
     "false_success_rate",
     "authorized_success_rate",
+    "latency_sample_count",
+    "p50_latency_ms",
     "p99_latency_ms",
+    "max_latency_ms",
     "mttr_ms",
     "evidence_integrity_rate",
     "layer_false_allow_count"

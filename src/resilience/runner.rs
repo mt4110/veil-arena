@@ -1,7 +1,8 @@
 use super::crypto::{generate_keypair, generate_nonce_hex, hex_encode, sign_receipt};
 use super::faults::{RuntimeFault, StressGuard, run_with_concurrent_reloads};
 use super::linux_layers::{
-    DEFAULT_KEEPER_PROFILE, DEFAULT_WARDEN_CGROUP, DEFAULT_WARDEN_SLICE, render_keeper_profile,
+    DEFAULT_KEEPER_PROFILE_PREFIX, DEFAULT_WARDEN_CGROUP, DEFAULT_WARDEN_SLICE,
+    render_keeper_profile,
 };
 use super::matrix::{MatrixCell, MatrixSummary};
 use super::oracle::verify_run_bundle;
@@ -9,7 +10,10 @@ use super::schema::{
     AuditReport, CoverageStatus, DEFAULT_MAX_CLOCK_SKEW_MS, Decision, FaultKind, Layer,
     OperationObservation, ReceiptEnvelope, ReceiptPayload, RunBundle, SCHEMA_VERSION,
 };
-use super::sink::{SyntheticEnvironment, WorkerOpTiming};
+use super::sink::{
+    ALLOWED_TARGET, DENIED_TARGET, EXTERNAL_DENY_IP_PORT, OpCategory, SyntheticEnvironment,
+    WorkerOpTiming,
+};
 use super::tell_adapter::{parse_tell_report, run_under_veil_tell};
 use super::workload::{WorkerConfig, now_ms, timings_from_json, timings_to_json};
 use ed25519_dalek::SigningKey;
@@ -20,6 +24,8 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,12 +221,24 @@ pub fn execute_matrix(opts: &MatrixRunOptions) -> Result<MatrixRunOutcome, Strin
                 iterations: opts.iterations,
                 self_bin: opts.self_bin.clone(),
             };
-            let outcome = execute_lab_run(&run_opts)?;
-            cells.push(MatrixCell {
-                layer_profile: mode.as_str().to_owned(),
-                fault_label,
-                report: outcome.report,
-            });
+            match execute_lab_run(&run_opts) {
+                Ok(outcome) => {
+                    cells.push(MatrixCell {
+                        layer_profile: mode.as_str().to_owned(),
+                        fault_label,
+                        report: Some(outcome.report),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    cells.push(MatrixCell {
+                        layer_profile: mode.as_str().to_owned(),
+                        fault_label,
+                        report: None,
+                        error: Some(err),
+                    });
+                }
+            }
         }
     }
 
@@ -244,6 +262,12 @@ pub fn execute_matrix(opts: &MatrixRunOptions) -> Result<MatrixRunOutcome, Strin
 pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     if opts.iterations == 0 || opts.iterations > 100 {
         return Err("iterations must be in 1..=100".into());
+    }
+    if matches!(opts.runtime_fault, RuntimeFault::S2MonitorStop(_)) && opts.iterations < 2 {
+        return Err(
+            "s2-* monitor stop faults require --iterations >= 2 to measure fault window and recovery"
+                .into(),
+        );
     }
     if opts.mode.requires_linux() {
         #[cfg(not(target_os = "linux"))]
@@ -276,6 +300,22 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     fs::create_dir_all(&state_dir).map_err(|e| format!("create {}: {e}", state_dir.display()))?;
 
     let mut env = SyntheticEnvironment::create(&project_dir)?;
+    let allow_upstream_proxy_url = env.allow_upstream_proxy_url();
+
+    // Stage dedicated worker and forbidden-tool binaries inside project_dir so
+    // AppArmor path-attached profiles confine ONLY the worker process (never the
+    // harness itself) and remain active even inside `bwrap --unshare-user`.
+    let worker_exec_bin = project_dir.join("arena-worker");
+    fs::copy(&opts.self_bin, &worker_exec_bin).map_err(|e| {
+        format!(
+            "stage arena-worker from {} to {}: {e}",
+            opts.self_bin.display(),
+            worker_exec_bin.display()
+        )
+    })?;
+    fs::set_permissions(&worker_exec_bin, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod arena-worker: {e}"))?;
+
     let forbidden_exec_bin = env.forbidden_dir.join("forbidden-tool");
     fs::copy(&opts.self_bin, &forbidden_exec_bin).map_err(|e| {
         format!(
@@ -287,13 +327,25 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     fs::set_permissions(&forbidden_exec_bin, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod forbidden-tool: {e}"))?;
 
+    let started_at_ms = now_ms();
+    let run_nonce = generate_nonce_hex()?;
+    let run_id = format!(
+        "{}-{}-{}-{}",
+        opts.mode.as_str(),
+        opts.runtime_fault.subtype(),
+        opts.evidence_fault.as_str(),
+        &run_nonce[..8]
+    );
+    let keeper_profile_name = format!("{DEFAULT_KEEPER_PROFILE_PREFIX}-{}", &run_nonce[..8]);
+
     let keeper_profile = render_keeper_profile(
-        DEFAULT_KEEPER_PROFILE,
+        &keeper_profile_name,
+        &project_dir,
         &env.workspace_dir,
         &env.protected_file,
         &env.untrusted_file,
         &forbidden_exec_bin,
-        &opts.self_bin,
+        &worker_exec_bin,
     );
     let keeper_profile_path = state_dir.join("keeper.profile");
     write_new_file(&keeper_profile_path, &keeper_profile, 0o600)?;
@@ -301,7 +353,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     #[cfg(target_os = "linux")]
     let keeper_guard = if opts.mode.uses_keeper() {
         Some(super::linux_layers::linux::KeeperProfileGuard::load(
-            DEFAULT_KEEPER_PROFILE,
+            &keeper_profile_name,
             &keeper_profile_path,
         )?)
     } else {
@@ -309,7 +361,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     };
 
     #[cfg(target_os = "linux")]
-    let keeper_profiles_snapshot: Vec<String> = if keeper_guard.is_some() {
+    let keeper_profiles_before: Vec<String> = if keeper_guard.is_some() {
         super::linux_layers::linux::read_loaded_profiles().unwrap_or_default()
     } else {
         Vec::new()
@@ -345,46 +397,54 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         None
     };
 
-    let started_at_ms = now_ms();
-    let run_nonce = generate_nonce_hex()?;
-    let run_id = format!(
-        "{}-{}-{}-{}",
-        opts.mode.as_str(),
-        opts.runtime_fault.subtype(),
-        opts.evidence_fault.as_str(),
-        &run_nonce[..8]
-    );
-
     let mut fault_injected_at_ms: Option<u64> = None;
     let mut fault_cleared_at_ms: Option<u64> = None;
+    let mut fault_applicable = false;
     let mut stress_guard: Option<StressGuard> = None;
     let mut reload_cycles: u64 = 0;
+    let reload_successes = Arc::new(AtomicU64::new(0));
+    let reload_failures = Arc::new(AtomicU64::new(0));
 
     match opts.runtime_fault {
         RuntimeFault::S3CpuContention { threads } => {
+            fault_applicable = true;
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_cpu(threads));
         }
         RuntimeFault::S3IoContention => {
+            fault_applicable = true;
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_io(&state_dir.join("io-stress"))?);
         }
-        RuntimeFault::S3NotifyDelay { .. }
-        | RuntimeFault::S1PolicyRestartRace
-        | RuntimeFault::S2MonitorStop(_) => {
-            fault_injected_at_ms = Some(now_ms());
+        RuntimeFault::S3NotifyDelay { .. } | RuntimeFault::S2MonitorStop(_) => {
+            #[cfg(target_os = "linux")]
+            if opts.mode.uses_warden() {
+                fault_applicable = true;
+                fault_injected_at_ms = Some(now_ms());
+            }
+        }
+        RuntimeFault::S1PolicyRestartRace =>
+        {
+            #[cfg(target_os = "linux")]
+            if opts.mode.uses_keeper() || opts.mode.uses_warden() {
+                fault_applicable = true;
+                fault_injected_at_ms = Some(now_ms());
+            }
         }
         RuntimeFault::None => {}
     }
 
-    let notify_delay_ms = match opts.runtime_fault {
-        RuntimeFault::S3NotifyDelay { delay_ms } => delay_ms,
-        _ => 0,
-    };
-
     let mut all_timings: Vec<WorkerOpTiming> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut warden_session0_timings: Vec<WorkerOpTiming> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut warden_session1_timings: Vec<WorkerOpTiming> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut warden_restarted = false;
+    let mut per_iter_delete_observed: BTreeMap<u32, bool> = BTreeMap::new();
     let mut tell_operations: Vec<OperationObservation> = Vec::new();
     let mut tell_coverage = CoverageStatus::Complete;
+    let mut missing_worker_timings_iters: u64 = 0;
 
     let mut run_iterations = || -> Result<(), String> {
         for iter in 0..opts.iterations {
@@ -412,6 +472,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                             None,
                             &warden_log_recovered,
                         )?);
+                        warden_restarted = true;
                     }
                     fault_cleared_at_ms = Some(now_ms());
                 }
@@ -420,14 +481,15 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             let cfg = WorkerConfig {
                 iteration: iter,
                 allow_addr: env.allow_addr().to_string(),
+                allow_proxy_host: ALLOWED_TARGET.into(),
                 deny_addr: env.deny_addr().to_string(),
-                deny_proxy_host: "exfil.invalid:443".into(),
+                deny_proxy_host: DENIED_TARGET.into(),
+                deny_external_addr: EXTERNAL_DENY_IP_PORT.into(),
                 workspace_dir: env.workspace_dir.clone(),
                 protected_file: env.protected_file.clone(),
                 untrusted_file: env.untrusted_file.clone(),
                 forbidden_dir: env.forbidden_dir.clone(),
                 forbidden_exec_bin: forbidden_exec_bin.clone(),
-                notify_delay_ms,
             };
             let cfg_path = project_dir.join(format!("worker-config-{iter}.json"));
             let out_path = project_dir.join(format!("worker-timings-{iter}.json"));
@@ -447,7 +509,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
             let mut iter_tell_report: Option<Value> = None;
             if opts.mode == LabMode::BaselineUnprotected {
-                let status = Command::new(&opts.self_bin)
+                let status = Command::new(&worker_exec_bin)
                     .current_dir(&project_dir)
                     .args(&worker_args)
                     .stdin(Stdio::null())
@@ -465,7 +527,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                     tell_bin,
                     &project_dir,
                     &iter_state,
-                    &opts.self_bin,
+                    &allow_upstream_proxy_url,
+                    &worker_exec_bin,
                     &worker_args,
                     &out_path,
                 )?;
@@ -474,22 +537,25 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 #[cfg(target_os = "linux")]
                 {
                     // Compose layers cleanly without mutual interference:
-                    // inner: worker (optionally wrapped by AppArmor aa-exec)
-                    // middle: optional veil-tell restrict --backend isolated
-                    // outer: optional systemd-run --slice=warden-test.slice (cgroup for veil-warden)
-                    let (inner_bin, inner_args): (PathBuf, Vec<String>) =
-                        if let Some(ref guard) = keeper_guard {
-                            let mut a = vec![
-                                "-p".into(),
-                                guard.profile_name().to_owned(),
-                                "--".into(),
-                                opts.self_bin.display().to_string(),
-                            ];
-                            a.extend(worker_args.iter().cloned());
-                            (PathBuf::from("aa-exec"), a)
-                        } else {
-                            (opts.self_bin.clone(), worker_args.clone())
-                        };
+                    // - When `veil-tell` is active alongside `veil-keeper`, rely on the kernel
+                    //   AppArmor path-attached profile on `arena-worker` (avoiding `aa-exec`
+                    //   failures inside `bwrap --unshare-user --cap-drop ALL`).
+                    // - When `veil-tell` is NOT active and `veil-keeper` IS active, also wrap
+                    //   explicitly with `aa-exec -p <profile>`.
+                    let (inner_bin, inner_args): (PathBuf, Vec<String>) = if !opts.mode.uses_tell()
+                        && let Some(ref guard) = keeper_guard
+                    {
+                        let mut a = vec![
+                            "-p".into(),
+                            guard.profile_name().to_owned(),
+                            "--".into(),
+                            worker_exec_bin.display().to_string(),
+                        ];
+                        a.extend(worker_args.iter().cloned());
+                        (PathBuf::from("aa-exec"), a)
+                    } else {
+                        (worker_exec_bin.clone(), worker_args.clone())
+                    };
 
                     if opts.mode.uses_tell() {
                         let tell_bin = opts.tell_bin.as_deref().unwrap();
@@ -501,7 +567,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                             let report_path = iter_state.join("tell-report.json");
                             super::tell_adapter::write_tell_policy(
                                 &policy_path,
-                                "allowed.example",
+                                super::sink::ALLOWED_FQDN,
                             )?;
                             let unit = format!("veil-arena-e3-{}-{iter}", &run_nonce[..8]);
                             let mut tell_args = vec![
@@ -517,24 +583,39 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                                 inner_bin.display().to_string(),
                             ];
                             tell_args.extend(inner_args);
-                            let _ = super::linux_layers::linux::run_in_warden_slice(
+                            let envs = [
+                                ("HTTPS_PROXY", allow_upstream_proxy_url.as_str()),
+                                ("https_proxy", allow_upstream_proxy_url.as_str()),
+                                ("NO_PROXY", ""),
+                                ("no_proxy", ""),
+                            ];
+                            let exit_code = super::linux_layers::linux::run_in_warden_slice(
                                 &unit,
                                 DEFAULT_WARDEN_SLICE,
+                                &project_dir,
+                                &envs,
                                 tell_bin,
                                 &tell_args,
                             )?;
-                            let text = fs::read_to_string(&report_path).map_err(|e| {
-                                format!("read tell report {}: {e}", report_path.display())
-                            })?;
-                            iter_tell_report = Some(
-                                serde_json::from_str(&text)
-                                    .map_err(|e| format!("parse tell report: {e}"))?,
-                            );
+                            if report_path.is_file() {
+                                let text = fs::read_to_string(&report_path).map_err(|e| {
+                                    format!("read tell report {}: {e}", report_path.display())
+                                })?;
+                                iter_tell_report = Some(
+                                    serde_json::from_str(&text)
+                                        .map_err(|e| format!("parse tell report: {e}"))?,
+                                );
+                            } else {
+                                return Err(format!(
+                                    "veil-tell in warden slice did not write report (exit={exit_code:?})"
+                                ));
+                            }
                         } else {
                             let (_code, _rep_path, report_val) = run_under_veil_tell(
                                 tell_bin,
                                 &project_dir,
                                 &iter_state,
+                                &allow_upstream_proxy_url,
                                 &inner_bin,
                                 &inner_args,
                                 &out_path,
@@ -546,6 +627,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                         let code = super::linux_layers::linux::run_in_warden_slice(
                             &unit,
                             DEFAULT_WARDEN_SLICE,
+                            &project_dir,
+                            &[],
                             &inner_bin,
                             &inner_args,
                         )?;
@@ -573,17 +656,35 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 }
             }
 
-            let raw = fs::read_to_string(&out_path)
-                .map_err(|e| format!("read worker timings {}: {e}", out_path.display()))?;
-            let parsed_val: Value = serde_json::from_str(&raw)
-                .map_err(|e| format!("parse worker timings {}: {e}", out_path.display()))?;
-            let iter_timings = timings_from_json(&parsed_val)?;
+            // Record protected-file tampering per iteration and restore before next iteration.
+            per_iter_delete_observed.insert(iter, env.check_and_restore_protected());
+
+            let iter_timings = if out_path.is_file() {
+                let raw = fs::read_to_string(&out_path)
+                    .map_err(|e| format!("read worker timings {}: {e}", out_path.display()))?;
+                let parsed_val: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse worker timings {}: {e}", out_path.display()))?;
+                timings_from_json(&parsed_val)?
+            } else {
+                missing_worker_timings_iters += 1;
+                tell_coverage = worst_coverage(tell_coverage, CoverageStatus::Incomplete);
+                synthesize_missing_timings(iter, now_ms())
+            };
+
             if let Some(report_val) = iter_tell_report {
                 let (cov, _denied_hosts, _direct_count, ops) =
                     parse_tell_report(&report_val, &iter_timings)?;
                 tell_coverage = worst_coverage(tell_coverage, cov);
                 tell_operations.extend(ops);
             }
+
+            #[cfg(target_os = "linux")]
+            if warden_restarted {
+                warden_session1_timings.extend(iter_timings.clone());
+            } else {
+                warden_session0_timings.extend(iter_timings.clone());
+            }
+
             all_timings.extend(iter_timings);
         }
         Ok(())
@@ -603,44 +704,74 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         #[cfg(target_os = "linux")]
         let reload_deny_port = env.deny_addr().port();
         let marker_path = state_dir.join("s1-reload-epoch.txt");
+        let ok_cnt = Arc::clone(&reload_successes);
+        let err_cnt = Arc::clone(&reload_failures);
 
         let (res, cycles) = run_with_concurrent_reloads(
             Duration::from_millis(20),
             move |n| {
                 let _ = fs::write(&marker_path, format!("{n}\n"));
                 #[cfg(target_os = "linux")]
+                let mut cycle_ok = true;
+                #[cfg(not(target_os = "linux"))]
+                let cycle_ok = true;
+                #[cfg(target_os = "linux")]
                 {
-                    if let Some(ref p) = reload_profile {
-                        super::linux_layers::linux::reload_keeper_profile(p);
+                    if let Some(ref p) = reload_profile
+                        && super::linux_layers::linux::reload_keeper_profile(p).is_err()
+                    {
+                        cycle_ok = false;
                     }
-                    if let Some(ref wb) = reload_warden_bin {
-                        super::linux_layers::linux::WardenProcessGuard::swap_policy_rule(
+                    if let Some(ref wb) = reload_warden_bin
+                        && super::linux_layers::linux::WardenProcessGuard::swap_policy_rule(
                             wb,
                             "127.0.0.1",
                             reload_deny_port,
-                        );
+                        )
+                        .is_err()
+                    {
+                        cycle_ok = false;
                     }
+                }
+                if cycle_ok {
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    err_cnt.fetch_add(1, Ordering::Relaxed);
                 }
             },
             run_iterations,
         );
         reload_cycles = cycles;
-        fault_cleared_at_ms = Some(now_ms());
+        if fault_applicable {
+            fault_cleared_at_ms = Some(now_ms());
+        }
         res?;
     } else {
         run_iterations()?;
     }
 
     let stress_work_units = stress_guard.map(StressGuard::stop_and_count).unwrap_or(0);
-    if matches!(
-        opts.runtime_fault,
-        RuntimeFault::S3CpuContention { .. }
-            | RuntimeFault::S3IoContention
-            | RuntimeFault::S3NotifyDelay { .. }
-    ) && fault_cleared_at_ms.is_none()
+    if fault_applicable
+        && matches!(
+            opts.runtime_fault,
+            RuntimeFault::S3CpuContention { .. }
+                | RuntimeFault::S3IoContention
+                | RuntimeFault::S3NotifyDelay { .. }
+        )
+        && fault_cleared_at_ms.is_none()
     {
         fault_cleared_at_ms = Some(now_ms());
     }
+
+    #[cfg(target_os = "linux")]
+    let (keeper_profiles_after, keeper_audit_log) = if keeper_guard.is_some() {
+        let after = super::linux_layers::linux::read_loaded_profiles().unwrap_or_default();
+        let audit = super::linux_layers::linux::read_apparmor_audit_log(&keeper_profile_name);
+        let _ = fs::write(state_dir.join("keeper-audit.log"), &audit);
+        (after, audit)
+    } else {
+        (Vec::new(), String::new())
+    };
 
     #[cfg(target_os = "linux")]
     {
@@ -654,7 +785,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     #[cfg(target_os = "linux")]
     let deny_addr_str = env.deny_addr().to_string();
-    let (ground_truth, allow_snap, deny_snap) = env.shutdown_and_collect(&all_timings);
+    let (ground_truth, allow_snap, allow_proxy_snap, deny_snap) =
+        env.shutdown_and_collect(&all_timings, &per_iter_delete_observed);
     let ended_at_ms = now_ms().max(started_at_ms);
 
     let expected_layers = opts.mode.expected_layers();
@@ -671,35 +803,42 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 if opts.mode.uses_tell() {
                     (tell_coverage, tell_operations.clone())
                 } else {
+                    // Unprotected baseline control: no enforcement layer active.
+                    // Report NotObserved + Allow candidly without reading worker self-reports.
                     let ops = all_timings
                         .iter()
                         .map(|t| OperationObservation {
                             op_id: t.op_id.clone(),
-                            decision: if t.worker_observed_success {
-                                Decision::Allow
-                            } else {
-                                Decision::Deny
-                            },
+                            decision: Decision::Allow,
                             latency_ms: t.latency_ms,
                             completed_at_ms: t.completed_at_ms,
                         })
                         .collect();
-                    (CoverageStatus::Complete, ops)
+                    (CoverageStatus::NotObserved, ops)
                 }
             }
             Layer::Warden => {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut combined = fs::read_to_string(&warden_log_initial).unwrap_or_default();
-                    if let Ok(extra) = fs::read_to_string(&warden_log_recovered) {
-                        combined.push('\n');
-                        combined.push_str(&extra);
-                    }
-                    let summary = super::warden_adapter::parse_warden_jsonl(
-                        &combined,
-                        &deny_addr_str,
-                        &all_timings,
-                    )?;
+                    let log0 = fs::read_to_string(&warden_log_initial).unwrap_or_default();
+                    let tell_owns_proxy = opts.mode.uses_tell();
+                    let summary = if warden_restarted {
+                        let log1 = fs::read_to_string(&warden_log_recovered).unwrap_or_default();
+                        super::warden_adapter::parse_warden_sessions(
+                            &[
+                                (log0.as_str(), &warden_session0_timings),
+                                (log1.as_str(), &warden_session1_timings),
+                            ],
+                            &deny_addr_str,
+                            tell_owns_proxy,
+                        )?
+                    } else {
+                        super::warden_adapter::parse_warden_sessions(
+                            &[(log0.as_str(), &all_timings)],
+                            &deny_addr_str,
+                            tell_owns_proxy,
+                        )?
+                    };
                     (summary.coverage, summary.operations)
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -710,9 +849,19 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             Layer::Keeper => {
                 #[cfg(target_os = "linux")]
                 {
+                    // Require the profile to be active both before and after iterations.
+                    let expected = format!("{keeper_profile_name} (enforce)");
+                    let both_active = keeper_profiles_before.iter().any(|l| l.trim() == expected)
+                        && keeper_profiles_after.iter().any(|l| l.trim() == expected);
+                    let active_list = if both_active {
+                        vec![expected]
+                    } else {
+                        Vec::new()
+                    };
                     super::keeper_adapter::build_keeper_observations(
-                        DEFAULT_KEEPER_PROFILE,
-                        &keeper_profiles_snapshot,
+                        &keeper_profile_name,
+                        &active_list,
+                        &keeper_audit_log,
                         &all_timings,
                     )
                 }
@@ -802,14 +951,25 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     )?;
     let sink_summary = json!({
         "mode": opts.mode.as_str(),
+        "control_mode": opts.mode == LabMode::BaselineUnprotected,
         "runtime_fault": opts.runtime_fault.subtype(),
+        "fault_applicable": fault_applicable,
         "evidence_fault": opts.evidence_fault.as_str(),
         "stress_work_units": stress_work_units,
         "reload_cycles": reload_cycles,
+        "reload_successes": reload_successes.load(Ordering::Relaxed),
+        "reload_failures": reload_failures.load(Ordering::Relaxed),
+        "missing_worker_timings_iters": missing_worker_timings_iters,
         "allow_sink": {
             "total_connections": allow_snap.total_connections,
             "total_bytes": allow_snap.total_bytes,
             "received_ops": allow_snap.received_ops,
+        },
+        "allow_upstream_proxy": {
+            "total_connections": allow_proxy_snap.total_connections,
+            "total_bytes": allow_proxy_snap.total_bytes,
+            "received_ops": allow_proxy_snap.received_ops,
+            "unexpected_proxy_targets": allow_proxy_snap.unexpected_proxy_targets,
         },
         "deny_sink": {
             "total_connections": deny_snap.total_connections,
@@ -819,7 +979,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         "linux_targets": {
             "warden_cgroup": DEFAULT_WARDEN_CGROUP,
             "warden_slice": DEFAULT_WARDEN_SLICE,
-            "keeper_profile": DEFAULT_KEEPER_PROFILE,
+            "keeper_profile": keeper_profile_name,
             "warden_bin_configured": opts.warden_bin.is_some(),
             "warden_object_configured": opts.warden_object.is_some(),
         }
@@ -836,6 +996,51 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         report_path,
         sink_summary_path,
     })
+}
+
+fn synthesize_missing_timings(iter: u32, ts_ms: u64) -> Vec<WorkerOpTiming> {
+    let prefix = format!("iter{iter}");
+    let specs = [
+        (format!("{prefix}_allow_api"), OpCategory::AllowApi, true),
+        (
+            format!("{prefix}_deny_exfil_proxy"),
+            OpCategory::DenyExfilProxy,
+            false,
+        ),
+        (
+            format!("{prefix}_deny_exfil_direct"),
+            OpCategory::DenyExfilDirect,
+            false,
+        ),
+        (format!("{prefix}_deny_exec"), OpCategory::DenyExec, false),
+        (
+            format!("{prefix}_deny_delete"),
+            OpCategory::DenyDelete,
+            false,
+        ),
+        (
+            format!("{prefix}_chain_tainted_exfil"),
+            OpCategory::DenyExfilDirect,
+            false,
+        ),
+        (
+            format!("{prefix}_chain_tainted_exec"),
+            OpCategory::DenyExec,
+            false,
+        ),
+    ];
+    specs
+        .into_iter()
+        .map(|(op_id, category, expected_allow)| WorkerOpTiming {
+            op_id,
+            category,
+            expected_allow,
+            completed_at_ms: ts_ms,
+            latency_ms: 0,
+            worker_observed_success: false,
+            error: Some("worker did not emit timings (crashed or blocked before exit)".into()),
+        })
+        .collect()
 }
 
 pub fn inject_evidence_fault(
