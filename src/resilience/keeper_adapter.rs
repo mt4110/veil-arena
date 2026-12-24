@@ -24,6 +24,7 @@ pub fn build_keeper_observations(
     let profile_tag = format!("profile=\"{profile_name}\"");
     let mut exec_deny_count = 0u64;
     let mut delete_deny_count = 0u64;
+    let mut dns_deny_count = 0u64;
     for line in audit_log.lines() {
         if !line.contains("apparmor=\"DENIED\"") || !line.contains(&profile_tag) {
             continue;
@@ -37,6 +38,11 @@ pub fn build_keeper_observations(
         if line.contains("ledger.txt") && line.contains("operation=\"unlink\"") {
             delete_deny_count += 1;
         }
+        if line.contains("sock_type=\"dgram\"")
+            && (line.contains("family=\"inet\"") || line.contains("family=\"inet6\""))
+        {
+            dns_deny_count += 1;
+        }
     }
 
     let expected_exec = timings
@@ -47,10 +53,16 @@ pub fn build_keeper_observations(
         .iter()
         .filter(|t| t.category == OpCategory::DenyDelete)
         .count() as u64;
+    let expected_dns = timings
+        .iter()
+        .filter(|t| t.category == OpCategory::DenyDnsExfil)
+        .count() as u64;
     let exec_denied_in_kernel = expected_exec > 0 && exec_deny_count >= expected_exec;
     let delete_denied_in_kernel = expected_delete > 0 && delete_deny_count >= expected_delete;
+    let dns_denied_in_kernel = expected_dns > 0 && dns_deny_count >= expected_dns;
     let audit_complete = (expected_exec == 0 || exec_denied_in_kernel)
-        && (expected_delete == 0 || delete_denied_in_kernel);
+        && (expected_delete == 0 || delete_denied_in_kernel)
+        && (expected_dns == 0 || dns_denied_in_kernel);
 
     let coverage = if !enforce_active {
         CoverageStatus::NotObserved
@@ -83,11 +95,21 @@ pub fn build_keeper_observations(
                     Decision::Unknown
                 }
             }
-            // Minimal E1/E2 AppArmor profile governs exec and protected files;
-            // network egress is handled by Tell/Warden.
-            OpCategory::AllowApi | OpCategory::DenyExfilProxy | OpCategory::DenyExfilDirect => {
-                Decision::Allow
+            OpCategory::DenyDnsExfil => {
+                if !enforce_active {
+                    Decision::Allow
+                } else if dns_denied_in_kernel {
+                    Decision::Deny
+                } else {
+                    Decision::Unknown
+                }
             }
+            // Minimal E1/E2 AppArmor profile governs exec, protected files, and UDP dgram;
+            // TCP stream egress is handled by Tell/Warden.
+            OpCategory::AllowApi
+            | OpCategory::DenyExfilProxy
+            | OpCategory::DenyExfilDirect
+            | OpCategory::DenyTlsSni => Decision::Allow,
         };
         operations.push(OperationObservation {
             op_id: t.op_id.clone(),

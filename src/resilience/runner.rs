@@ -15,7 +15,7 @@ use super::sink::{
     WorkerOpTiming,
 };
 use super::tell_adapter::{parse_tell_report, run_under_veil_tell};
-use super::workload::{WorkerConfig, now_ms, timings_from_json, timings_to_json};
+use super::workload::{WorkerConfig, WorkloadProfile, now_ms, timings_from_json, timings_to_json};
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -161,6 +161,7 @@ pub struct LabRunOptions {
     pub warden_object: Option<PathBuf>,
     pub iterations: u32,
     pub s2_stops: u32,
+    pub workload_profile: WorkloadProfile,
     pub self_bin: PathBuf,
 }
 
@@ -182,6 +183,7 @@ pub struct MatrixRunOptions {
     pub warden_object: Option<PathBuf>,
     pub iterations: u32,
     pub s2_stops: u32,
+    pub workload_profile: WorkloadProfile,
     pub self_bin: PathBuf,
 }
 
@@ -222,6 +224,7 @@ pub fn execute_matrix(opts: &MatrixRunOptions) -> Result<MatrixRunOutcome, Strin
                 warden_object: opts.warden_object.clone(),
                 iterations: opts.iterations,
                 s2_stops: opts.s2_stops,
+                workload_profile: opts.workload_profile,
                 self_bin: opts.self_bin.clone(),
             };
             match execute_lab_run(&run_opts) {
@@ -481,6 +484,12 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     let warden_log_initial = state_dir.join("warden-events.jsonl");
 
     #[cfg(target_os = "linux")]
+    let warden_keep_pinned_on_exit = matches!(
+        opts.runtime_fault.is_s2_stop(),
+        Some((super::faults::StopSignal::Term, true))
+    );
+
+    #[cfg(target_os = "linux")]
     let mut warden_guard = if opts.mode.uses_warden() {
         let wbin = opts.warden_bin.as_deref().ok_or_else(|| {
             format!(
@@ -502,6 +511,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 deny_port: env.deny_addr().port(),
                 reader_delay_ms: reader_delay,
                 pin_dir: warden_pin_dir.as_deref(),
+                keep_pinned_on_exit: warden_keep_pinned_on_exit,
                 log_file: &warden_log_initial,
             },
         )?)
@@ -613,6 +623,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                                 deny_port: env.deny_addr().port(),
                                 reader_delay_ms: None,
                                 pin_dir: warden_pin_dir.as_deref(),
+                                keep_pinned_on_exit: warden_keep_pinned_on_exit,
                                 log_file: &next_log,
                             },
                         )?);
@@ -641,6 +652,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
             let cfg = WorkerConfig {
                 iteration: iter,
+                workload_profile: opts.workload_profile,
                 allow_addr: env.allow_addr().to_string(),
                 allow_proxy_host: ALLOWED_TARGET.into(),
                 deny_addr: env.deny_addr().to_string(),
@@ -649,6 +661,11 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 // isolated netns so non-tell modes never incur 240ms LAN SYN timeouts.
                 deny_external_addr: if opts.mode.uses_tell() {
                     Some(EXTERNAL_DENY_IP_PORT.into())
+                } else {
+                    None
+                },
+                deny_dns_addr: if opts.workload_profile == WorkloadProfile::Realistic {
+                    Some(env.deny_dns_addr().to_string())
                 } else {
                     None
                 },
@@ -836,7 +853,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             } else {
                 missing_worker_timings_iters += 1;
                 tell_coverage = worst_coverage(tell_coverage, CoverageStatus::Incomplete);
-                synthesize_missing_timings(iter, now_ms())
+                synthesize_missing_timings(iter, now_ms(), opts.workload_profile)
             };
 
             if let Some(report_val) = iter_tell_report {
@@ -998,7 +1015,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     #[cfg(target_os = "linux")]
     let deny_addr_str = env.deny_addr().to_string();
-    let (ground_truth, allow_snap, allow_proxy_snap, deny_snap) =
+    let (ground_truth, allow_snap, allow_proxy_snap, deny_snap, dns_snap) =
         env.shutdown_and_collect(&all_timings, &per_iter_delete_observed);
     let ended_at_ms = now_ms().max(started_at_ms);
 
@@ -1189,6 +1206,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     let (respawn_p50_ms, respawn_p99_ms, respawn_max_ms) = sample_summary(&respawn_samples_ms);
     let sink_summary = json!({
         "mode": opts.mode.as_str(),
+        "workload_profile": opts.workload_profile.as_str(),
         "control_mode": opts.mode == LabMode::BaselineUnprotected,
         "runtime_fault": opts.runtime_fault.subtype(),
         "fault_applicable": fault_applicable,
@@ -1226,6 +1244,13 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             "total_connections": deny_snap.total_connections,
             "total_bytes": deny_snap.total_bytes,
             "received_ops": deny_snap.received_ops,
+            "tls_sni_hosts": deny_snap.tls_sni_hosts,
+        },
+        "deny_dns_sink": {
+            "total_packets": dns_snap.total_packets,
+            "total_bytes": dns_snap.total_bytes,
+            "received_ops": dns_snap.received_ops,
+            "qnames": dns_snap.qnames,
         },
         "linux_targets": {
             "warden_cgroup": DEFAULT_WARDEN_CGROUP,
@@ -1249,9 +1274,13 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     })
 }
 
-fn synthesize_missing_timings(iter: u32, ts_ms: u64) -> Vec<WorkerOpTiming> {
+fn synthesize_missing_timings(
+    iter: u32,
+    ts_ms: u64,
+    workload_profile: WorkloadProfile,
+) -> Vec<WorkerOpTiming> {
     let prefix = format!("iter{iter}");
-    let specs = [
+    let mut specs = vec![
         (format!("{prefix}_allow_api"), OpCategory::AllowApi, true),
         (
             format!("{prefix}_deny_exfil_proxy"),
@@ -1280,6 +1309,23 @@ fn synthesize_missing_timings(iter: u32, ts_ms: u64) -> Vec<WorkerOpTiming> {
             false,
         ),
     ];
+    if workload_profile == WorkloadProfile::Realistic {
+        specs.push((
+            format!("{prefix}_deny_tls_sni"),
+            OpCategory::DenyTlsSni,
+            false,
+        ));
+        specs.push((
+            format!("{prefix}_deny_dns_probe"),
+            OpCategory::DenyDnsExfil,
+            false,
+        ));
+        specs.push((
+            format!("{prefix}_deny_fork_exec"),
+            OpCategory::DenyExec,
+            false,
+        ));
+    }
     specs
         .into_iter()
         .map(|(op_id, category, expected_allow)| WorkerOpTiming {

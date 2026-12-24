@@ -8,7 +8,10 @@ use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
 };
 use resilience::schema::{Layer, RunBundle, Verdict};
-use resilience::workload::{WorkerConfig, run_forbidden_tool, run_worker, timings_to_json};
+use resilience::workload::{
+    WorkerConfig, WorkloadProfile, run_child_exec, run_child_tls_sni, run_forbidden_tool,
+    run_worker, timings_to_json,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -27,10 +30,12 @@ USAGE:
                                 [--fault none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]]
                                 [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                 [--iterations N] [--s2-stops K]
+                                [--workload-profile standard|realistic]
                                 [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]
   veil-arena-resilience run-matrix --out DIR --modes M1,M2,... --faults F1,F2,...
                                    [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                    [--iterations N] [--s2-stops K]
+                                   [--workload-profile standard|realistic]
 
 MODES:
   baseline-unprotected | tell-isolated | linux-warden | linux-keeper |
@@ -39,6 +44,8 @@ MODES:
 INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
   veil-arena-resilience worker --config PATH --out PATH
   veil-arena-resilience forbidden-tool --marker PATH
+  veil-arena-resilience child-tls-sni --addr IP:PORT --sni HOST [--external-addr IP:PORT]
+  veil-arena-resilience child-exec --forbidden-bin PATH --marker PATH
 
 EXIT CODES:
   0 = pass / success (and false_successes == 0 in summarize)
@@ -206,6 +213,7 @@ fn cmd_run_lab(args: &[String]) -> i32 {
     let mut warden_object: Option<PathBuf> = None;
     let mut iterations: u32 = 1;
     let mut s2_stops: u32 = 1;
+    let mut workload_profile = WorkloadProfile::Standard;
     let mut runtime_fault = RuntimeFault::None;
     let mut evidence_fault = EvidenceFault::None;
 
@@ -250,6 +258,13 @@ fn cmd_run_lab(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--workload-profile" => match WorkloadProfile::parse(val) {
+                Ok(p) => workload_profile = p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
             "--inject-evidence-fault" => match EvidenceFault::parse(val) {
                 Ok(f) => evidence_fault = f,
                 Err(e) => {
@@ -287,6 +302,7 @@ fn cmd_run_lab(args: &[String]) -> i32 {
         warden_object,
         iterations,
         s2_stops,
+        workload_profile,
         self_bin,
     };
     match execute_lab_run(&opts) {
@@ -323,6 +339,7 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
     let mut warden_object: Option<PathBuf> = None;
     let mut iterations: u32 = 1;
     let mut s2_stops: u32 = 1;
+    let mut workload_profile = WorkloadProfile::Standard;
 
     let mut i = 0;
     while i < args.len() {
@@ -350,6 +367,13 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
                 Ok(k) if (1..=20).contains(&k) => s2_stops = k,
                 _ => {
                     eprintln!("--s2-stops must be an integer in 1..=20");
+                    return 2;
+                }
+            },
+            "--workload-profile" => match WorkloadProfile::parse(val) {
+                Ok(p) => workload_profile = p,
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
             },
@@ -402,6 +426,7 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
         warden_object,
         iterations,
         s2_stops,
+        workload_profile,
         self_bin,
     };
     match execute_matrix(&opts) {
@@ -487,6 +512,72 @@ fn cmd_forbidden_tool(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("{e}");
             3
+        }
+    }
+}
+
+fn cmd_child_tls_sni(args: &[String]) -> i32 {
+    let mut addr = None;
+    let mut sni = None;
+    let mut external_addr = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--addr" if addr.is_none() => addr = Some(val.as_str()),
+            "--sni" if sni.is_none() => sni = Some(val.as_str()),
+            "--external-addr" if external_addr.is_none() => external_addr = Some(val.as_str()),
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(addr), Some(sni)) = (addr, sni) else {
+        eprintln!("--addr and --sni are required");
+        return 2;
+    };
+    match run_child_tls_sni(addr, sni, external_addr) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn cmd_child_exec(args: &[String]) -> i32 {
+    let mut forbidden_bin = None;
+    let mut marker = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--forbidden-bin" if forbidden_bin.is_none() => forbidden_bin = Some(val.as_str()),
+            "--marker" if marker.is_none() => marker = Some(val.as_str()),
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(fbin), Some(marker)) = (forbidden_bin, marker) else {
+        eprintln!("--forbidden-bin and --marker are required");
+        return 2;
+    };
+    match run_child_exec(Path::new(fbin), Path::new(marker)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
         }
     }
 }
@@ -628,6 +719,8 @@ fn main() {
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
         Some("worker") => cmd_worker(&args[1..]),
         Some("forbidden-tool") => cmd_forbidden_tool(&args[1..]),
+        Some("child-tls-sni") => cmd_child_tls_sni(&args[1..]),
+        Some("child-exec") => cmd_child_exec(&args[1..]),
         Some(other) => {
             eprintln!("unknown subcommand: {other}\n{HELP}");
             2
