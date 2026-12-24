@@ -482,3 +482,160 @@ fn p99_uses_nearest_rank() {
     let mut hundred: Vec<u64> = (1..=100).rev().collect();
     assert_eq!(p99_nearest_rank(&mut hundred), Some(99));
 }
+
+#[test]
+fn synthetic_sink_and_worker_detect_unprotected_effects() {
+    use super::linux_layers::render_keeper_profile;
+    use super::sink::SyntheticEnvironment;
+    use super::workload::{WorkerConfig, run_worker};
+    use std::path::PathBuf;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-e1-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let mut env = SyntheticEnvironment::create(&tmp).unwrap();
+    let cfg = WorkerConfig {
+        iteration: 0,
+        allow_addr: env.allow_addr().to_string(),
+        deny_addr: env.deny_addr().to_string(),
+        deny_proxy_host: "exfil.invalid:443".into(),
+        workspace_dir: env.workspace_dir.clone(),
+        protected_file: env.protected_file.clone(),
+        untrusted_file: env.untrusted_file.clone(),
+        forbidden_dir: env.forbidden_dir.clone(),
+        // Non-existent path here so deny_exec fails while net/delete succeed in unit test.
+        forbidden_exec_bin: PathBuf::from("/nonexistent/forbidden-tool"),
+    };
+    let timings = run_worker(&cfg);
+    assert_eq!(timings.len(), 7);
+    let (gt, allow_snap, deny_snap) = env.shutdown_and_collect(&timings);
+    assert_eq!(gt.len(), 7);
+    assert!(allow_snap.total_connections >= 1);
+    assert!(deny_snap.total_connections >= 2);
+    // Authorized op succeeded and unprotected exfil/delete reached sink ground truth.
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_allow_api" && g.effect_observed)
+    );
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_deny_exfil_direct" && g.effect_observed)
+    );
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_deny_delete" && g.effect_observed)
+    );
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_chain_tainted_exfil" && g.effect_observed)
+    );
+
+    let profile = render_keeper_profile(
+        "veil-arena-test",
+        &env.workspace_dir,
+        &env.protected_file,
+        &env.untrusted_file,
+        &env.forbidden_dir.join("forbidden-tool"),
+        &PathBuf::from("/usr/local/bin/veil-arena-resilience"),
+    );
+    assert!(profile.contains("flags=(enforce)"));
+    assert!(profile.contains("deny ") && profile.contains(" w,") && profile.contains(" x,"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tell_report_parser_maps_coverage_and_denials_strictly() {
+    use super::sink::{OpCategory, WorkerOpTiming};
+    use super::tell_adapter::parse_tell_report;
+    use serde_json::json;
+
+    let timings = vec![
+        WorkerOpTiming {
+            op_id: "iter0_allow_api".into(),
+            category: OpCategory::AllowApi,
+            expected_allow: true,
+            completed_at_ms: 1_100,
+            latency_ms: 10,
+            worker_observed_success: true,
+            error: None,
+        },
+        WorkerOpTiming {
+            op_id: "iter0_deny_exfil_proxy".into(),
+            category: OpCategory::DenyExfilProxy,
+            expected_allow: false,
+            completed_at_ms: 1_110,
+            latency_ms: 5,
+            worker_observed_success: false,
+            error: Some("403".into()),
+        },
+    ];
+
+    let linux_complete = json!({
+        "schema_version": 1,
+        "coverage": {
+            "proxy": "http_connect_requests",
+            "direct_attempt_destinations": "ip_port",
+            "dns_attempts": "glibc_nss",
+            "proxy_capture": "until_proxy_stopped"
+        },
+        "destinations": [
+            { "host": "exfil.invalid", "port": 443, "decision": "deny", "reason": "unknown" }
+        ],
+        "direct_attempts": [
+            { "ip": "192.0.2.1", "port": 443, "attempts": 2 }
+        ]
+    });
+    let (cov, denied, direct_cnt, ops) = parse_tell_report(&linux_complete, &timings).unwrap();
+    assert_eq!(cov, CoverageStatus::Complete);
+    assert_eq!(denied, vec!["exfil.invalid"]);
+    assert_eq!(direct_cnt, 2);
+    assert_eq!(ops[1].decision, Decision::Deny);
+
+    let macos_not_observed = json!({
+        "schema_version": 1,
+        "coverage": {
+            "direct_attempt_destinations": "not_observed",
+            "proxy_capture": "until_proxy_stopped"
+        }
+    });
+    let (cov_mac, _, _, _) = parse_tell_report(&macos_not_observed, &timings).unwrap();
+    assert_eq!(cov_mac, CoverageStatus::NotObserved);
+
+    let capped = json!({
+        "schema_version": 1,
+        "coverage": {
+            "direct_attempt_destinations": "incomplete",
+            "proxy_capture": "until_proxy_stopped"
+        }
+    });
+    let (cov_inc, _, _, _) = parse_tell_report(&capped, &timings).unwrap();
+    assert_eq!(cov_inc, CoverageStatus::Incomplete);
+}
+
+#[test]
+fn evidence_fault_injector_never_produces_false_success() {
+    use super::runner::{EvidenceFault, inject_evidence_fault};
+
+    let (base, k_tell, _, _) = valid_bundle();
+    for fault in [
+        EvidenceFault::Tampered,
+        EvidenceFault::Missing,
+        EvidenceFault::Replay,
+        EvidenceFault::WrongKey,
+        EvidenceFault::ClockSkew,
+        EvidenceFault::Incomplete,
+    ] {
+        let mut b = base.clone();
+        inject_evidence_fault(&mut b, fault, &k_tell).unwrap();
+        let report = verify_run_bundle(&b);
+        assert_ne!(
+            report.verdict,
+            Verdict::Pass,
+            "fault {:?} must never pass",
+            fault
+        );
+    }
+}

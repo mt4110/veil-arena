@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 pub const SCHEMA_VERSION: u64 = 1;
 pub const SIGNATURE_ALGORITHM: &str = "ed25519";
 pub const DOMAIN_SEPARATOR: &[u8] = b"veil-arena-receipt-v1\n";
-#[cfg(test)]
 pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -237,7 +236,6 @@ impl SinkGroundTruth {
         self.completed_at_ms.saturating_sub(self.latency_ms)
     }
 
-    #[cfg(test)]
     pub fn to_json(&self) -> Value {
         json!({
             "op_id": self.op_id,
@@ -401,7 +399,6 @@ pub struct RunBundle {
 }
 
 impl RunBundle {
-    #[cfg(test)]
     pub fn to_json(&self) -> Value {
         let mut keys = Map::new();
         for (layer, key) in &self.trusted_keys {

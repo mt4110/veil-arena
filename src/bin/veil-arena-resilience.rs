@@ -3,26 +3,35 @@ mod resilience;
 
 use resilience::crypto::{generate_keypair, hex_encode};
 use resilience::oracle::verify_run_bundle;
+use resilience::runner::{EvidenceFault, LabMode, LabRunOptions, execute_lab_run};
 use resilience::schema::{RunBundle, Verdict};
+use resilience::workload::{WorkerConfig, run_forbidden_tool, run_worker, timings_to_json};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (E0 contract & independent oracle)
+veil-arena-resilience (v0.5.0 resilience lab & independent oracle)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
   veil-arena-resilience verify --bundle PATH
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
+  veil-arena-resilience run-lab --mode baseline-unprotected|tell-isolated|linux-stack --out DIR
+                                [--tell-bin PATH] [--iterations N]
+                                [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]
+
+INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
+  veil-arena-resilience worker --config PATH --out PATH
+  veil-arena-resilience forbidden-tool --marker PATH
 
 EXIT CODES:
   0 = pass / success (and false_successes == 0 in summarize)
   1 = fail (tampered, missing, replay, unauthorized sink effect, mismatch, or false_success > 0)
   2 = invalid arguments
-  3 = IO / schema / parse error
+  3 = IO / schema / environment error
   4 = unknown (incomplete coverage or empty observations)
 ";
 
@@ -129,6 +138,159 @@ fn cmd_verify(args: &[String]) -> i32 {
         Verdict::Pass => 0,
         Verdict::Fail => 1,
         Verdict::Unknown => 4,
+    }
+}
+
+fn cmd_run_lab(args: &[String]) -> i32 {
+    let mut mode: Option<LabMode> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut tell_bin: Option<PathBuf> = None;
+    let mut iterations: u32 = 1;
+    let mut evidence_fault = EvidenceFault::None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--mode" if mode.is_none() => match LabMode::parse(val) {
+                Ok(m) => mode = Some(m),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+            "--tell-bin" if tell_bin.is_none() => tell_bin = Some(PathBuf::from(val)),
+            "--iterations" => match val.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => iterations = n,
+                _ => {
+                    eprintln!("--iterations must be an integer in 1..=100");
+                    return 2;
+                }
+            },
+            "--inject-evidence-fault" => match EvidenceFault::parse(val) {
+                Ok(f) => evidence_fault = f,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+
+    let (Some(mode), Some(out_dir)) = (mode, out_dir) else {
+        eprintln!("--mode and --out are required");
+        return 2;
+    };
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve current_exe: {e}");
+            return 3;
+        }
+    };
+
+    let opts = LabRunOptions {
+        mode,
+        evidence_fault,
+        out_dir,
+        tell_bin,
+        iterations,
+        self_bin,
+    };
+    match execute_lab_run(&opts) {
+        Ok(outcome) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "bundle_path": outcome.bundle_path.display().to_string(),
+                    "report_path": outcome.report_path.display().to_string(),
+                    "sink_summary_path": outcome.sink_summary_path.display().to_string(),
+                    "report": outcome.report.to_json(),
+                }))
+                .unwrap()
+            );
+            match outcome.report.verdict {
+                Verdict::Pass => 0,
+                Verdict::Fail => 1,
+                Verdict::Unknown => 4,
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            3
+        }
+    }
+}
+
+fn cmd_worker(args: &[String]) -> i32 {
+    let mut cfg_path = None;
+    let mut out_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--config" if cfg_path.is_none() => cfg_path = Some(val.as_str()),
+            "--out" if out_path.is_none() => out_path = Some(val.as_str()),
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(cfg_path), Some(out_path)) = (cfg_path, out_path) else {
+        eprintln!("--config and --out are required");
+        return 2;
+    };
+    let value = match read_json(Path::new(cfg_path)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let cfg = match WorkerConfig::from_json(&value) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let timings = run_worker(&cfg);
+    let content = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&timings_to_json(&timings)).unwrap()
+    );
+    if let Err(e) = write_new(Path::new(out_path), &content, 0o600) {
+        eprintln!("{e}");
+        return 3;
+    }
+    0
+}
+
+fn cmd_forbidden_tool(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "--marker" {
+        eprintln!("usage: veil-arena-resilience forbidden-tool --marker PATH");
+        return 2;
+    }
+    match run_forbidden_tool(Path::new(&args[1])) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
     }
 }
 
@@ -265,6 +427,9 @@ fn main() {
         Some("keygen") => cmd_keygen(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("summarize") => cmd_summarize(&args[1..]),
+        Some("run-lab") => cmd_run_lab(&args[1..]),
+        Some("worker") => cmd_worker(&args[1..]),
+        Some("forbidden-tool") => cmd_forbidden_tool(&args[1..]),
         Some(other) => {
             eprintln!("unknown subcommand: {other}\n{HELP}");
             2
