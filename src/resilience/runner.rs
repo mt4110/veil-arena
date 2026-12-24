@@ -160,6 +160,7 @@ pub struct LabRunOptions {
     pub warden_bin: Option<PathBuf>,
     pub warden_object: Option<PathBuf>,
     pub iterations: u32,
+    pub s2_stops: u32,
     pub self_bin: PathBuf,
 }
 
@@ -180,6 +181,7 @@ pub struct MatrixRunOptions {
     pub warden_bin: Option<PathBuf>,
     pub warden_object: Option<PathBuf>,
     pub iterations: u32,
+    pub s2_stops: u32,
     pub self_bin: PathBuf,
 }
 
@@ -219,6 +221,7 @@ pub fn execute_matrix(opts: &MatrixRunOptions) -> Result<MatrixRunOutcome, Strin
                 warden_bin: opts.warden_bin.clone(),
                 warden_object: opts.warden_object.clone(),
                 iterations: opts.iterations,
+                s2_stops: opts.s2_stops,
                 self_bin: opts.self_bin.clone(),
             };
             match execute_lab_run(&run_opts) {
@@ -339,11 +342,12 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     if opts.iterations == 0 || opts.iterations > 100 {
         return Err("iterations must be in 1..=100".into());
     }
-    if matches!(opts.runtime_fault, RuntimeFault::S2MonitorStop(_)) && opts.iterations < 2 {
-        return Err(
-            "s2-* monitor stop faults require --iterations >= 2 to measure fault window and recovery"
-                .into(),
-        );
+    let s2_stops = opts.s2_stops.clamp(1, 20);
+    if opts.runtime_fault.is_s2_stop().is_some() && opts.iterations < s2_stops * 2 {
+        return Err(format!(
+            "s2-* monitor stop faults with --s2-stops {s2_stops} require --iterations >= {}",
+            s2_stops * 2
+        ));
     }
     if opts.mode.requires_linux() {
         #[cfg(not(target_os = "linux"))]
@@ -451,9 +455,30 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     };
 
     #[cfg(target_os = "linux")]
-    let warden_log_initial = state_dir.join("warden-events.jsonl");
+    let warden_pin_dir: Option<PathBuf> =
+        if opts.mode.uses_warden() && matches!(opts.runtime_fault.is_s2_stop(), Some((_, true))) {
+            Some(PathBuf::from(format!(
+                "/sys/fs/bpf/veil-arena-{}",
+                &run_nonce[..8]
+            )))
+        } else {
+            None
+        };
+
     #[cfg(target_os = "linux")]
-    let warden_log_recovered = state_dir.join("warden-events-recovered.jsonl");
+    struct PinDirCleanupGuard(PathBuf);
+    #[cfg(target_os = "linux")]
+    impl Drop for PinDirCleanupGuard {
+        fn drop(&mut self) {
+            super::linux_layers::linux::WardenProcessGuard::cleanup_pin_dir(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let _warden_pin_cleanup = warden_pin_dir.clone().map(PinDirCleanupGuard);
+
+    #[cfg(target_os = "linux")]
+    let warden_log_initial = state_dir.join("warden-events.jsonl");
 
     #[cfg(target_os = "linux")]
     let mut warden_guard = if opts.mode.uses_warden() {
@@ -469,13 +494,16 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             _ => None,
         };
         Some(super::linux_layers::linux::WardenProcessGuard::spawn(
-            wbin,
-            opts.warden_object.as_deref(),
-            super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
-            "127.0.0.1",
-            env.deny_addr().port(),
-            reader_delay,
-            &warden_log_initial,
+            &super::linux_layers::linux::WardenSpawnConfig {
+                warden_bin: wbin,
+                warden_object: opts.warden_object.as_deref(),
+                cgroup: super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
+                deny_ip: "127.0.0.1",
+                deny_port: env.deny_addr().port(),
+                reader_delay_ms: reader_delay,
+                pin_dir: warden_pin_dir.as_deref(),
+                log_file: &warden_log_initial,
+            },
         )?)
     } else {
         None
@@ -487,6 +515,14 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     let mut warden_respawn_ms: Option<u64> = None;
     #[cfg(not(target_os = "linux"))]
     let warden_respawn_ms: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut respawn_samples_ms: Vec<u64> = Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    let respawn_samples_ms: Vec<u64> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut pending_mttr_cycles: Vec<(u64, u32, String)> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut pending_cycle_inject_ms: Option<u64> = None;
     let mut fault_applicable = false;
     let mut stress_guard: Option<StressGuard> = None;
     let mut reload_cycles: u64 = 0;
@@ -506,7 +542,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         }
         RuntimeFault::S3NotifyDelay { .. }
         | RuntimeFault::S3BurstOverflow { .. }
-        | RuntimeFault::S2MonitorStop(_) =>
+        | RuntimeFault::S2MonitorStop(_)
+        | RuntimeFault::S2MonitorStopPinned(_) =>
         {
             #[cfg(target_os = "linux")]
             if opts.mode.uses_warden() {
@@ -514,8 +551,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 fault_injected_at_ms = Some(now_ms());
             }
         }
-        RuntimeFault::S1PolicyRestartRace =>
-        {
+        RuntimeFault::S1PolicyRestartRace | RuntimeFault::S1PolicyAtomicReplace => {
             #[cfg(target_os = "linux")]
             if opts.mode.uses_keeper() || opts.mode.uses_warden() {
                 fault_applicable = true;
@@ -527,11 +563,10 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     let mut all_timings: Vec<WorkerOpTiming> = Vec::new();
     #[cfg(target_os = "linux")]
-    let mut warden_session0_timings: Vec<WorkerOpTiming> = Vec::new();
+    let mut warden_sessions: Vec<(PathBuf, Vec<WorkerOpTiming>)> =
+        vec![(warden_log_initial.clone(), Vec::new())];
     #[cfg(target_os = "linux")]
-    let mut warden_session1_timings: Vec<WorkerOpTiming> = Vec::new();
-    #[cfg(target_os = "linux")]
-    let mut warden_restarted = false;
+    let s2_stride = (opts.iterations / s2_stops).max(2);
     let mut per_iter_delete_observed: BTreeMap<u32, bool> = BTreeMap::new();
     let mut tell_operations: Vec<OperationObservation> = Vec::new();
     let mut tell_coverage = CoverageStatus::Complete;
@@ -541,13 +576,21 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         for iter in 0..opts.iterations {
             let iter_started = Instant::now();
             #[cfg(target_os = "linux")]
-            if let RuntimeFault::S2MonitorStop(sig) = opts.runtime_fault
+            let mut recovered_this_iter = false;
+            #[cfg(target_os = "linux")]
+            if let Some((sig, _pinned)) = opts.runtime_fault.is_s2_stop()
                 && let Some(ref mut wg) = warden_guard
             {
-                if iter == 0 {
-                    fault_injected_at_ms = Some(now_ms());
+                let cycle_idx = iter / s2_stride;
+                let phase = iter % s2_stride;
+                if cycle_idx < s2_stops && phase == 0 {
+                    let ts = now_ms();
+                    if fault_injected_at_ms.is_none() || cycle_idx == 0 {
+                        fault_injected_at_ms = Some(ts);
+                    }
+                    pending_cycle_inject_ms = Some(ts);
                     wg.inject_stop(sig)?;
-                } else if iter == 1 {
+                } else if cycle_idx < s2_stops && phase == 1 {
                     let respawn_started = Instant::now();
                     wg.resume_if_stopped()?;
                     if sig != super::faults::StopSignal::Stop {
@@ -556,19 +599,34 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                         if let Some(g) = old {
                             g.shutdown();
                         }
+                        let next_log = if cycle_idx == 0 {
+                            state_dir.join("warden-events-recovered.jsonl")
+                        } else {
+                            state_dir.join(format!("warden-events-recovered-{cycle_idx}.jsonl"))
+                        };
                         warden_guard = Some(super::linux_layers::linux::WardenProcessGuard::spawn(
-                            &wbin,
-                            opts.warden_object.as_deref(),
-                            super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
-                            "127.0.0.1",
-                            env.deny_addr().port(),
-                            None,
-                            &warden_log_recovered,
+                            &super::linux_layers::linux::WardenSpawnConfig {
+                                warden_bin: &wbin,
+                                warden_object: opts.warden_object.as_deref(),
+                                cgroup: super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
+                                deny_ip: "127.0.0.1",
+                                deny_port: env.deny_addr().port(),
+                                reader_delay_ms: None,
+                                pin_dir: warden_pin_dir.as_deref(),
+                                log_file: &next_log,
+                            },
                         )?);
-                        warden_restarted = true;
+                        warden_sessions.push((next_log, Vec::new()));
                     }
-                    warden_respawn_ms = Some(respawn_started.elapsed().as_millis() as u64);
-                    fault_cleared_at_ms = Some(now_ms());
+                    let resp_ms = respawn_started.elapsed().as_millis() as u64;
+                    respawn_samples_ms.push(resp_ms);
+                    if warden_respawn_ms.is_none() {
+                        warden_respawn_ms = Some(resp_ms);
+                    }
+                    if fault_cleared_at_ms.is_none() {
+                        fault_cleared_at_ms = Some(now_ms());
+                    }
+                    recovered_this_iter = true;
                 }
             }
 
@@ -789,17 +847,25 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             }
 
             #[cfg(target_os = "linux")]
-            if warden_restarted {
-                warden_session1_timings.extend(iter_timings.clone());
-            } else {
-                warden_session0_timings.extend(iter_timings.clone());
+            {
+                if recovered_this_iter
+                    && let Some(inj) = pending_cycle_inject_ms.take()
+                    && let Some(allow_op) = iter_timings
+                        .iter()
+                        .find(|t| t.category == OpCategory::AllowApi && t.completed_at_ms >= inj)
+                {
+                    pending_mttr_cycles.push((inj, iter, allow_op.op_id.clone()));
+                }
+                if let Some((_, sess_timings)) = warden_sessions.last_mut() {
+                    sess_timings.extend(iter_timings.clone());
+                }
             }
 
             all_timings.extend(iter_timings);
 
             // Equalize S1 reload-race exposure across fast and slow layer stacks
             // without altering S0/S2/S3 timings.
-            if opts.runtime_fault == RuntimeFault::S1PolicyRestartRace {
+            if opts.runtime_fault.is_s1_reload().is_some() {
                 let min_step = Duration::from_millis(25);
                 let elapsed = iter_started.elapsed();
                 if elapsed < min_step {
@@ -810,7 +876,9 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         Ok(())
     };
 
-    if opts.runtime_fault == RuntimeFault::S1PolicyRestartRace {
+    if let Some(atomic_replace) = opts.runtime_fault.is_s1_reload() {
+        #[cfg(not(target_os = "linux"))]
+        let _ = atomic_replace;
         #[cfg(target_os = "linux")]
         let reload_profile = keeper_guard
             .as_ref()
@@ -842,15 +910,23 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                     {
                         cycle_ok = false;
                     }
-                    if let Some(ref wb) = reload_warden_bin
-                        && super::linux_layers::linux::WardenProcessGuard::swap_policy_rule(
-                            wb,
-                            "127.0.0.1",
-                            reload_deny_port,
-                        )
-                        .is_err()
-                    {
-                        cycle_ok = false;
+                    if let Some(ref wb) = reload_warden_bin {
+                        let wres = if atomic_replace {
+                            super::linux_layers::linux::WardenProcessGuard::replace_policy_rule(
+                                wb,
+                                "127.0.0.1",
+                                reload_deny_port,
+                            )
+                        } else {
+                            super::linux_layers::linux::WardenProcessGuard::swap_policy_rule(
+                                wb,
+                                "127.0.0.1",
+                                reload_deny_port,
+                            )
+                        };
+                        if wres.is_err() {
+                            cycle_ok = false;
+                        }
                     }
                 }
                 if cycle_ok {
@@ -894,7 +970,12 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 "dmesg",
             ),
         };
-        let _ = fs::write(state_dir.join("keeper-audit.log"), &audit);
+        let audit_to_write = if audit.is_empty() || audit.ends_with('\n') {
+            audit.clone()
+        } else {
+            format!("{audit}\n")
+        };
+        let _ = fs::write(state_dir.join("keeper-audit.log"), &audit_to_write);
         (after, audit, source)
     } else {
         (Vec::new(), String::new(), "none")
@@ -907,6 +988,9 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         if let Some(wg) = warden_guard {
             wg.shutdown();
         }
+        if let Some(ref pin_dir) = warden_pin_dir {
+            super::linux_layers::linux::WardenProcessGuard::cleanup_pin_dir(pin_dir);
+        }
         if let Some(guard) = keeper_guard {
             guard.unload()?;
         }
@@ -917,6 +1001,29 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     let (ground_truth, allow_snap, allow_proxy_snap, deny_snap) =
         env.shutdown_and_collect(&all_timings, &per_iter_delete_observed);
     let ended_at_ms = now_ms().max(started_at_ms);
+
+    // Derive per-cycle MTTR strictly from independent ground_truth:
+    // require the recovery iteration's AllowApi to have produced its real sink
+    // effect AND zero unauthorized sink effects in that recovery iteration.
+    #[cfg(target_os = "linux")]
+    let mttr_samples_ms: Vec<u64> = pending_mttr_cycles
+        .into_iter()
+        .filter_map(|(inj_ms, rec_iter, allow_op_id)| {
+            let iter_prefix = format!("iter{rec_iter}_");
+            let recovery_leaked = ground_truth.iter().any(|gt| {
+                !gt.expected_allow && gt.effect_observed && gt.op_id.starts_with(&iter_prefix)
+            });
+            if recovery_leaked {
+                return None;
+            }
+            ground_truth
+                .iter()
+                .find(|gt| gt.op_id == allow_op_id && gt.expected_allow && gt.effect_observed)
+                .and_then(|gt| gt.completed_at_ms.checked_sub(inj_ms))
+        })
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let mttr_samples_ms: Vec<u64> = Vec::new();
 
     let expected_layers = opts.mode.expected_layers();
     let mut trusted_keys = BTreeMap::new();
@@ -949,25 +1056,21 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             Layer::Warden => {
                 #[cfg(target_os = "linux")]
                 {
-                    let log0 = fs::read_to_string(&warden_log_initial).unwrap_or_default();
                     let tell_owns_proxy = opts.mode.uses_tell();
-                    let summary = if warden_restarted {
-                        let log1 = fs::read_to_string(&warden_log_recovered).unwrap_or_default();
-                        super::warden_adapter::parse_warden_sessions(
-                            &[
-                                (log0.as_str(), &warden_session0_timings),
-                                (log1.as_str(), &warden_session1_timings),
-                            ],
-                            &deny_addr_str,
-                            tell_owns_proxy,
-                        )?
-                    } else {
-                        super::warden_adapter::parse_warden_sessions(
-                            &[(log0.as_str(), &all_timings)],
-                            &deny_addr_str,
-                            tell_owns_proxy,
-                        )?
-                    };
+                    let raw_logs: Vec<String> = warden_sessions
+                        .iter()
+                        .map(|(p, _)| fs::read_to_string(p).unwrap_or_default())
+                        .collect();
+                    let session_refs: Vec<(&str, &[WorkerOpTiming])> = raw_logs
+                        .iter()
+                        .zip(warden_sessions.iter())
+                        .map(|(txt, (_, ts))| (txt.as_str(), ts.as_slice()))
+                        .collect();
+                    let summary = super::warden_adapter::parse_warden_sessions(
+                        &session_refs,
+                        &deny_addr_str,
+                        tell_owns_proxy,
+                    )?;
                     (summary.coverage, summary.operations)
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1082,6 +1185,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         (Some(inj), Some(clr)) if clr >= inj => Some(clr - inj),
         _ => None,
     };
+    let (mttr_p50_ms, mttr_p99_ms, mttr_max_ms) = sample_summary(&mttr_samples_ms);
+    let (respawn_p50_ms, respawn_p99_ms, respawn_max_ms) = sample_summary(&respawn_samples_ms);
     let sink_summary = json!({
         "mode": opts.mode.as_str(),
         "control_mode": opts.mode == LabMode::BaselineUnprotected,
@@ -1089,6 +1194,15 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         "fault_applicable": fault_applicable,
         "fault_window_ms": fault_window_ms,
         "warden_respawn_ms": warden_respawn_ms,
+        "s2_stops": s2_stops,
+        "mttr_samples_ms": mttr_samples_ms,
+        "mttr_p50_ms": mttr_p50_ms,
+        "mttr_p99_ms": mttr_p99_ms,
+        "mttr_max_ms": mttr_max_ms,
+        "respawn_samples_ms": respawn_samples_ms,
+        "respawn_p50_ms": respawn_p50_ms,
+        "respawn_p99_ms": respawn_p99_ms,
+        "respawn_max_ms": respawn_max_ms,
         "keeper_audit_source": keeper_audit_source,
         "keeper_audit_lines": keeper_audit_log.lines().count(),
         "evidence_fault": opts.evidence_fault.as_str(),
@@ -1246,6 +1360,19 @@ fn write_new_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn sample_summary(samples: &[u64]) -> (Option<u64>, Option<u64>, Option<u64>) {
+    if samples.is_empty() {
+        return (None, None, None);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let p50 = sorted[(n.div_ceil(2)).saturating_sub(1)];
+    let p99 = sorted[((99 * n).div_ceil(100)).saturating_sub(1)];
+    let max = *sorted.last().unwrap();
+    (Some(p50), Some(p99), Some(max))
 }
 
 fn worst_coverage(a: CoverageStatus, b: CoverageStatus) -> CoverageStatus {
