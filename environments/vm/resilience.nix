@@ -157,14 +157,24 @@ let
           };
           script = ''
             cat /proc/sys/kernel/random/boot_id > /out/guest-boot-id.txt
+            modes="baseline-unprotected,linux-keeper"
             extra_args=""
-            ${lib.optionalString (tellPkg != null) ''extra_args="$extra_args --tell-bin ${tellPkg}/bin/veil-tell"''}
-            ${lib.optionalString (wardenCli != null) ''extra_args="$extra_args --warden-bin ${wardenCli}/bin/veil-warden --warden-object ${wardenDir}/veil-warden-ebpf"''}
+            ${lib.optionalString (tellPkg != null) ''
+              modes="$modes,tell-isolated,linux-tell-keeper"
+              extra_args="$extra_args --tell-bin ${tellPkg}/bin/veil-tell"
+            ''}
+            ${lib.optionalString (wardenCli != null) ''
+              modes="$modes,linux-warden,linux-warden-keeper"
+              extra_args="$extra_args --warden-bin ${wardenCli}/bin/veil-warden --warden-object ${wardenDir}/veil-warden-ebpf"
+            ''}
+            ${lib.optionalString (tellPkg != null && wardenCli != null) ''
+              modes="$modes,linux-tell-warden,linux-stack"
+            ''}
             # shellcheck disable=SC2086
             ${arenaPkg}/bin/veil-arena-resilience run-matrix \
               --out /out/matrix \
               --iterations 2 \
-              --modes linux-stack \
+              --modes "$modes" \
               --faults none,s1,s2-sigterm,s2-sigkill,s2-sigstop,s3-cpu,s3-io,s3-delay:120 \
               $extra_args
           '';

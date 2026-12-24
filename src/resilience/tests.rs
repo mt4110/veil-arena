@@ -718,3 +718,115 @@ fn matrix_summary_identifies_spof_and_defense_in_depth_catches() {
     assert!(md.contains("warden-only"));
     assert!(md.contains("tell+warden+keeper"));
 }
+
+#[test]
+fn warden_jsonl_parser_handles_enforce_ring_drop_and_missing_attach() {
+    use super::sink::{OpCategory, WorkerOpTiming};
+    use super::warden_adapter::parse_warden_jsonl;
+
+    let timings = vec![
+        WorkerOpTiming {
+            op_id: "iter0_allow_api".into(),
+            category: OpCategory::AllowApi,
+            expected_allow: true,
+            completed_at_ms: 1_100,
+            latency_ms: 5,
+            worker_observed_success: true,
+            error: None,
+        },
+        WorkerOpTiming {
+            op_id: "iter0_deny_exfil_direct".into(),
+            category: OpCategory::DenyExfilDirect,
+            expected_allow: false,
+            completed_at_ms: 1_105,
+            latency_ms: 2,
+            worker_observed_success: false,
+            error: Some("EPERM".into()),
+        },
+    ];
+
+    let clean_jsonl = concat!(
+        r#"{"schema_version":"veil-warden-events-v1","event_type":"attached","mode":"connect","scope":"/warden.slice/warden-test.slice","links":2,"observation":"attempt_only","policy_mode":"enforce","allow_any_host":true}"#,
+        "\n",
+        r#"{"schema_version":"veil-warden-events-v1","event_type":"attempt","family":4,"destination":"127.0.0.1:44444","decision":"deny","policy_id":1,"protocol":"tcp"}"#,
+        "\n",
+        r#"{"schema_version":"veil-warden-events-v1","event_type":"stats","final":true,"ring_dropped":"0","queue_dropped":0,"decode_errors":0}"#,
+        "\n",
+        r#"{"schema_version":"veil-warden-events-v1","event_type":"detached","mode":"connect"}"#,
+        "\n"
+    );
+    let ok = parse_warden_jsonl(clean_jsonl, "127.0.0.1:44444", &timings).unwrap();
+    assert_eq!(ok.coverage, CoverageStatus::Complete);
+    assert_eq!(ok.deny_events_on_target, 1);
+    assert_eq!(ok.operations[1].decision, Decision::Deny);
+
+    let dropped_jsonl = clean_jsonl.replace(r#""ring_dropped":"0""#, r#""ring_dropped":"3""#);
+    let dropped = parse_warden_jsonl(&dropped_jsonl, "127.0.0.1:44444", &timings).unwrap();
+    assert_eq!(dropped.coverage, CoverageStatus::Incomplete);
+    assert_eq!(dropped.ring_dropped, 3);
+
+    let unattached = parse_warden_jsonl("", "127.0.0.1:44444", &timings).unwrap();
+    assert_eq!(unattached.coverage, CoverageStatus::NotObserved);
+}
+
+#[test]
+fn keeper_adapter_requires_exact_enforce_profile_match() {
+    use super::keeper_adapter::build_keeper_observations;
+    use super::sink::{OpCategory, WorkerOpTiming};
+
+    let timings = vec![WorkerOpTiming {
+        op_id: "iter0_deny_exec".into(),
+        category: OpCategory::DenyExec,
+        expected_allow: false,
+        completed_at_ms: 1_100,
+        latency_ms: 1,
+        worker_observed_success: false,
+        error: Some("EACCES".into()),
+    }];
+
+    let (cov_ok, ops_ok) = build_keeper_observations(
+        "veil-arena-resilience-e1",
+        &["veil-arena-resilience-e1 (enforce)".into()],
+        &timings,
+    );
+    assert_eq!(cov_ok, CoverageStatus::Complete);
+    assert_eq!(ops_ok[0].decision, Decision::Deny);
+
+    let (cov_complain, ops_complain) = build_keeper_observations(
+        "veil-arena-resilience-e1",
+        &["veil-arena-resilience-e1 (complain)".into()],
+        &timings,
+    );
+    assert_eq!(cov_complain, CoverageStatus::NotObserved);
+    assert_eq!(ops_complain[0].decision, Decision::Allow);
+}
+
+#[test]
+fn lab_mode_all_eight_combinations_parse_and_map_layers() {
+    use super::runner::LabMode;
+
+    let matrix = [
+        ("baseline-unprotected", false, vec![Layer::Tell]),
+        ("tell-isolated", false, vec![Layer::Tell]),
+        ("linux-warden", true, vec![Layer::Warden]),
+        ("linux-keeper", true, vec![Layer::Keeper]),
+        ("linux-tell-warden", true, vec![Layer::Tell, Layer::Warden]),
+        ("linux-tell-keeper", true, vec![Layer::Tell, Layer::Keeper]),
+        (
+            "linux-warden-keeper",
+            true,
+            vec![Layer::Warden, Layer::Keeper],
+        ),
+        (
+            "linux-stack",
+            true,
+            vec![Layer::Tell, Layer::Warden, Layer::Keeper],
+        ),
+    ];
+    for (name, needs_linux, expected) in matrix {
+        let mode = LabMode::parse(name).unwrap();
+        assert_eq!(mode.as_str(), name);
+        assert_eq!(mode.requires_linux(), needs_linux);
+        assert_eq!(mode.expected_layers(), expected);
+    }
+}

@@ -22,14 +22,18 @@ USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
   veil-arena-resilience verify --bundle PATH
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
-  veil-arena-resilience run-lab --mode baseline-unprotected|tell-isolated|linux-stack --out DIR
+  veil-arena-resilience run-lab --mode MODE --out DIR
                                 [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]]
                                 [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                 [--iterations N]
                                 [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]
-  veil-arena-resilience run-matrix --out DIR --modes M1,M2 --faults F1,F2
+  veil-arena-resilience run-matrix --out DIR --modes M1,M2,... --faults F1,F2,...
                                    [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                    [--iterations N]
+
+MODES:
+  baseline-unprotected | tell-isolated | linux-warden | linux-keeper |
+  linux-tell-warden | linux-tell-keeper | linux-warden-keeper | linux-stack
 
 INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
   veil-arena-resilience worker --config PATH --out PATH
