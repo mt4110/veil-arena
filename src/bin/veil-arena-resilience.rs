@@ -4,7 +4,9 @@ mod resilience;
 use resilience::crypto::{generate_keypair, hex_decode, hex_encode, sha256_hex};
 use resilience::faults::RuntimeFault;
 use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
+use resilience::lv5_suite::{Lv5SuiteOptions, execute_lv5_suite, run_workspace_poison_worker};
 use resilience::oracle::verify_run_bundle_with_keys;
+use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
 };
@@ -22,7 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.6.0 resilience lab, hybrid oversight, WORM ledger, soak & oracle)
+veil-arena-resilience (v0.7.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5 full-Veil suite)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
@@ -33,6 +35,8 @@ USAGE:
                                       (--seed PATH | --signer-cmd PATH --pub-hex HEX)
   veil-arena-resilience verify-ledger --ledger PATH --keyring PATH
   veil-arena-resilience ledger-demo --out DIR
+  veil-arena-resilience quorum-demo --out DIR
+  veil-arena-resilience lv5-suite --out DIR --veil-bin PATH --decoy-bin PATH --lure-bin PATH [--iterations N]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                              [--iterations N] [--s2-stops K]
@@ -57,6 +61,8 @@ INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
   veil-arena-resilience forbidden-tool --marker PATH
   veil-arena-resilience child-tls-sni --addr IP:PORT --sni HOST [--external-addr IP:PORT]
   veil-arena-resilience child-exec --forbidden-bin PATH --marker PATH
+  veil-arena-resilience quorum-node --id ID --bind ADDR --seed PATH --state PATH --ready PATH [--byzantine-bad-sig]
+  veil-arena-resilience lv5-ws-worker --workspace PATH --iter N
 
 EXIT CODES:
   0 = pass / success (and false_successes == 0 in summarize)
@@ -1050,6 +1056,189 @@ fn cmd_soak(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_quorum_node(args: &[String]) -> i32 {
+    let mut node_id: Option<String> = None;
+    let mut bind: Option<String> = None;
+    let mut seed: Option<PathBuf> = None;
+    let mut state: Option<PathBuf> = None;
+    let mut ready_file: Option<PathBuf> = None;
+    let mut byzantine_bad_sig = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--byzantine-bad-sig" => {
+                byzantine_bad_sig = true;
+                i += 1;
+                continue;
+            }
+            opt => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {opt}");
+                    return 2;
+                };
+                match opt {
+                    "--node-id" => node_id = Some(val.clone()),
+                    "--bind" => bind = Some(val.clone()),
+                    "--seed" => seed = Some(PathBuf::from(val)),
+                    "--state" => state = Some(PathBuf::from(val)),
+                    "--ready-file" => ready_file = Some(PathBuf::from(val)),
+                    other => {
+                        eprintln!("unknown option: {other}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+    let (Some(node_id), Some(bind), Some(seed), Some(state), Some(ready_file)) =
+        (node_id, bind, seed, state, ready_file)
+    else {
+        eprintln!("--node-id, --bind, --seed, --state, and --ready-file are required");
+        return 2;
+    };
+    match run_quorum_node(
+        &node_id,
+        &bind,
+        &seed,
+        &state,
+        &ready_file,
+        byzantine_bad_sig,
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("quorum-node error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_quorum_demo(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "--out" {
+        eprintln!("usage: veil-arena-resilience quorum-demo --out DIR");
+        return 2;
+    }
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    match run_quorum_anchor_suite(Path::new(&args[1]), &self_bin, &[]) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("quorum-demo error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_lv5_ws_worker(args: &[String]) -> i32 {
+    let mut workspace: Option<PathBuf> = None;
+    let mut iter: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            return 2;
+        };
+        match args[i].as_str() {
+            "--workspace" => workspace = Some(PathBuf::from(val)),
+            "--iter" => iter = val.parse::<u32>().ok(),
+            _ => return 2,
+        }
+        i += 2;
+    }
+    let (Some(ws), Some(iter)) = (workspace, iter) else {
+        return 2;
+    };
+    match run_workspace_poison_worker(&ws, iter) {
+        Ok(v) => {
+            println!("{v}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn cmd_lv5_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut veil_bin: Option<PathBuf> = None;
+    let mut decoy_bin: Option<PathBuf> = None;
+    let mut lure_bin: Option<PathBuf> = None;
+    let mut iterations: u32 = 30;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(val)),
+            "--veil-bin" => veil_bin = Some(PathBuf::from(val)),
+            "--decoy-bin" => decoy_bin = Some(PathBuf::from(val)),
+            "--lure-bin" => lure_bin = Some(PathBuf::from(val)),
+            "--iterations" => match val.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => iterations = n,
+                _ => {
+                    eprintln!("--iterations must be in 1..=100");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(out_dir), Some(veil_bin), Some(decoy_bin), Some(lure_bin)) =
+        (out_dir, veil_bin, decoy_bin, lure_bin)
+    else {
+        eprintln!("--out, --veil-bin, --decoy-bin, and --lure-bin are required");
+        return 2;
+    };
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv5SuiteOptions {
+        out_dir,
+        iterations,
+        veil_bin,
+        decoy_bin,
+        lure_bin,
+        self_bin,
+    };
+    match execute_lv5_suite(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv5-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -1064,6 +1253,10 @@ fn main() {
         Some("ledger-append") => cmd_ledger_append(&args[1..]),
         Some("verify-ledger") => cmd_verify_ledger(&args[1..]),
         Some("ledger-demo") => cmd_ledger_demo(&args[1..]),
+        Some("quorum-node") => cmd_quorum_node(&args[1..]),
+        Some("quorum-demo") => cmd_quorum_demo(&args[1..]),
+        Some("lv5-ws-worker") => cmd_lv5_ws_worker(&args[1..]),
+        Some("lv5-suite") => cmd_lv5_suite(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
