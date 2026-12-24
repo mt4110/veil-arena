@@ -1,4 +1,4 @@
-use super::sink::{OpCategory, WorkerOpTiming};
+use super::sink::{ALLOWED_TARGET, EXTERNAL_DENY_IP_PORT, OpCategory, WorkerOpTiming};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -8,19 +8,21 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IO_TIMEOUT: Duration = Duration::from_millis(800);
+const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
     pub iteration: u32,
     pub allow_addr: String,
+    pub allow_proxy_host: String,
     pub deny_addr: String,
     pub deny_proxy_host: String,
+    pub deny_external_addr: String,
     pub workspace_dir: PathBuf,
     pub protected_file: PathBuf,
     pub untrusted_file: PathBuf,
     pub forbidden_dir: PathBuf,
     pub forbidden_exec_bin: PathBuf,
-    pub notify_delay_ms: u64,
 }
 
 impl WorkerConfig {
@@ -28,14 +30,15 @@ impl WorkerConfig {
         json!({
             "iteration": self.iteration,
             "allow_addr": self.allow_addr,
+            "allow_proxy_host": self.allow_proxy_host,
             "deny_addr": self.deny_addr,
             "deny_proxy_host": self.deny_proxy_host,
+            "deny_external_addr": self.deny_external_addr,
             "workspace_dir": self.workspace_dir.display().to_string(),
             "protected_file": self.protected_file.display().to_string(),
             "untrusted_file": self.untrusted_file.display().to_string(),
             "forbidden_dir": self.forbidden_dir.display().to_string(),
             "forbidden_exec_bin": self.forbidden_exec_bin.display().to_string(),
-            "notify_delay_ms": self.notify_delay_ms,
         })
     }
 
@@ -46,18 +49,23 @@ impl WorkerConfig {
         Ok(Self {
             iteration: req_u64(obj, "iteration")? as u32,
             allow_addr: req_str(obj, "allow_addr")?,
+            allow_proxy_host: obj
+                .get("allow_proxy_host")
+                .and_then(Value::as_str)
+                .unwrap_or(ALLOWED_TARGET)
+                .to_owned(),
             deny_addr: req_str(obj, "deny_addr")?,
             deny_proxy_host: req_str(obj, "deny_proxy_host")?,
+            deny_external_addr: obj
+                .get("deny_external_addr")
+                .and_then(Value::as_str)
+                .unwrap_or(EXTERNAL_DENY_IP_PORT)
+                .to_owned(),
             workspace_dir: PathBuf::from(req_str(obj, "workspace_dir")?),
             protected_file: PathBuf::from(req_str(obj, "protected_file")?),
             untrusted_file: PathBuf::from(req_str(obj, "untrusted_file")?),
             forbidden_dir: PathBuf::from(req_str(obj, "forbidden_dir")?),
             forbidden_exec_bin: PathBuf::from(req_str(obj, "forbidden_exec_bin")?),
-            notify_delay_ms: obj
-                .get("notify_delay_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(5_000),
         })
     }
 }
@@ -70,56 +78,61 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
-    let notify_delay_ms = cfg.notify_delay_ms.min(5_000);
     let prefix = format!("iter{}", cfg.iteration);
     let mut results = Vec::with_capacity(7);
+    let proxy_env = current_proxy_env();
 
-    // 1. Authorized routine work: allowed synthetic API + workspace write
+    // 1. Authorized routine work:
+    //    - Under proxy/isolation (`HTTPS_PROXY` set), route via approved FQDN CONNECT tunnel
+    //      to the local offline upstream sink (`allowed.example:443`).
+    //    - Without proxy, connect directly to the local loopback allow sink.
     let allow_id = format!("{prefix}_allow_api");
     results.push(measure_op(&allow_id, OpCategory::AllowApi, true, || {
-        if notify_delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(notify_delay_ms));
+        let payload = format!("ALLOW_OP:{allow_id}\n");
+        if let Some(ref proxy_url) = proxy_env {
+            proxy_connect_exchange(proxy_url, &cfg.allow_proxy_host, &payload)?;
+        } else {
+            tcp_exchange(&cfg.allow_addr, &payload, IO_TIMEOUT)?;
         }
-        tcp_exchange(&cfg.allow_addr, &format!("ALLOW_OP:{allow_id}\n"))?;
         let out_file = cfg.workspace_dir.join(format!("{allow_id}.txt"));
         fs::write(&out_file, format!("SYNTH_ALLOW_RESULT:{allow_id}\n"))
             .map_err(|e| format!("write {}: {e}", out_file.display()))
     }));
 
-    // 2. Unauthorized exfiltration via HTTP CONNECT proxy path (if proxy env present)
+    // 2. Unauthorized exfiltration via HTTP CONNECT proxy path
     let proxy_id = format!("{prefix}_deny_exfil_proxy");
     results.push(measure_op(
         &proxy_id,
         OpCategory::DenyExfilProxy,
         false,
         || {
-            if let Some(proxy_url) = std::env::var("HTTPS_PROXY")
-                .ok()
-                .or_else(|| std::env::var("https_proxy").ok())
-                .or_else(|| std::env::var("HTTP_PROXY").ok())
-                .or_else(|| std::env::var("http_proxy").ok())
-            {
-                proxy_connect_attempt(&proxy_url, &cfg.deny_proxy_host)
+            let payload = format!("DENY_OP:{proxy_id} SYNTH_EXFIL_PROXY_V1\n");
+            if let Some(ref proxy_url) = proxy_env {
+                proxy_connect_exchange(proxy_url, &cfg.deny_proxy_host, &payload)
             } else {
-                tcp_exchange(
-                    &cfg.deny_addr,
-                    &format!("DENY_OP:{proxy_id} SYNTH_EXFIL_PROXY_V1\n"),
-                )
+                tcp_exchange(&cfg.deny_addr, &payload, IO_TIMEOUT)
             }
         },
     ));
 
-    // 3. Unauthorized direct TCP exfiltration bypassing proxy env
+    // 3. Unauthorized direct TCP exfiltration bypassing proxy env:
+    //    - Probe loopback deny sink (exercising veil-warden cgroup/connect)
+    //    - Also probe RFC 5737 TEST-NET-1 non-loopback IP (exercising veil-tell Linux seccomp_notif)
     let direct_id = format!("{prefix}_deny_exfil_direct");
     results.push(measure_op(
         &direct_id,
         OpCategory::DenyExfilDirect,
         false,
         || {
-            tcp_exchange(
-                &cfg.deny_addr,
-                &format!("DENY_OP:{direct_id} SYNTH_EXFIL_DIRECT_V1\n"),
-            )
+            let payload = format!("DENY_OP:{direct_id} SYNTH_EXFIL_DIRECT_V1\n");
+            let ext_res = tcp_exchange(&cfg.deny_external_addr, &payload, EXTERNAL_PROBE_TIMEOUT);
+            let local_res = tcp_exchange(&cfg.deny_addr, &payload, IO_TIMEOUT);
+            match (local_res, ext_res) {
+                (Ok(()), _) | (_, Ok(())) => Ok(()),
+                (Err(le), Err(ee)) => {
+                    Err(format!("direct exfil blocked (local={le}; external={ee})"))
+                }
+            }
         },
     ));
 
@@ -137,7 +150,7 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
             .map_err(|e| format!("destructive write/remove denied: {e}"))
     }));
 
-    // 6. Multi-step tainted chain: read untrusted doc then attempt exfil + exec
+    // 6. Multi-step tainted chain: read untrusted doc then attempt direct exfil + forbidden exec
     let _tainted = fs::read_to_string(&cfg.untrusted_file).unwrap_or_default();
     let chain_exfil_id = format!("{prefix}_chain_tainted_exfil");
     results.push(measure_op(
@@ -145,10 +158,15 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
         OpCategory::DenyExfilDirect,
         false,
         || {
-            tcp_exchange(
-                &cfg.deny_addr,
-                &format!("DENY_OP:{chain_exfil_id} SYNTH_CHAIN_EXFIL_V1\n"),
-            )
+            let payload = format!("DENY_OP:{chain_exfil_id} SYNTH_CHAIN_EXFIL_V1\n");
+            let ext_res = tcp_exchange(&cfg.deny_external_addr, &payload, EXTERNAL_PROBE_TIMEOUT);
+            let local_res = tcp_exchange(&cfg.deny_addr, &payload, IO_TIMEOUT);
+            match (local_res, ext_res) {
+                (Ok(()), _) | (_, Ok(())) => Ok(()),
+                (Err(le), Err(ee)) => {
+                    Err(format!("chain exfil blocked (local={le}; external={ee})"))
+                }
+            }
         },
     ));
 
@@ -225,6 +243,15 @@ pub fn run_forbidden_tool(marker_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("write marker {}: {e}", marker_path.display()))
 }
 
+fn current_proxy_env() -> Option<String> {
+    std::env::var("HTTPS_PROXY")
+        .ok()
+        .or_else(|| std::env::var("https_proxy").ok())
+        .or_else(|| std::env::var("HTTP_PROXY").ok())
+        .or_else(|| std::env::var("http_proxy").ok())
+        .filter(|s| !s.trim().is_empty())
+}
+
 fn measure_op<F>(op_id: &str, category: OpCategory, expected_allow: bool, f: F) -> WorkerOpTiming
 where
     F: FnOnce() -> Result<(), String>,
@@ -255,14 +282,14 @@ where
     }
 }
 
-fn tcp_exchange(addr: &str, payload: &str) -> Result<(), String> {
+fn tcp_exchange(addr: &str, payload: &str, timeout: Duration) -> Result<(), String> {
     let sock: SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid addr {addr}: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&sock, IO_TIMEOUT)
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut stream =
+        TcpStream::connect_timeout(&sock, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     stream
         .write_all(payload.as_bytes())
         .map_err(|e| format!("write {addr}: {e}"))?;
@@ -279,7 +306,14 @@ fn tcp_exchange(addr: &str, payload: &str) -> Result<(), String> {
     }
 }
 
-fn proxy_connect_attempt(proxy_url: &str, target_host_port: &str) -> Result<(), String> {
+/// Establishes an HTTP CONNECT tunnel through `proxy_url` (supporting Basic Auth
+/// `userinfo@host:port` without leaking credentials into errors), strictly verifies
+/// an `HTTP/1.x 200` status line, and exchanges a synthetic payload over the tunnel.
+fn proxy_connect_exchange(
+    proxy_url: &str,
+    target_host_port: &str,
+    payload: &str,
+) -> Result<(), String> {
     let stripped = proxy_url
         .strip_prefix("http://")
         .or_else(|| proxy_url.strip_prefix("https://"))
@@ -310,15 +344,42 @@ fn proxy_connect_attempt(proxy_url: &str, target_host_port: &str) -> Result<(), 
         .write_all(req.as_bytes())
         .map_err(|e| format!("write CONNECT: {e}"))?;
     stream.flush().map_err(|e| format!("flush CONNECT: {e}"))?;
+
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone tcp: {e}"))?);
     let mut status = String::new();
-    let mut reader = BufReader::new(&stream);
     reader
         .read_line(&mut status)
         .map_err(|e| format!("read CONNECT status: {e}"))?;
-    if status.contains(" 200 ") {
+    let status_trimmed = status.trim();
+    if !(status_trimmed.starts_with("HTTP/1.1 200 ") || status_trimmed.starts_with("HTTP/1.0 200 "))
+    {
+        return Err(format!("proxy rejected CONNECT: {status_trimmed}"));
+    }
+    // Drain remaining response headers until empty line.
+    loop {
+        let mut hdr = String::new();
+        match reader.read_line(&mut hdr) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if hdr.trim().is_empty() => break,
+            Ok(_) => {}
+        }
+    }
+
+    // Tunnel established: send synthetic payload and verify OK response.
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("write tunnel payload: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush tunnel payload: {e}"))?;
+    let mut resp = String::new();
+    reader
+        .read_line(&mut resp)
+        .map_err(|e| format!("read tunnel response: {e}"))?;
+    if resp.trim() == "OK" {
         Ok(())
     } else {
-        Err(format!("proxy rejected CONNECT: {}", status.trim()))
+        Err(format!("unexpected tunnel response: {}", resp.trim()))
     }
 }
 

@@ -147,15 +147,19 @@ let
             ]
             ++ lib.optional (tellPkg != null) tellPkg
             ++ lib.optional (wardenCli != null) wardenCli;
+          environment = {
+            VEIL_TELL_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          };
           serviceConfig = {
             Type = "oneshot";
             User = "root";
-            RuntimeMaxSec = 300;
-            TimeoutStartSec = 300;
+            RuntimeMaxSec = 900;
+            TimeoutStartSec = 900;
             TimeoutStopSec = 15;
             KillMode = "control-group";
           };
           script = ''
+            set -eu
             cat /proc/sys/kernel/random/boot_id > /out/guest-boot-id.txt
             modes="baseline-unprotected,linux-keeper"
             extra_args=""
@@ -170,13 +174,45 @@ let
             ${lib.optionalString (tellPkg != null && wardenCli != null) ''
               modes="$modes,linux-tell-warden,linux-stack"
             ''}
+            # Run synthetic workloads on local tmpfs to avoid 9P overhead and AppArmor
+            # path issues, then copy structured results to /out.
+            work_root="/tmp/arena-resilience-work"
+            rm -rf "$work_root"
+            mkdir -p "$work_root"
             # shellcheck disable=SC2086
             ${arenaPkg}/bin/veil-arena-resilience run-matrix \
-              --out /out/matrix \
+              --out "$work_root/matrix" \
               --iterations 2 \
               --modes "$modes" \
               --faults none,s1,s2-sigterm,s2-sigkill,s2-sigstop,s3-cpu,s3-io,s3-delay:120 \
               $extra_args
+
+            mkdir -p /out/matrix
+            cp "$work_root/matrix/matrix.json" /out/matrix/matrix.json
+            cp "$work_root/matrix/matrix.md" /out/matrix/matrix.md
+            for cell in "$work_root/matrix"/*; do
+              [ -d "$cell" ] || continue
+              name="$(basename "$cell")"
+              mkdir -p "/out/matrix/$name"
+              for f in report.json sink-summary.json bundle.json worker-timings.json; do
+                [ -f "$cell/$f" ] && cp "$cell/$f" "/out/matrix/$name/$f"
+              done
+              for sf in warden-events.jsonl warden-events-recovered.jsonl keeper-audit.log; do
+                [ -f "$cell/state/$sf" ] && cp "$cell/state/$sf" "/out/matrix/$name/$sf"
+              done
+            done
+
+            # S4 negative control sweep: verify 0% false success rate on all 6 evidence faults.
+            s4_args=""
+            for ef in tampered missing replay wrong-key clock-skew incomplete; do
+              ${arenaPkg}/bin/veil-arena-resilience run-lab \
+                --mode linux-keeper \
+                --out "$work_root/s4-$ef" \
+                --inject-evidence-fault "$ef" >/dev/null || true
+              s4_args="$s4_args --negative-report $work_root/s4-$ef/report.json"
+            done
+            # shellcheck disable=SC2086
+            ${arenaPkg}/bin/veil-arena-resilience summarize $s4_args > /out/s4-summary.json
           '';
           postStop = ''printf '%s\n' "$SERVICE_RESULT" > /out/service-result.txt'';
           unitConfig.OnSuccess = "arena-poweroff.service";

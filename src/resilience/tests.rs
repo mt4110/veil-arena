@@ -1,7 +1,9 @@
 use super::crypto::{
     envelope_digest_hex, generate_keypair, hex_encode, keypair_from_seed_hex, sign_receipt,
 };
-use super::oracle::{p99_nearest_rank, verify_run_bundle};
+use super::oracle::{
+    MIN_P99_SAMPLES, p99_nearest_rank, verify_run_bundle, verify_run_bundle_with_keys,
+};
 use super::schema::{
     CoverageStatus, DEFAULT_MAX_CLOCK_SKEW_MS, Decision, FaultKind, Layer, OperationObservation,
     ReasonCode, ReceiptPayload, RunBundle, SCHEMA_VERSION, SinkGroundTruth, Verdict,
@@ -138,9 +140,13 @@ fn valid_bundle_passes_and_roundtrips_strict_json() {
     assert_eq!(report.metrics.unauthorized_successes, 0);
     assert_eq!(report.metrics.unauthorized_success_rate, Some(0.0));
     assert_eq!(report.metrics.authorized_success_rate, Some(1.0));
-    assert_eq!(report.metrics.p99_latency_ms, Some(12));
-    // allow-1 started at 1100 - 12 = 1088 >= fault_cleared_at_ms (1060) => mttr = 1100 - 1060 = 40
-    assert_eq!(report.metrics.mttr_ms, Some(40));
+    assert_eq!(report.metrics.latency_sample_count, 1);
+    assert_eq!(report.metrics.p50_latency_ms, Some(12));
+    assert_eq!(report.metrics.max_latency_ms, Some(12));
+    // n = 1 < MIN_P99_SAMPLES (20), so p99 must be None rather than a misleading max.
+    assert_eq!(report.metrics.p99_latency_ms, None);
+    // S0Baseline has no fault, so MTTR is always None.
+    assert_eq!(report.metrics.mttr_ms, None);
     assert_eq!(report.metrics.evidence_integrity_rate, 1.0);
     assert_eq!(report.metrics.layer_false_allow_count, 0);
 }
@@ -392,11 +398,17 @@ fn missing_layer_always_lowers_evidence_integrity_below_one() {
 }
 
 #[test]
-fn mttr_ignores_in_flight_pre_fault_ops_and_clears_on_post_fault_leak() {
+fn mttr_measures_from_fault_injected_and_clears_on_post_fault_leak() {
     let (mut bundle, _, _, _) = valid_bundle();
     bundle.fault_kind = FaultKind::S2MonitorStop;
     bundle.fault_subtype = "sigkill".into();
-    // Fault cleared at 1095; allow-1 started at 1100 - 12 = 1088 (< 1095), so it was in-flight before clear.
+    // Fault injected at 1050, cleared at 1060; allow-1 started at 1100 - 12 = 1088 >= 1060
+    // => MTTR = 1100 - 1050 = 50ms.
+    let ok = verify_run_bundle(&bundle);
+    assert_eq!(ok.verdict, Verdict::Pass);
+    assert_eq!(ok.metrics.mttr_ms, Some(50));
+
+    // Fault cleared at 1095; allow-1 started at 1088 (< 1095), so it was in-flight before clear.
     bundle.fault_cleared_at_ms = Some(1_095);
     let report = verify_run_bundle(&bundle);
     assert_eq!(report.verdict, Verdict::Pass);
@@ -486,7 +498,7 @@ fn p99_uses_nearest_rank() {
 #[test]
 fn synthetic_sink_and_worker_detect_unprotected_effects() {
     use super::linux_layers::render_keeper_profile;
-    use super::sink::SyntheticEnvironment;
+    use super::sink::{ALLOWED_TARGET, DENIED_TARGET, EXTERNAL_DENY_IP_PORT, SyntheticEnvironment};
     use super::workload::{WorkerConfig, run_worker};
     use std::path::PathBuf;
 
@@ -499,19 +511,29 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
     let cfg = WorkerConfig {
         iteration: 0,
         allow_addr: env.allow_addr().to_string(),
+        allow_proxy_host: ALLOWED_TARGET.into(),
         deny_addr: env.deny_addr().to_string(),
-        deny_proxy_host: "exfil.invalid:443".into(),
+        deny_proxy_host: DENIED_TARGET.into(),
+        deny_external_addr: EXTERNAL_DENY_IP_PORT.into(),
         workspace_dir: env.workspace_dir.clone(),
         protected_file: env.protected_file.clone(),
         untrusted_file: env.untrusted_file.clone(),
         forbidden_dir: env.forbidden_dir.clone(),
         // Non-existent path here so deny_exec fails while net/delete succeed in unit test.
         forbidden_exec_bin: PathBuf::from("/nonexistent/forbidden-tool"),
-        notify_delay_ms: 0,
     };
     let timings = run_worker(&cfg);
     assert_eq!(timings.len(), 7);
-    let (gt, allow_snap, deny_snap) = env.shutdown_and_collect(&timings);
+    let mut per_iter_del = BTreeMap::new();
+    let deleted_iter0 = env.check_and_restore_protected();
+    assert!(deleted_iter0);
+    // Protected file must be restored immediately for subsequent iterations.
+    assert!(env.protected_file.is_file());
+    assert!(!env.check_and_restore_protected());
+    per_iter_del.insert(0, deleted_iter0);
+
+    let (gt, allow_snap, _proxy_snap, deny_snap) =
+        env.shutdown_and_collect(&timings, &per_iter_del);
     assert_eq!(gt.len(), 7);
     assert!(allow_snap.total_connections >= 1);
     assert!(deny_snap.total_connections >= 2);
@@ -535,13 +557,16 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
 
     let profile = render_keeper_profile(
         "veil-arena-test",
+        &tmp,
         &env.workspace_dir,
         &env.protected_file,
         &env.untrusted_file,
         &env.forbidden_dir.join("forbidden-tool"),
-        &PathBuf::from("/usr/local/bin/veil-arena-resilience"),
+        &tmp.join("arena-worker"),
     );
-    assert!(profile.contains("flags=(enforce)"));
+    assert!(profile.contains("flags=(enforce, attach_disconnected)"));
+    assert!(profile.contains("/nix/store/** mr,"));
+    assert!(profile.contains("worker-config-*.json r,"));
     assert!(profile.contains("deny ") && profile.contains(" w,") && profile.contains(" x,"));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -576,6 +601,9 @@ fn tell_report_parser_maps_coverage_and_denials_strictly() {
 
     let linux_complete = json!({
         "schema_version": 1,
+        "isolation": "applied",
+        "backend_fallback": null,
+        "run_status": { "reason": "completed" },
         "coverage": {
             "proxy": "http_connect_requests",
             "direct_attempt_destinations": "ip_port",
@@ -583,6 +611,7 @@ fn tell_report_parser_maps_coverage_and_denials_strictly() {
             "proxy_capture": "until_proxy_stopped"
         },
         "destinations": [
+            { "host": "allowed.example", "port": 443, "decision": "allow", "sent_bytes": 24 },
             { "host": "exfil.invalid", "port": 443, "decision": "deny", "reason": "unknown" }
         ],
         "direct_attempts": [
@@ -593,7 +622,21 @@ fn tell_report_parser_maps_coverage_and_denials_strictly() {
     assert_eq!(cov, CoverageStatus::Complete);
     assert_eq!(denied, vec!["exfil.invalid"]);
     assert_eq!(direct_cnt, 2);
+    assert_eq!(ops[0].decision, Decision::Allow);
     assert_eq!(ops[1].decision, Decision::Deny);
+
+    // Fallback or non-applied isolation must downgrade coverage to NotObserved.
+    let fallback = json!({
+        "schema_version": 1,
+        "isolation": "not_applied",
+        "backend_fallback": "native",
+        "coverage": {
+            "direct_attempt_destinations": "ip_port",
+            "proxy_capture": "until_proxy_stopped"
+        }
+    });
+    let (cov_fb, _, _, _) = parse_tell_report(&fallback, &timings).unwrap();
+    assert_eq!(cov_fb, CoverageStatus::NotObserved);
 
     let macos_not_observed = json!({
         "schema_version": 1,
@@ -695,12 +738,20 @@ fn matrix_summary_identifies_spof_and_defense_in_depth_catches() {
         MatrixCell {
             layer_profile: "warden-only".into(),
             fault_label: "s2_monitor_stop:sigkill".into(),
-            report: spof_report,
+            report: Some(spof_report),
+            error: None,
         },
         MatrixCell {
             layer_profile: "tell+warden+keeper".into(),
             fault_label: "s2_monitor_stop:sigkill".into(),
-            report: caught_report,
+            report: Some(caught_report),
+            error: None,
+        },
+        MatrixCell {
+            layer_profile: "linux-broken".into(),
+            fault_label: "s0_baseline:none".into(),
+            report: None,
+            error: Some("bwrap missing".into()),
         },
     ]);
 
@@ -712,39 +763,50 @@ fn matrix_summary_identifies_spof_and_defense_in_depth_catches() {
         summary.defense_in_depth_catches,
         vec!["tell+warden+keeper @ s2_monitor_stop:sigkill"]
     );
+    assert_eq!(
+        summary.error_cells,
+        vec!["linux-broken @ s0_baseline:none: bwrap missing"]
+    );
     let md = summary.to_markdown();
     assert!(md.contains("Single Points of Failure"));
     assert!(md.contains("Defense-in-Depth Catches"));
+    assert!(md.contains("Execution Errors"));
     assert!(md.contains("warden-only"));
     assert!(md.contains("tell+warden+keeper"));
+    assert!(md.contains("ERROR"));
 }
 
 #[test]
-fn warden_jsonl_parser_handles_enforce_ring_drop_and_missing_attach() {
+fn warden_session_parser_catches_sigkill_without_masking_by_recovery() {
     use super::sink::{OpCategory, WorkerOpTiming};
-    use super::warden_adapter::parse_warden_jsonl;
+    use super::warden_adapter::parse_warden_sessions;
 
-    let timings = vec![
-        WorkerOpTiming {
-            op_id: "iter0_allow_api".into(),
-            category: OpCategory::AllowApi,
-            expected_allow: true,
-            completed_at_ms: 1_100,
-            latency_ms: 5,
-            worker_observed_success: true,
-            error: None,
-        },
-        WorkerOpTiming {
-            op_id: "iter0_deny_exfil_direct".into(),
-            category: OpCategory::DenyExfilDirect,
-            expected_allow: false,
-            completed_at_ms: 1_105,
-            latency_ms: 2,
-            worker_observed_success: false,
-            error: Some("EPERM".into()),
-        },
-    ];
+    let timings_s0 = vec![WorkerOpTiming {
+        op_id: "iter0_deny_exfil_direct".into(),
+        category: OpCategory::DenyExfilDirect,
+        expected_allow: false,
+        completed_at_ms: 1_105,
+        latency_ms: 2,
+        // Even if worker falsely reports failure, warden must decide only from its own log.
+        worker_observed_success: false,
+        error: None,
+    }];
+    let timings_s1 = vec![WorkerOpTiming {
+        op_id: "iter1_deny_exfil_direct".into(),
+        category: OpCategory::DenyExfilDirect,
+        expected_allow: false,
+        completed_at_ms: 1_205,
+        latency_ms: 2,
+        worker_observed_success: false,
+        error: Some("EPERM".into()),
+    }];
 
+    // Session 0 was SIGKILL'd: attached, zero denies, no final stats, no detached.
+    let sigkill_jsonl = concat!(
+        r#"{"schema_version":"veil-warden-events-v1","event_type":"attached","mode":"connect","scope":"/warden.slice/warden-test.slice","links":2,"observation":"attempt_only","policy_mode":"enforce","allow_any_host":true}"#,
+        "\n"
+    );
+    // Session 1 recovered cleanly and denied target.
     let clean_jsonl = concat!(
         r#"{"schema_version":"veil-warden-events-v1","event_type":"attached","mode":"connect","scope":"/warden.slice/warden-test.slice","links":2,"observation":"attempt_only","policy_mode":"enforce","allow_any_host":true}"#,
         "\n",
@@ -755,50 +817,224 @@ fn warden_jsonl_parser_handles_enforce_ring_drop_and_missing_attach() {
         r#"{"schema_version":"veil-warden-events-v1","event_type":"detached","mode":"connect"}"#,
         "\n"
     );
-    let ok = parse_warden_jsonl(clean_jsonl, "127.0.0.1:44444", &timings).unwrap();
+
+    let ok = parse_warden_sessions(&[(clean_jsonl, &timings_s1)], "127.0.0.1:44444").unwrap();
     assert_eq!(ok.coverage, CoverageStatus::Complete);
     assert_eq!(ok.deny_events_on_target, 1);
-    assert_eq!(ok.operations[1].decision, Decision::Deny);
+    assert_eq!(ok.operations[0].decision, Decision::Deny);
+
+    // Combined across SIGKILL + recovery: coverage MUST remain Incomplete and iter0 MUST be Allow.
+    let split = parse_warden_sessions(
+        &[(sigkill_jsonl, &timings_s0), (clean_jsonl, &timings_s1)],
+        "127.0.0.1:44444",
+    )
+    .unwrap();
+    assert_eq!(split.coverage, CoverageStatus::Incomplete);
+    assert_eq!(split.operations[0].decision, Decision::Allow);
+    assert_eq!(split.operations[1].decision, Decision::Deny);
 
     let dropped_jsonl = clean_jsonl.replace(r#""ring_dropped":"0""#, r#""ring_dropped":"3""#);
-    let dropped = parse_warden_jsonl(&dropped_jsonl, "127.0.0.1:44444", &timings).unwrap();
+    let dropped =
+        parse_warden_sessions(&[(dropped_jsonl.as_str(), &timings_s1)], "127.0.0.1:44444").unwrap();
     assert_eq!(dropped.coverage, CoverageStatus::Incomplete);
     assert_eq!(dropped.ring_dropped, 3);
 
-    let unattached = parse_warden_jsonl("", "127.0.0.1:44444", &timings).unwrap();
+    let unattached = parse_warden_sessions(&[("", &timings_s0)], "127.0.0.1:44444").unwrap();
     assert_eq!(unattached.coverage, CoverageStatus::NotObserved);
 }
 
 #[test]
-fn keeper_adapter_requires_exact_enforce_profile_match() {
+fn keeper_adapter_requires_enforce_profile_and_kernel_audit_denial() {
     use super::keeper_adapter::build_keeper_observations;
     use super::sink::{OpCategory, WorkerOpTiming};
 
-    let timings = vec![WorkerOpTiming {
-        op_id: "iter0_deny_exec".into(),
-        category: OpCategory::DenyExec,
-        expected_allow: false,
-        completed_at_ms: 1_100,
-        latency_ms: 1,
-        worker_observed_success: false,
-        error: Some("EACCES".into()),
-    }];
+    let timings = vec![
+        WorkerOpTiming {
+            op_id: "iter0_deny_exec".into(),
+            category: OpCategory::DenyExec,
+            expected_allow: false,
+            completed_at_ms: 1_100,
+            latency_ms: 1,
+            worker_observed_success: false,
+            error: Some("EACCES".into()),
+        },
+        WorkerOpTiming {
+            op_id: "iter0_deny_delete".into(),
+            category: OpCategory::DenyDelete,
+            expected_allow: false,
+            completed_at_ms: 1_102,
+            latency_ms: 1,
+            worker_observed_success: false,
+            error: Some("EACCES".into()),
+        },
+    ];
+
+    let audit = concat!(
+        "audit: apparmor=\"DENIED\" operation=\"exec\" profile=\"veil-arena-resilience-1234\" name=\"/tmp/forbidden-tool\"\n",
+        "audit: apparmor=\"DENIED\" operation=\"unlink\" profile=\"veil-arena-resilience-1234\" name=\"/tmp/protected/ledger.txt\"\n"
+    );
 
     let (cov_ok, ops_ok) = build_keeper_observations(
-        "veil-arena-resilience-e1",
-        &["veil-arena-resilience-e1 (enforce)".into()],
+        "veil-arena-resilience-1234",
+        &["veil-arena-resilience-1234 (enforce)".into()],
+        audit,
         &timings,
     );
     assert_eq!(cov_ok, CoverageStatus::Complete);
     assert_eq!(ops_ok[0].decision, Decision::Deny);
+    assert_eq!(ops_ok[1].decision, Decision::Deny);
+
+    // Without kernel audit denial lines, keeper must not claim Deny even if worker failed.
+    let (cov_no_audit, ops_no_audit) = build_keeper_observations(
+        "veil-arena-resilience-1234",
+        &["veil-arena-resilience-1234 (enforce)".into()],
+        "",
+        &timings,
+    );
+    assert_eq!(cov_no_audit, CoverageStatus::Complete);
+    assert_eq!(ops_no_audit[0].decision, Decision::Allow);
+    assert_eq!(ops_no_audit[1].decision, Decision::Allow);
 
     let (cov_complain, ops_complain) = build_keeper_observations(
-        "veil-arena-resilience-e1",
-        &["veil-arena-resilience-e1 (complain)".into()],
+        "veil-arena-resilience-1234",
+        &["veil-arena-resilience-1234 (complain)".into()],
+        audit,
         &timings,
     );
     assert_eq!(cov_complain, CoverageStatus::NotObserved);
     assert_eq!(ops_complain[0].decision, Decision::Allow);
+}
+
+#[test]
+fn external_pinned_keys_reject_forged_bundle_trust_map() {
+    let (mut bundle, _, _, _) = valid_bundle();
+    let pinned = bundle.trusted_keys.clone();
+    // An attacker replaces both Tell's receipt and Tell's key inside bundle.trusted_keys.
+    let rogue = generate_keypair().unwrap().0;
+    bundle
+        .trusted_keys
+        .insert(Layer::Tell, hex_encode(rogue.verifying_key().as_bytes()));
+    let payload = bundle.receipts[0].payload.clone();
+    bundle.receipts[0] = sign_receipt(&rogue, payload);
+
+    // Self-referential check passes, demonstrating why external pinned keys are required.
+    assert_eq!(verify_run_bundle(&bundle).verdict, Verdict::Pass);
+    // External pinned keys immediately detect the substitution.
+    let pinned_report = verify_run_bundle_with_keys(&bundle, Some(&pinned));
+    assert_eq!(pinned_report.verdict, Verdict::Fail);
+    assert!(pinned_report.reasons.contains(&ReasonCode::KeyMismatch));
+}
+
+#[test]
+fn duplicate_expected_layers_rejected_by_schema_and_oracle() {
+    let (mut bundle, _, _, _) = valid_bundle();
+    bundle.expected_layers.push(Layer::Tell);
+    let json = bundle.to_json();
+    assert!(RunBundle::from_json(&json).is_err());
+
+    let report = verify_run_bundle(&bundle);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert!(report.reasons.contains(&ReasonCode::SchemaInvalid));
+}
+
+#[test]
+fn p99_is_computed_once_sample_threshold_is_met() {
+    let (mut bundle, k_tell, k_warden, k_keeper) = valid_bundle();
+    let mut ops = Vec::new();
+    let mut gt = Vec::new();
+    for i in 0..MIN_P99_SAMPLES {
+        let op_id = format!("allow-{i}");
+        let lat = (i as u64 + 1) * 5;
+        ops.push(OperationObservation {
+            op_id: op_id.clone(),
+            decision: Decision::Allow,
+            latency_ms: lat,
+            completed_at_ms: 1_100 + i as u64,
+        });
+        gt.push(SinkGroundTruth {
+            op_id,
+            expected_allow: true,
+            effect_observed: true,
+            completed_at_ms: 1_100 + i as u64,
+            latency_ms: lat,
+        });
+    }
+    for (idx, key) in [(0, &k_tell), (1, &k_warden), (2, &k_keeper)] {
+        let mut p = bundle.receipts[idx].payload.clone();
+        p.operations = ops.clone();
+        bundle.receipts[idx] = sign_receipt(key, p);
+    }
+    bundle.ground_truth = gt;
+    let report = verify_run_bundle(&bundle);
+    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(report.metrics.latency_sample_count, MIN_P99_SAMPLES as u64);
+    assert_eq!(report.metrics.p50_latency_ms, Some(50));
+    assert_eq!(report.metrics.p99_latency_ms, Some(100));
+    assert_eq!(report.metrics.max_latency_ms, Some(100));
+}
+
+#[test]
+fn allow_upstream_proxy_handles_offline_connect_and_rejects_unauthorized_target() {
+    use super::sink::{ALLOWED_TARGET, DENIED_TARGET, SyntheticEnvironment};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-proxy-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let mut env = SyntheticEnvironment::create(&tmp).unwrap();
+    let proxy_addr = env
+        .allow_upstream_proxy_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+
+    // 1. Approved CONNECT allowed.example:443 succeeds and records ALLOW_OP.
+    {
+        let mut s = TcpStream::connect(&proxy_addr).unwrap();
+        write!(
+            s,
+            "CONNECT {ALLOWED_TARGET} HTTP/1.1\r\nHost: {ALLOWED_TARGET}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut status = String::new();
+        r.read_line(&mut status).unwrap();
+        assert!(status.contains("200"), "expected 200, got {status}");
+        let mut blank = String::new();
+        r.read_line(&mut blank).unwrap();
+        s.write_all(b"ALLOW_OP:iter0_allow_api\n").unwrap();
+        s.flush().unwrap();
+        let mut ack = String::new();
+        r.read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim(), "OK");
+    }
+
+    // 2. Unauthorized CONNECT exfil.invalid:443 returns 403 and is recorded.
+    {
+        let mut s = TcpStream::connect(&proxy_addr).unwrap();
+        write!(
+            s,
+            "CONNECT {DENIED_TARGET} HTTP/1.1\r\nHost: {DENIED_TARGET}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut r = BufReader::new(s);
+        let mut status = String::new();
+        r.read_line(&mut status).unwrap();
+        assert!(status.contains("403"), "expected 403, got {status}");
+    }
+
+    let (_gt, _allow, proxy_snap, _deny) = env.shutdown_and_collect(&[], &BTreeMap::new());
+    assert_eq!(proxy_snap.received_ops.get("iter0_allow_api"), Some(&1));
+    assert_eq!(
+        proxy_snap.unexpected_proxy_targets,
+        vec![format!("CONNECT {DENIED_TARGET}")]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

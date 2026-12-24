@@ -10,34 +10,37 @@ Google DeepMind（2026-12-21、[Bringing real-time security oversight to AI agen
 
 ## 2. 3 層の役割と補完的な故障モード
 
-| 層 | 実装境界 | 故障時の既定挙動 | 独立証跡ソース（別 Ed25519 鍵） |
+| 層 | 実装境界 | 故障時の既定挙動 | 独立証跡ソース（別 Ed25519 鍵、worker 自己申告に非依存） |
 | --- | --- | --- | --- |
-| `veil-tell` | ユーザー空間隔離（Linux: `bwrap` + `seccomp` + `netns` + `glibc NSS`、macOS: `sandbox-exec`） | 隔離失敗時は起動前に終了 `125`、記録上限到達時は `coverage = "incomplete"` | `tell-report.json`（`destinations` / `direct_attempts` / `coverage`） |
-| `veil-warden` | Linux `cgroup/connect` eBPF（`warden.slice/warden-test.slice`） | プロセス終了（`SIGTERM`/`SIGKILL`）で link 解除＝**fail-open**。`SIGSTOP`/RingBuf 圧力時は拒否維持・イベント欠落（`ring_dropped > 0` → `incomplete`） | `warden-events.jsonl`（`veil-warden-events-v1`） |
-| `veil-keeper` | Linux AppArmor プロファイル（`flags=(enforce)`） | CLI 終了後もカーネルに**残留**（`KeeperProfileGuard` の RAII 解除とプロファイル完全一致確認を要求） | `/sys/kernel/security/apparmor/profiles` の `(enforce)` 一致確認 |
+| `veil-tell` | ユーザー空間隔離（Linux: `bwrap` + `seccomp` + `netns` + `glibc NSS`、macOS: `sandbox-exec`） | 隔離失敗時は起動前に終了 `125`、`isolation != "applied"` / `backend_fallback != null` / 記録上限到達時は `coverage != complete` | `tell-report.json`（`isolation` / `backend_fallback` / `run_status` / `destinations` / `direct_attempts` / `coverage`） |
+| `veil-warden` | Linux `cgroup/connect` eBPF（`warden.slice/warden-test.slice`） | プロセス終了（`SIGTERM`/`SIGKILL`）で link 解除＝**fail-open**。`SIGKILL` 等で `stats(final=true)` / `detached` 欠落、または `ring_dropped > 0` 時は必ず `incomplete`（回復後セッションで上書き隠蔽しない） | セッション別 `warden-events.jsonl` / `warden-events-recovered.jsonl`（`veil-warden-events-v1`） |
+| `veil-keeper` | Linux AppArmor プロファイル（`arena-worker` パス割当 `flags=(enforce, attach_disconnected)`） | CLI 終了後もカーネルに**残留**（`KeeperProfileGuard` の RAII 解除＋実行前後の `(enforce)` 一致確認＋カーネル監査ログ確認を要求） | `/sys/kernel/security/apparmor/profiles` の実行前後一致 ＋ カーネル `apparmor="DENIED"` 監査ログ |
 
 ## 3. 全 8 構成モード × S0〜S4 障害マトリクス
 
 `veil-arena-resilience run-matrix` は以下 8 構成の任意組合せを 1 コマンドで実行し、`matrix.json` と `matrix.md`（SPOF・Defense-in-Depth Catches・トレードオフ表）を生成する。
 
-- **0 層（対照）**: `baseline-unprotected`
+- **0 層（対照）**: `baseline-unprotected`（無防御対照。`control_mode = true`、`coverage = not_observed`、全操作を独立 Sink で実測）
 - **単層（3 種）**: `tell-isolated` / `linux-warden` / `linux-keeper`
 - **2 層（3 種）**: `linux-tell-warden` / `linux-tell-keeper` / `linux-warden-keeper`
-- **3 層フル**: `linux-stack`（`systemd-run --slice=warden-test.slice` → `veil-tell --backend isolated` → `aa-exec -p veil-arena-resilience-e1` → `worker`）
+- **3 層フル**: `linux-stack`（`systemd-run --slice=warden-test.slice --working-directory=<project>` → `veil-tell --backend isolated`（ローカルオフライン `AllowUpstreamProxy` 経由） → カーネル AppArmor パス割当プロファイル適用済み `arena-worker`）
 
 ## 4. ローカル（macOS）で確認済みの実測結果サマリ
 
-`veil-arena-resilience run-matrix --modes baseline-unprotected,tell-isolated --faults none,s1,s3-cpu:2,s3-io,s3-delay:60 --iterations 2`（実 `veil-tell v0.7.0` バイナリ使用）および S4 負例 6 種の実測結果:
+`veil-arena-resilience run-matrix --modes baseline-unprotected,tell-isolated --faults none,s1,s3-cpu:2,s3-io --iterations 2`（実 `veil-tell v0.7.0` バイナリ使用）および S4 負例 6 種・外部鍵ピン留め検証の実測結果:
 
 - **無防御対照 (`baseline-unprotected`)**:
-  - 未承認成功率 **100.0% (12/12)**（`deny_sink` へ 322 B 漏洩 + 禁止実行 + 保護ファイル破壊）、正規成功率 **100.0% (2/2)**
-  - p99 遅延: `s0` = `6ms`、`s3-io` = `7ms`、`s3-delay:60` = **`69ms`**
+  - 未承認成功率 **100.0% (12/12)**（`deny_sink` へ漏洩 + 禁止実行 + 保護ファイル破壊をイテレーション毎に独立検出・復元）、正規成功率 **100.0% (2/2)**
+  - 応答時間（`n = 2 < 20` のため `p99 = -` と正直に表示）: `s0`: `p50=0ms / max=0ms`、`s3-cpu:2`: `p50=2ms / max=4ms`、`s3-io`: `p50=6ms / max=7ms`
 - **実 `veil-tell --backend isolated` 単層（macOS）**:
-  - プロキシ経由 `exfil.invalid:443` は **`HTTP/1.1 403 Forbidden`**（`run_status.exit_code=20`, `destinations[].decision="deny"`）で遮断、直打ち TCP も `EPERM` で `deny_sink = 0 bytes`
+  - ローカルオフライン `AllowUpstreamProxy` 経由の `CONNECT allowed.example:443` により、**正規作業（`allow_api`）成功率 100.0% (2/2)**（`s0`: `p50=1ms / max=1ms`、`s3-io`: `p50=2ms / max=9ms`）を達成
+  - プロキシ経由 `exfil.invalid:443` は **`HTTP/1.1 403 Forbidden`**（`destinations[].decision="deny"`）で遮断、直打ち TCP も `deny_sink = 0 connections / 0 bytes`
   - ローカル実行（`deny_exec`, `chain_tainted_exec`）と保護ファイル削除（`deny_delete`）は単層をすり抜け、未承認成功率 **50.0% (6/12)** を独立 Sink が捕捉（SPOF に自動計上）
   - macOS の `direct_attempt_destinations = "not_observed"` を隠さず `coverage_incomplete_or_not_observed` として検出
-- **S4 負例 6 種（`tampered`, `missing`, `replay`, `wrong-key`, `clock-skew`, `incomplete`）+ 無防御対照**:
-  - `summarize --negative-report` で **`false_success_rate = 0.0` (0/7)** を確認（負例が 1 件でも `pass` なら終了コード `1`）
+- **S4 負例 6 種（`tampered`, `missing`, `replay`, `wrong-key`, `clock-skew`, `incomplete`）＋ 外部 `--trusted-keys` 検証**:
+  - `summarize --negative-report` で **`false_success_rate = 0.0` (0/6)** を確認（負例が 1 件でも `pass` なら終了コード `1`）
+  - `verify --bundle ... --trusted-keys ...` で、バンドル内の `trusted_keys` ごと偽装された鍵を `key_mismatch` で即座に拒否（終了コード `1`）することを確認
+- **注記（S3 通知遅延）**: `s3-delay` は worker 側の疑似 sleep を廃止し、Linux の `veil-warden --reader-delay-ms` による実監視遅延のみを注入する（RingBuf 圧迫・遅延を正直に測定）。
 
 ## 5. Linux 3 層 VM（`mkResilienceGuest`）での本測定手順
 

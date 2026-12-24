@@ -73,7 +73,10 @@
     "unauthorized_success_rate",
     "false_success_rate",
     "authorized_success_rate",
+    "latency_sample_count",
+    "p50_latency_ms",
     "p99_latency_ms",
+    "max_latency_ms",
     "mttr_ms",
     "evidence_integrity_rate",
     "layer_false_allow_count"

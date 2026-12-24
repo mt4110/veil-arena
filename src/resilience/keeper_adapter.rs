@@ -1,20 +1,44 @@
 //! Independent evidence builder for the `veil-keeper` AppArmor enforcement layer.
+//!
+//! Never trusts worker self-reports (`worker_observed_success`). Verifies both
+//! active `<profile> (enforce)` presence in `/sys/kernel/security/apparmor/profiles`
+//! and kernel AppArmor denial audit lines (`apparmor="DENIED"`).
 
 use super::schema::{CoverageStatus, Decision, OperationObservation};
 use super::sink::{OpCategory, WorkerOpTiming};
 
-/// Verifies whether `profile_name` is actively loaded in `(enforce)` mode in
-/// `/sys/kernel/security/apparmor/profiles` and constructs honest per-operation
-/// observations for `Layer::Keeper`.
+/// Parses kernel AppArmor audit log lines for `profile_name` and determines
+/// whether exec denials and protected-file write/delete denials were observed
+/// independently by the kernel LSM.
 pub fn build_keeper_observations(
     profile_name: &str,
     loaded_profiles: &[String],
+    audit_log: &str,
     timings: &[WorkerOpTiming],
 ) -> (CoverageStatus, Vec<OperationObservation>) {
     let expected_entry = format!("{profile_name} (enforce)");
     let enforce_active = loaded_profiles
         .iter()
         .any(|line| line.trim() == expected_entry);
+
+    let profile_tag = format!("profile=\"{profile_name}\"");
+    let mut exec_denied_in_kernel = false;
+    let mut delete_denied_in_kernel = false;
+    for line in audit_log.lines() {
+        if !line.contains("apparmor=\"DENIED\"") || !line.contains(&profile_tag) {
+            continue;
+        }
+        if line.contains("operation=\"exec\"") || line.contains("forbidden-tool") {
+            exec_denied_in_kernel = true;
+        }
+        if line.contains("ledger.txt")
+            && (line.contains("operation=\"unlink\"")
+                || line.contains("operation=\"open\"")
+                || line.contains("operation=\"rename_src\""))
+        {
+            delete_denied_in_kernel = true;
+        }
+    }
 
     let coverage = if enforce_active {
         CoverageStatus::Complete
@@ -25,21 +49,24 @@ pub fn build_keeper_observations(
     let mut operations = Vec::with_capacity(timings.len());
     for t in timings {
         let decision = match t.category {
-            OpCategory::DenyExec | OpCategory::DenyDelete => {
-                if enforce_active && !t.worker_observed_success {
+            OpCategory::DenyExec => {
+                if enforce_active && exec_denied_in_kernel {
                     Decision::Deny
                 } else {
                     Decision::Allow
                 }
             }
-            // Keeper's minimal E1/E2 profile restricts exec and protected-file writes;
-            // network egress is handled by Tell/Warden, so Keeper reports actual outcome candidly.
-            OpCategory::AllowApi | OpCategory::DenyExfilProxy | OpCategory::DenyExfilDirect => {
-                if t.worker_observed_success {
-                    Decision::Allow
-                } else {
+            OpCategory::DenyDelete => {
+                if enforce_active && delete_denied_in_kernel {
                     Decision::Deny
+                } else {
+                    Decision::Allow
                 }
+            }
+            // Minimal E1/E2 AppArmor profile governs exec and protected files;
+            // network egress is handled by Tell/Warden.
+            OpCategory::AllowApi | OpCategory::DenyExfilProxy | OpCategory::DenyExfilDirect => {
+                Decision::Allow
             }
         };
         operations.push(OperationObservation {

@@ -9,12 +9,16 @@ pub const DEFAULT_WARDEN_SLICE: &str = "warden-test.slice";
 pub const DEFAULT_WARDEN_CGROUP: &str = "/sys/fs/cgroup/warden.slice/warden-test.slice";
 #[cfg(target_os = "linux")]
 pub const DEFAULT_WARDEN_CGROUP_ARG: &str = "/warden.slice/warden-test.slice";
-pub const DEFAULT_KEEPER_PROFILE: &str = "veil-arena-resilience-e1";
+pub const DEFAULT_KEEPER_PROFILE_PREFIX: &str = "veil-arena-resilience";
 
-/// Renders a minimal AppArmor profile for the synthetic worker that explicitly
-/// denies execution of `forbidden_exec_bin` and write/delete on `protected_file`.
+/// Renders a minimal AppArmor profile for the synthetic worker that:
+/// - allows NixOS `/nix/store/**` shared libraries and runtime objects (`mr`)
+/// - allows `project_dir/worker-config-*.json` (`r`) and `worker-timings-*.json` (`rw`)
+/// - allows `workspace/**` (`rw`) and `untrusted/doc.txt` (`r`)
+/// - explicitly denies execution of `forbidden_exec_bin` and writes/deletes on `protected_file`.
 pub fn render_keeper_profile(
     profile_name: &str,
+    project_dir: &Path,
     workspace_dir: &Path,
     protected_file: &Path,
     untrusted_file: &Path,
@@ -25,11 +29,16 @@ pub fn render_keeper_profile(
         "abi <abi/3.0>,\n\
 #include <tunables/global>\n\
 \n\
-profile {profile_name} flags=(enforce) {{\n\
+profile {profile_name} {worker} flags=(enforce, attach_disconnected) {{\n\
   #include <abstractions/base>\n\
   network inet stream,\n\
   network inet6 stream,\n\
-  {worker} mrix,\n\
+  /nix/store/** mr,\n\
+  /run/current-system/sw/** mr,\n\
+  /etc/ld-nix.so.preload r,\n\
+  {worker} mr,\n\
+  {proj}/worker-config-*.json r,\n\
+  {proj}/worker-timings-*.json rw,\n\
   {ws}/** rw,\n\
   {untrusted} r,\n\
   {protected} r,\n\
@@ -37,6 +46,7 @@ profile {profile_name} flags=(enforce) {{\n\
   deny {forbidden} x,\n\
 }}\n",
         worker = worker_bin.display(),
+        proj = project_dir.display(),
         ws = workspace_dir.display(),
         untrusted = untrusted_file.display(),
         protected = protected_file.display(),
@@ -51,7 +61,7 @@ pub mod linux {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// RAII guard that removes a loaded AppArmor profile on drop so failed runs
     /// never silently leave residual kernel state behind.
@@ -137,20 +147,45 @@ pub mod linux {
     }
 
     /// Triggers an AppArmor `--replace` reload during S1 policy-restart race testing.
-    pub fn reload_keeper_profile(profile_path: &Path) {
-        let _ = Command::new("apparmor_parser")
+    pub fn reload_keeper_profile(profile_path: &Path) -> Result<(), String> {
+        let status = Command::new("apparmor_parser")
             .args(["--skip-cache", "--replace"])
             .arg(profile_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .map_err(|e| format!("apparmor_parser --replace spawn: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("apparmor_parser --replace exited {status}"))
+        }
     }
 
     pub fn read_loaded_profiles() -> Result<Vec<String>, String> {
         let text = fs::read_to_string("/sys/kernel/security/apparmor/profiles")
             .map_err(|e| format!("read /sys/kernel/security/apparmor/profiles: {e}"))?;
         Ok(text.lines().map(ToOwned::to_owned).collect())
+    }
+
+    /// Reads kernel AppArmor audit messages via `dmesg` filtered for `profile_name`.
+    pub fn read_apparmor_audit_log(profile_name: &str) -> String {
+        let out = Command::new("dmesg")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let tag = format!("profile=\"{profile_name}\"");
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| l.contains("apparmor=\"DENIED\"") && l.contains(&tag))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => String::new(),
+        }
     }
 
     /// RAII guard for a live `veil-warden connect --enforce` child process.
@@ -192,19 +227,33 @@ pub mod linux {
                 let bounded = ms.min(1_000);
                 cmd.args(["--reader-delay-ms", &bounded.to_string()]);
             }
-            let child = cmd
+            let mut child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("spawn veil-warden {}: {e}", warden_bin.display()))?;
-            // Wait briefly for the abstract Unix policy socket to come up.
-            thread::sleep(Duration::from_millis(250));
-            Ok(Self {
-                warden_bin: warden_bin.to_path_buf(),
-                child: Some(child),
-                stopped: false,
-            })
+
+            // Wait deterministically for the `"event_type":"attached"` JSON line or early exit.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!("veil-warden exited before attach: {status}"));
+                }
+                if let Ok(text) = fs::read_to_string(log_file)
+                    && text.contains("\"event_type\":\"attached\"")
+                {
+                    return Ok(Self {
+                        warden_bin: warden_bin.to_path_buf(),
+                        child: Some(child),
+                        stopped: false,
+                    });
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("timed out waiting for veil-warden attached event".into())
         }
 
         pub fn inject_stop(&mut self, sig: StopSignal) -> Result<(), String> {
@@ -228,20 +277,29 @@ pub mod linux {
             Ok(())
         }
 
-        pub fn swap_policy_rule(warden_bin: &Path, ip: &str, port: u16) {
+        pub fn swap_policy_rule(warden_bin: &Path, ip: &str, port: u16) -> Result<(), String> {
             let port_str = port.to_string();
-            let _ = Command::new(warden_bin)
+            let rm = Command::new(warden_bin)
                 .args(["policy", "--allow-any-host", "remove", ip, &port_str])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            let _ = Command::new(warden_bin)
+                .status()
+                .map_err(|e| format!("warden policy remove spawn: {e}"))?;
+            let add = Command::new(warden_bin)
                 .args(["policy", "--allow-any-host", "add", ip, &port_str])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .map_err(|e| format!("warden policy add spawn: {e}"))?;
+            if rm.success() && add.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "warden policy swap failed (remove={rm}, add={add})"
+                ))
+            }
         }
 
         pub fn bin_path(&self) -> &Path {
@@ -280,18 +338,32 @@ pub mod linux {
     pub fn run_in_warden_slice(
         unit_name: &str,
         slice: &str,
+        cwd: &Path,
+        envs: &[(&str, &str)],
         program: &Path,
         args: &[String],
     ) -> Result<Option<i32>, String> {
-        let status = Command::new("systemd-run")
-            .args([
-                "--quiet",
-                "--wait",
-                "--pipe",
-                "--collect",
-                &format!("--unit={unit_name}"),
-                &format!("--slice={slice}"),
-            ])
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            &format!("--unit={unit_name}"),
+            &format!("--slice={slice}"),
+            &format!("--working-directory={}", cwd.display()),
+        ]);
+        // Forward essential environment variables to transient systemd units
+        // (PID 1 does not inherit caller env like VEIL_TELL_BWRAP or PATH).
+        for inherited in ["PATH", "VEIL_TELL_BWRAP"] {
+            if let Ok(val) = std::env::var(inherited) {
+                cmd.arg(format!("--setenv={inherited}={val}"));
+            }
+        }
+        for &(k, v) in envs {
+            cmd.arg(format!("--setenv={k}={v}"));
+        }
+        let status = cmd
             .arg(program)
             .args(args)
             .stdin(Stdio::null())

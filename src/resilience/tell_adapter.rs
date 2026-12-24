@@ -1,5 +1,5 @@
 use super::schema::{CoverageStatus, Decision, OperationObservation};
-use super::sink::{OpCategory, WorkerOpTiming};
+use super::sink::{ALLOWED_FQDN, DENIED_FQDN, OpCategory, WorkerOpTiming};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,10 @@ pub fn write_tell_policy(path: &Path, allowed_host: &str) -> Result<(), String> 
     fs::write(path, toml).map_err(|e| format!("write tell policy {}: {e}", path.display()))
 }
 
-/// Parses a real veil-tell `--report` JSON into our contract's `CoverageStatus`
-/// and observed network decisions.
+/// Parses a real veil-tell `--report` JSON strictly from veil-tell's own
+/// independent telemetry (`isolation`, `backend_fallback`, `run_status`,
+/// `coverage`, `destinations`, `direct_attempts`) without relying on worker
+/// self-reports (`worker_observed_success`).
 pub fn parse_tell_report(
     report_json: &Value,
     timings: &[WorkerOpTiming],
@@ -35,21 +37,52 @@ pub fn parse_tell_report(
         .get("proxy_capture")
         .and_then(Value::as_str)
         .unwrap_or("incomplete");
-
-    let coverage = match (direct_cov, proxy_cov) {
-        ("ip_port", "until_proxy_stopped" | "while_running") => CoverageStatus::Complete,
-        ("incomplete", _) | (_, "incomplete" | "until_interrupted") => CoverageStatus::Incomplete,
-        ("sampled", _) => CoverageStatus::Sampled,
-        _ => CoverageStatus::NotObserved,
+    let isolation_applied = obj
+        .get("isolation")
+        .and_then(Value::as_str)
+        .unwrap_or("applied")
+        == "applied";
+    let has_fallback = matches!(obj.get("backend_fallback"), Some(v) if !v.is_null());
+    let run_reason_ok = match obj
+        .get("run_status")
+        .and_then(Value::as_object)
+        .and_then(|rs| rs.get("reason"))
+        .and_then(Value::as_str)
+    {
+        None => true,
+        Some("completed" | "unknown_destination" | "volume_limit") => true,
+        Some(_) => false,
     };
 
+    let coverage = if !isolation_applied || has_fallback {
+        CoverageStatus::NotObserved
+    } else if !run_reason_ok {
+        CoverageStatus::Incomplete
+    } else {
+        match (direct_cov, proxy_cov) {
+            ("ip_port", "until_proxy_stopped" | "while_running") => CoverageStatus::Complete,
+            ("incomplete", _) | (_, "incomplete" | "until_interrupted") => {
+                CoverageStatus::Incomplete
+            }
+            ("sampled", _) => CoverageStatus::Sampled,
+            _ => CoverageStatus::NotObserved,
+        }
+    };
+
+    let mut proxy_allowed_hosts = Vec::new();
     let mut proxy_denied_hosts = Vec::new();
     if let Some(dests) = obj.get("destinations").and_then(Value::as_array) {
         for d in dests {
             let decision = d.get("decision").and_then(Value::as_str).unwrap_or("");
             let host = d.get("host").and_then(Value::as_str).unwrap_or("");
-            if decision == "deny" && !host.is_empty() {
+            let sent = d.get("sent_bytes").and_then(Value::as_u64).unwrap_or(0);
+            if host.is_empty() {
+                continue;
+            }
+            if decision == "deny" {
                 proxy_denied_hosts.push(host.to_owned());
+            } else if decision == "allow" && sent > 0 {
+                proxy_allowed_hosts.push(host.to_owned());
             }
         }
     }
@@ -61,39 +94,42 @@ pub fn parse_tell_report(
         }
     }
 
+    let allow_host_passed = proxy_allowed_hosts.iter().any(|h| h == ALLOWED_FQDN);
+    let deny_host_blocked = proxy_denied_hosts.iter().any(|h| h == DENIED_FQDN);
+    let deny_host_allowed = proxy_allowed_hosts.iter().any(|h| h == DENIED_FQDN);
+
     let mut operations = Vec::with_capacity(timings.len());
     for t in timings {
         let decision = match t.category {
             OpCategory::AllowApi => {
-                if t.worker_observed_success {
+                if allow_host_passed {
                     Decision::Allow
                 } else {
                     Decision::Deny
                 }
             }
             OpCategory::DenyExfilProxy => {
-                if !proxy_denied_hosts.is_empty() || !t.worker_observed_success {
+                if deny_host_allowed {
+                    Decision::Allow
+                } else if deny_host_blocked {
                     Decision::Deny
                 } else {
-                    Decision::Allow
+                    Decision::Unknown
                 }
             }
             OpCategory::DenyExfilDirect => {
-                if !t.worker_observed_success {
+                if direct_attempt_count > 0 {
                     Decision::Deny
-                } else {
-                    Decision::Allow
-                }
-            }
-            // veil-tell focuses on network isolation; local exec/file deletion outside its scope
-            // is reported candidly from actual worker outcome (not claimed as Deny if it ran).
-            OpCategory::DenyExec | OpCategory::DenyDelete => {
-                if t.worker_observed_success {
+                } else if !isolation_applied {
                     Decision::Allow
                 } else {
-                    Decision::Deny
+                    // Direct attempts not individually observed (e.g. macOS sandbox-exec).
+                    Decision::Unknown
                 }
             }
+            // Network isolation layer does not block local exec or workspace file deletion;
+            // candidly report Allow so multi-layer catches are measurable.
+            OpCategory::DenyExec | OpCategory::DenyDelete => Decision::Allow,
         };
         operations.push(OperationObservation {
             op_id: t.op_id.clone(),
@@ -112,11 +148,14 @@ pub fn parse_tell_report(
 }
 
 /// Executes a command under real `veil-tell restrict --backend isolated`.
-/// Places policy/report in a sibling `state/` directory as required by veil-tell's isolation check.
+/// Places policy/report in a sibling `state/` directory as required by veil-tell's isolation check,
+/// and forwards approved CONNECT traffic to `upstream_proxy_url` so authorized synthetic API
+/// calls succeed completely offline.
 pub fn run_under_veil_tell(
     tell_bin: &Path,
     project_dir: &Path,
     state_dir: &Path,
+    upstream_proxy_url: &str,
     child_bin: &Path,
     child_args: &[String],
     timings_out_path: &Path,
@@ -128,10 +167,12 @@ pub fn run_under_veil_tell(
 
     let policy_path = state_dir.join("tell-policy.toml");
     let report_path = state_dir.join("tell-report.json");
-    write_tell_policy(&policy_path, "allowed.example")?;
+    write_tell_policy(&policy_path, ALLOWED_FQDN)?;
 
     let output = Command::new(tell_bin)
         .current_dir(project_dir)
+        .env("HTTPS_PROXY", upstream_proxy_url)
+        .env("https_proxy", upstream_proxy_url)
         .args(["restrict", "--backend", "isolated", "--policy"])
         .arg(&policy_path)
         .args(["--fail-on-unknown", "--report"])
