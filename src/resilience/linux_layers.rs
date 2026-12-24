@@ -1,7 +1,7 @@
 //! Linux-only real enforcement adapters for `veil-keeper` (AppArmor) and
 //! `veil-warden` (cgroup/connect eBPF), implemented in pure Rust with
-//! RAII cleanup guards and zero unsafe code. Non-Linux hosts explicitly return
-//! environment errors instead of faking success.
+//! RAII cleanup guards. Non-Linux hosts explicitly return environment errors
+//! instead of faking success.
 
 use std::path::Path;
 
@@ -58,10 +58,173 @@ profile {profile_name} \"{worker}\" flags=(enforce, attach_disconnected) {{\n\
 pub mod linux {
     use super::super::faults::{StopSignal, resume_child, signal_child};
     use std::fs;
+    use std::mem;
+    use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::thread;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
+
+    const AUDIT_NLGRP_READLOG: u32 = 1;
+    const AUDIT_AVC: u16 = 1400;
+    const NLMSG_HDRLEN: usize = 16;
+
+    /// Read-only `NETLINK_AUDIT` multicast (`AUDIT_NLGRP_READLOG`) collector.
+    /// Receives kernel AppArmor `AUDIT_AVC` records directly from `kauditd_send_multicast_skb`
+    /// without `printk_ratelimit` truncation, without requiring `auditd`, and without
+    /// modifying host `audit_pid` or kernel settings.
+    pub struct AuditNetlinkCollector {
+        fd: RawFd,
+        stop: Arc<AtomicBool>,
+        lines: Arc<Mutex<Vec<String>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl AuditNetlinkCollector {
+        pub fn start(profile_name: &str) -> Result<Self, String> {
+            // SAFETY: Standard POSIX socket creation with SOCK_CLOEXEC.
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_AUDIT,
+                )
+            };
+            if fd < 0 {
+                return Err(format!(
+                    "open NETLINK_AUDIT socket failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let rcvbuf: libc::c_int = 4 * 1024 * 1024;
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 30_000,
+            };
+            // SAFETY: Valid fd and correctly sized option structs.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const rcvbuf).cast(),
+                    mem::size_of_val(&rcvbuf) as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&raw const tv).cast(),
+                    mem::size_of_val(&tv) as libc::socklen_t,
+                );
+            }
+
+            let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            addr.nl_pid = 0;
+            addr.nl_groups = AUDIT_NLGRP_READLOG;
+
+            // SAFETY: Valid fd and properly initialized sockaddr_nl.
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: Closing owned fd on bind failure.
+                unsafe {
+                    libc::close(fd);
+                }
+                return Err(format!("bind NETLINK_AUDIT multicast failed: {err}"));
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let stop_bg = Arc::clone(&stop);
+            let lines_bg = Arc::clone(&lines);
+            let profile_tag = format!("profile=\"{profile_name}\"");
+
+            let handle = thread::spawn(move || {
+                let mut buf = vec![0u8; 16 * 1024];
+                while !stop_bg.load(Ordering::Relaxed) {
+                    // SAFETY: Valid owned fd and writable buffer slice.
+                    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                    if n <= 0 {
+                        continue;
+                    }
+                    let packet = &buf[..n as usize];
+                    let mut offset = 0usize;
+                    while offset + NLMSG_HDRLEN <= packet.len() {
+                        let nlmsg_len = u32::from_ne_bytes(
+                            packet[offset..offset + 4].try_into().unwrap_or([0; 4]),
+                        ) as usize;
+                        let nlmsg_type = u16::from_ne_bytes(
+                            packet[offset + 4..offset + 6].try_into().unwrap_or([0; 2]),
+                        );
+                        if nlmsg_len < NLMSG_HDRLEN || offset + nlmsg_len > packet.len() {
+                            break;
+                        }
+                        if nlmsg_type == AUDIT_AVC {
+                            let payload = &packet[offset + NLMSG_HDRLEN..offset + nlmsg_len];
+                            let text = String::from_utf8_lossy(payload);
+                            let trimmed = text.trim_end_matches('\0').trim();
+                            if trimmed.contains("apparmor=\"DENIED\"")
+                                && trimmed.contains(&profile_tag)
+                                && let Ok(mut guard) = lines_bg.lock()
+                            {
+                                guard.push(trimmed.to_owned());
+                            }
+                        }
+                        let aligned = (nlmsg_len + 3) & !3;
+                        if aligned == 0 {
+                            break;
+                        }
+                        offset += aligned;
+                    }
+                }
+            });
+
+            Ok(Self {
+                fd,
+                stop,
+                lines,
+                handle: Some(handle),
+            })
+        }
+
+        pub fn stop_and_collect(mut self) -> String {
+            // Brief drain window for in-flight kernel audit messages.
+            thread::sleep(Duration::from_millis(40));
+            self.shutdown_inner();
+            self.lines.lock().map(|g| g.join("\n")).unwrap_or_default()
+        }
+
+        fn shutdown_inner(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            if self.fd >= 0 {
+                // SAFETY: Closing owned fd once after reader thread has joined.
+                unsafe {
+                    libc::close(self.fd);
+                }
+                self.fd = -1;
+            }
+        }
+    }
+
+    impl Drop for AuditNetlinkCollector {
+        fn drop(&mut self) {
+            self.shutdown_inner();
+        }
+    }
 
     /// RAII guard that removes a loaded AppArmor profile on drop so failed runs
     /// never silently leave residual kernel state behind.

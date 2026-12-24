@@ -24,7 +24,7 @@ USAGE:
   veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
   veil-arena-resilience run-lab --mode MODE --out DIR
-                                [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]]
+                                [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]]
                                 [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                 [--iterations N]
                                 [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]

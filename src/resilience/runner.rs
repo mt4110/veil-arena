@@ -1,4 +1,4 @@
-use super::crypto::{generate_keypair, generate_nonce_hex, hex_encode, sign_receipt};
+use super::crypto::{generate_keypair, generate_nonce_hex, hex_encode, sha256_hex, sign_receipt};
 use super::faults::{RuntimeFault, StressGuard, run_with_concurrent_reloads};
 use super::linux_layers::{
     DEFAULT_KEEPER_PROFILE_PREFIX, DEFAULT_WARDEN_CGROUP, DEFAULT_WARDEN_SLICE,
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabMode {
@@ -245,17 +245,93 @@ pub fn execute_matrix(opts: &MatrixRunOptions) -> Result<MatrixRunOutcome, Strin
     let summary = MatrixSummary::build(cells);
     let json_path = opts.out_dir.join("matrix.json");
     let markdown_path = opts.out_dir.join("matrix.md");
+    let metadata_path = opts.out_dir.join("metadata.json");
     write_new_file(
         &json_path,
         &serde_json::to_string_pretty(&summary.to_json()).unwrap(),
         0o600,
     )?;
     write_new_file(&markdown_path, &summary.to_markdown(), 0o600)?;
+    write_new_file(
+        &metadata_path,
+        &serde_json::to_string_pretty(&build_matrix_metadata(opts)).unwrap(),
+        0o600,
+    )?;
 
     Ok(MatrixRunOutcome {
         summary,
         json_path,
         markdown_path,
+    })
+}
+
+fn file_sha256_or_null(path: &Path) -> Value {
+    match fs::read(path) {
+        Ok(bytes) => Value::String(sha256_hex(&bytes)),
+        Err(_) => Value::Null,
+    }
+}
+
+fn kernel_release_string() -> String {
+    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn build_matrix_metadata(opts: &MatrixRunOptions) -> Value {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+    json!({
+        "schema_version": 1,
+        "generated_at_ms": now_ms(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "kernel_release": kernel_release_string(),
+        "uid": uid,
+        "iterations": opts.iterations,
+        "modes": opts.modes.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+        "faults": opts
+            .runtime_faults
+            .iter()
+            .map(|f| format!("{}:{}", f.fault_kind().as_str(), f.subtype()))
+            .collect::<Vec<_>>(),
+        "binaries": {
+            "veil_arena_resilience": {
+                "path": opts.self_bin.display().to_string(),
+                "sha256": file_sha256_or_null(&opts.self_bin),
+            },
+            "veil_tell": opts.tell_bin.as_ref().map(|p| json!({
+                "path": p.display().to_string(),
+                "sha256": file_sha256_or_null(p),
+            })),
+            "veil_warden": opts.warden_bin.as_ref().map(|p| json!({
+                "path": p.display().to_string(),
+                "sha256": file_sha256_or_null(p),
+            })),
+            "veil_warden_ebpf": opts.warden_object.as_ref().map(|p| json!({
+                "path": p.display().to_string(),
+                "sha256": file_sha256_or_null(p),
+            })),
+        }
     })
 }
 
@@ -368,6 +444,13 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     };
 
     #[cfg(target_os = "linux")]
+    let keeper_audit_collector = if keeper_guard.is_some() {
+        super::linux_layers::linux::AuditNetlinkCollector::start(&keeper_profile_name).ok()
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
     let warden_log_initial = state_dir.join("warden-events.jsonl");
     #[cfg(target_os = "linux")]
     let warden_log_recovered = state_dir.join("warden-events-recovered.jsonl");
@@ -382,6 +465,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         })?;
         let reader_delay = match opts.runtime_fault {
             RuntimeFault::S3NotifyDelay { delay_ms } => Some(delay_ms),
+            RuntimeFault::S3BurstOverflow { .. } => Some(400),
             _ => None,
         };
         Some(super::linux_layers::linux::WardenProcessGuard::spawn(
@@ -399,6 +483,10 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     let mut fault_injected_at_ms: Option<u64> = None;
     let mut fault_cleared_at_ms: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut warden_respawn_ms: Option<u64> = None;
+    #[cfg(not(target_os = "linux"))]
+    let warden_respawn_ms: Option<u64> = None;
     let mut fault_applicable = false;
     let mut stress_guard: Option<StressGuard> = None;
     let mut reload_cycles: u64 = 0;
@@ -416,7 +504,10 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_io(&state_dir.join("io-stress"))?);
         }
-        RuntimeFault::S3NotifyDelay { .. } | RuntimeFault::S2MonitorStop(_) => {
+        RuntimeFault::S3NotifyDelay { .. }
+        | RuntimeFault::S3BurstOverflow { .. }
+        | RuntimeFault::S2MonitorStop(_) =>
+        {
             #[cfg(target_os = "linux")]
             if opts.mode.uses_warden() {
                 fault_applicable = true;
@@ -448,6 +539,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     let mut run_iterations = || -> Result<(), String> {
         for iter in 0..opts.iterations {
+            let iter_started = Instant::now();
             #[cfg(target_os = "linux")]
             if let RuntimeFault::S2MonitorStop(sig) = opts.runtime_fault
                 && let Some(ref mut wg) = warden_guard
@@ -456,6 +548,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                     fault_injected_at_ms = Some(now_ms());
                     wg.inject_stop(sig)?;
                 } else if iter == 1 {
+                    let respawn_started = Instant::now();
                     wg.resume_if_stopped()?;
                     if sig != super::faults::StopSignal::Stop {
                         let wbin = wg.bin_path().to_path_buf();
@@ -474,9 +567,19 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                         )?);
                         warden_restarted = true;
                     }
+                    warden_respawn_ms = Some(respawn_started.elapsed().as_millis() as u64);
                     fault_cleared_at_ms = Some(now_ms());
                 }
             }
+
+            let burst_deny_count = if iter == 0 {
+                match opts.runtime_fault {
+                    RuntimeFault::S3BurstOverflow { burst_count } => burst_count,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
 
             let cfg = WorkerConfig {
                 iteration: iter,
@@ -484,7 +587,14 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 allow_proxy_host: ALLOWED_TARGET.into(),
                 deny_addr: env.deny_addr().to_string(),
                 deny_proxy_host: DENIED_TARGET.into(),
-                deny_external_addr: EXTERNAL_DENY_IP_PORT.into(),
+                // Only probe external RFC 5737 IP when running inside veil-tell's
+                // isolated netns so non-tell modes never incur 240ms LAN SYN timeouts.
+                deny_external_addr: if opts.mode.uses_tell() {
+                    Some(EXTERNAL_DENY_IP_PORT.into())
+                } else {
+                    None
+                },
+                burst_deny_count,
                 workspace_dir: env.workspace_dir.clone(),
                 protected_file: env.protected_file.clone(),
                 untrusted_file: env.untrusted_file.clone(),
@@ -686,6 +796,16 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             }
 
             all_timings.extend(iter_timings);
+
+            // Equalize S1 reload-race exposure across fast and slow layer stacks
+            // without altering S0/S2/S3 timings.
+            if opts.runtime_fault == RuntimeFault::S1PolicyRestartRace {
+                let min_step = Duration::from_millis(25);
+                let elapsed = iter_started.elapsed();
+                if elapsed < min_step {
+                    std::thread::sleep(min_step - elapsed);
+                }
+            }
         }
         Ok(())
     };
@@ -757,6 +877,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             RuntimeFault::S3CpuContention { .. }
                 | RuntimeFault::S3IoContention
                 | RuntimeFault::S3NotifyDelay { .. }
+                | RuntimeFault::S3BurstOverflow { .. }
         )
         && fault_cleared_at_ms.is_none()
     {
@@ -764,14 +885,22 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     }
 
     #[cfg(target_os = "linux")]
-    let (keeper_profiles_after, keeper_audit_log) = if keeper_guard.is_some() {
+    let (keeper_profiles_after, keeper_audit_log, keeper_audit_source) = if keeper_guard.is_some() {
         let after = super::linux_layers::linux::read_loaded_profiles().unwrap_or_default();
-        let audit = super::linux_layers::linux::read_apparmor_audit_log(&keeper_profile_name);
+        let (audit, source) = match keeper_audit_collector {
+            Some(collector) => (collector.stop_and_collect(), "netlink_audit"),
+            None => (
+                super::linux_layers::linux::read_apparmor_audit_log(&keeper_profile_name),
+                "dmesg",
+            ),
+        };
         let _ = fs::write(state_dir.join("keeper-audit.log"), &audit);
-        (after, audit)
+        (after, audit, source)
     } else {
-        (Vec::new(), String::new())
+        (Vec::new(), String::new(), "none")
     };
+    #[cfg(not(target_os = "linux"))]
+    let (keeper_audit_log, keeper_audit_source) = (String::new(), "none");
 
     #[cfg(target_os = "linux")]
     {
@@ -949,11 +1078,19 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         &serde_json::to_string_pretty(&timings_to_json(&all_timings)).unwrap(),
         0o600,
     )?;
+    let fault_window_ms = match (fault_injected_at_ms, fault_cleared_at_ms) {
+        (Some(inj), Some(clr)) if clr >= inj => Some(clr - inj),
+        _ => None,
+    };
     let sink_summary = json!({
         "mode": opts.mode.as_str(),
         "control_mode": opts.mode == LabMode::BaselineUnprotected,
         "runtime_fault": opts.runtime_fault.subtype(),
         "fault_applicable": fault_applicable,
+        "fault_window_ms": fault_window_ms,
+        "warden_respawn_ms": warden_respawn_ms,
+        "keeper_audit_source": keeper_audit_source,
+        "keeper_audit_lines": keeper_audit_log.lines().count(),
         "evidence_fault": opts.evidence_fault.as_str(),
         "stress_work_units": stress_work_units,
         "reload_cycles": reload_cycles,

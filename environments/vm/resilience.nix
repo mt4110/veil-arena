@@ -185,12 +185,13 @@ let
               --out "$work_root/matrix" \
               --iterations 2 \
               --modes "$modes" \
-              --faults none,s1,s2-sigterm,s2-sigkill,s2-sigstop,s3-cpu,s3-io,s3-delay:120 \
+              --faults none,s1,s2-sigterm,s2-sigkill,s2-sigstop,s3-cpu,s3-io,s3-delay:120,s3-burst:500 \
               $extra_args || matrix_rc=$?
 
             mkdir -p /out/matrix
             [ -f "$work_root/matrix/matrix.json" ] && cp "$work_root/matrix/matrix.json" /out/matrix/matrix.json
             [ -f "$work_root/matrix/matrix.md" ] && cp "$work_root/matrix/matrix.md" /out/matrix/matrix.md
+            [ -f "$work_root/matrix/metadata.json" ] && cp "$work_root/matrix/metadata.json" /out/matrix/metadata.json
             for cell in "$work_root/matrix"/*; do
               [ -d "$cell" ] || continue
               name="$(basename "$cell")"
