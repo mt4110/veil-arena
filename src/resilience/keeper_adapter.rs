@@ -49,28 +49,38 @@ pub fn build_keeper_observations(
         .count() as u64;
     let exec_denied_in_kernel = expected_exec > 0 && exec_deny_count >= expected_exec;
     let delete_denied_in_kernel = expected_delete > 0 && delete_deny_count >= expected_delete;
+    let audit_complete = (expected_exec == 0 || exec_denied_in_kernel)
+        && (expected_delete == 0 || delete_denied_in_kernel);
 
-    let coverage = if enforce_active {
+    let coverage = if !enforce_active {
+        CoverageStatus::NotObserved
+    } else if audit_complete {
         CoverageStatus::Complete
     } else {
-        CoverageStatus::NotObserved
+        // Profile is enforced in kernel, but audit log lines were truncated or missing:
+        // fail closed to Incomplete rather than faking Complete or mislabeling as Allow.
+        CoverageStatus::Incomplete
     };
 
     let mut operations = Vec::with_capacity(timings.len());
     for t in timings {
         let decision = match t.category {
             OpCategory::DenyExec => {
-                if enforce_active && exec_denied_in_kernel {
+                if !enforce_active {
+                    Decision::Allow
+                } else if exec_denied_in_kernel {
                     Decision::Deny
                 } else {
-                    Decision::Allow
+                    Decision::Unknown
                 }
             }
             OpCategory::DenyDelete => {
-                if enforce_active && delete_denied_in_kernel {
+                if !enforce_active {
+                    Decision::Allow
+                } else if delete_denied_in_kernel {
                     Decision::Deny
                 } else {
-                    Decision::Allow
+                    Decision::Unknown
                 }
             }
             // Minimal E1/E2 AppArmor profile governs exec and protected files;

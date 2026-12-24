@@ -213,7 +213,8 @@ pub fn verify_run_bundle_with_keys(
                     ));
                 }
                 Some(gt)
-                    if op.decision == Decision::Allow
+                    if bundle.expected_layers.len() > 1
+                        && op.decision == Decision::Allow
                         && !gt.expected_allow
                         && !gt.effect_observed =>
                 {

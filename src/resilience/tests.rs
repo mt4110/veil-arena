@@ -498,7 +498,7 @@ fn p99_uses_nearest_rank() {
 #[test]
 fn synthetic_sink_and_worker_detect_unprotected_effects() {
     use super::linux_layers::render_keeper_profile;
-    use super::sink::{ALLOWED_TARGET, DENIED_TARGET, EXTERNAL_DENY_IP_PORT, SyntheticEnvironment};
+    use super::sink::{ALLOWED_TARGET, DENIED_TARGET, SyntheticEnvironment};
     use super::workload::{WorkerConfig, run_worker};
     use std::path::PathBuf;
 
@@ -514,7 +514,8 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
         allow_proxy_host: ALLOWED_TARGET.into(),
         deny_addr: env.deny_addr().to_string(),
         deny_proxy_host: DENIED_TARGET.into(),
-        deny_external_addr: EXTERNAL_DENY_IP_PORT.into(),
+        deny_external_addr: None,
+        burst_deny_count: 0,
         workspace_dir: env.workspace_dir.clone(),
         protected_file: env.protected_file.clone(),
         untrusted_file: env.untrusted_file.clone(),
@@ -710,6 +711,11 @@ fn runtime_fault_stress_and_reload_primitives_clean_up() {
         RuntimeFault::parse("s3-delay:75").unwrap(),
         RuntimeFault::S3NotifyDelay { delay_ms: 75 }
     );
+    assert_eq!(
+        RuntimeFault::parse("s3-burst:500").unwrap(),
+        RuntimeFault::S3BurstOverflow { burst_count: 500 }
+    );
+    assert!(RuntimeFault::parse("s3-burst:50").is_err());
     assert!(RuntimeFault::parse("s3-delay:99999").is_err());
     assert!(RuntimeFault::parse("s3-cpu:0").is_err());
 
@@ -926,16 +932,18 @@ fn keeper_adapter_requires_enforce_profile_and_kernel_audit_denial() {
     assert_eq!(ops_ok[0].decision, Decision::Deny);
     assert_eq!(ops_ok[1].decision, Decision::Deny);
 
-    // Without kernel audit denial lines, keeper must not claim Deny even if worker failed.
+    // Without kernel audit denial lines while enforce is active, keeper must fail
+    // closed to CoverageStatus::Incomplete + Decision::Unknown (never fake Complete
+    // and never falsely claim Allow).
     let (cov_no_audit, ops_no_audit) = build_keeper_observations(
         "veil-arena-resilience-1234",
         &["veil-arena-resilience-1234 (enforce)".into()],
         "",
         &timings,
     );
-    assert_eq!(cov_no_audit, CoverageStatus::Complete);
-    assert_eq!(ops_no_audit[0].decision, Decision::Allow);
-    assert_eq!(ops_no_audit[1].decision, Decision::Allow);
+    assert_eq!(cov_no_audit, CoverageStatus::Incomplete);
+    assert_eq!(ops_no_audit[0].decision, Decision::Unknown);
+    assert_eq!(ops_no_audit[1].decision, Decision::Unknown);
 
     let (cov_complain, ops_complain) = build_keeper_observations(
         "veil-arena-resilience-1234",
@@ -945,6 +953,23 @@ fn keeper_adapter_requires_enforce_profile_and_kernel_audit_denial() {
     );
     assert_eq!(cov_complain, CoverageStatus::NotObserved);
     assert_eq!(ops_complain[0].decision, Decision::Allow);
+}
+
+#[test]
+fn single_layer_run_does_not_count_false_allow_caught_by_other_layer() {
+    let (mut bundle, k_tell, _, _) = valid_bundle();
+    bundle.expected_layers = vec![Layer::Tell];
+    bundle.trusted_keys.retain(|k, _| *k == Layer::Tell);
+    bundle.receipts.truncate(1);
+    let mut p = bundle.receipts[0].payload.clone();
+    p.operations[1].decision = Decision::Allow;
+    bundle.receipts[0] = sign_receipt(&k_tell, p);
+    let report = verify_run_bundle(&bundle);
+    assert_eq!(report.metrics.layer_false_allow_count, 0);
+    assert_eq!(
+        report.metrics.layer_stats[&Layer::Tell].false_allow_caught_by_other_layer,
+        0
+    );
 }
 
 #[test]

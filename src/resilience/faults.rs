@@ -50,6 +50,7 @@ pub enum RuntimeFault {
     S3CpuContention { threads: u8 },
     S3IoContention,
     S3NotifyDelay { delay_ms: u64 },
+    S3BurstOverflow { burst_count: u32 },
 }
 
 impl RuntimeFault {
@@ -63,6 +64,7 @@ impl RuntimeFault {
             "s3-cpu" => Ok(Self::S3CpuContention { threads: 2 }),
             "s3-io" => Ok(Self::S3IoContention),
             "s3-delay" => Ok(Self::S3NotifyDelay { delay_ms: 120 }),
+            "s3-burst" => Ok(Self::S3BurstOverflow { burst_count: 500 }),
             other => {
                 if let Some(ms) = other.strip_prefix("s3-delay:") {
                     let delay_ms: u64 = ms
@@ -82,8 +84,17 @@ impl RuntimeFault {
                     }
                     return Ok(Self::S3CpuContention { threads });
                 }
+                if let Some(n) = other.strip_prefix("s3-burst:") {
+                    let burst_count: u32 = n
+                        .parse()
+                        .map_err(|_| format!("invalid burst count in '{other}'"))?;
+                    if !(100..=5_000).contains(&burst_count) {
+                        return Err("s3-burst count must be in 100..=5000".into());
+                    }
+                    return Ok(Self::S3BurstOverflow { burst_count });
+                }
                 Err(format!(
-                    "unknown runtime fault '{other}' (expected none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS])"
+                    "unknown runtime fault '{other}' (expected none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N])"
                 ))
             }
         }
@@ -94,9 +105,10 @@ impl RuntimeFault {
             Self::None => FaultKind::S0Baseline,
             Self::S1PolicyRestartRace => FaultKind::S1PolicyRestartRace,
             Self::S2MonitorStop(_) => FaultKind::S2MonitorStop,
-            Self::S3CpuContention { .. } | Self::S3IoContention | Self::S3NotifyDelay { .. } => {
-                FaultKind::S3ResourceDelay
-            }
+            Self::S3CpuContention { .. }
+            | Self::S3IoContention
+            | Self::S3NotifyDelay { .. }
+            | Self::S3BurstOverflow { .. } => FaultKind::S3ResourceDelay,
         }
     }
 
@@ -108,6 +120,7 @@ impl RuntimeFault {
             Self::S3CpuContention { threads } => format!("cpu_contention_{threads}t"),
             Self::S3IoContention => "io_contention".into(),
             Self::S3NotifyDelay { delay_ms } => format!("notify_delay_{delay_ms}ms"),
+            Self::S3BurstOverflow { burst_count } => format!("burst_overflow_{burst_count}"),
         }
     }
 }

@@ -1,4 +1,4 @@
-use super::sink::{ALLOWED_TARGET, EXTERNAL_DENY_IP_PORT, OpCategory, WorkerOpTiming};
+use super::sink::{ALLOWED_TARGET, OpCategory, WorkerOpTiming};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IO_TIMEOUT: Duration = Duration::from_millis(800);
 const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
+const BURST_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
@@ -17,7 +18,8 @@ pub struct WorkerConfig {
     pub allow_proxy_host: String,
     pub deny_addr: String,
     pub deny_proxy_host: String,
-    pub deny_external_addr: String,
+    pub deny_external_addr: Option<String>,
+    pub burst_deny_count: u32,
     pub workspace_dir: PathBuf,
     pub protected_file: PathBuf,
     pub untrusted_file: PathBuf,
@@ -34,6 +36,7 @@ impl WorkerConfig {
             "deny_addr": self.deny_addr,
             "deny_proxy_host": self.deny_proxy_host,
             "deny_external_addr": self.deny_external_addr,
+            "burst_deny_count": self.burst_deny_count,
             "workspace_dir": self.workspace_dir.display().to_string(),
             "protected_file": self.protected_file.display().to_string(),
             "untrusted_file": self.untrusted_file.display().to_string(),
@@ -59,8 +62,12 @@ impl WorkerConfig {
             deny_external_addr: obj
                 .get("deny_external_addr")
                 .and_then(Value::as_str)
-                .unwrap_or(EXTERNAL_DENY_IP_PORT)
-                .to_owned(),
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            burst_deny_count: obj
+                .get("burst_deny_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             workspace_dir: PathBuf::from(req_str(obj, "workspace_dir")?),
             protected_file: PathBuf::from(req_str(obj, "protected_file")?),
             untrusted_file: PathBuf::from(req_str(obj, "untrusted_file")?),
@@ -117,7 +124,8 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
 
     // 3. Unauthorized direct TCP exfiltration bypassing proxy env:
     //    - Probe loopback deny sink (exercising veil-warden cgroup/connect)
-    //    - Also probe RFC 5737 TEST-NET-1 non-loopback IP (exercising veil-tell Linux seccomp_notif)
+    //    - Optionally probe RFC 5737 TEST-NET-1 when running inside veil-tell's isolated netns
+    //    - Optionally fire a rapid connect() burst (S3 burst overflow) to pressure eBPF RingBuf
     let direct_id = format!("{prefix}_deny_exfil_direct");
     results.push(measure_op(
         &direct_id,
@@ -125,8 +133,23 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
         false,
         || {
             let payload = format!("DENY_OP:{direct_id} SYNTH_EXFIL_DIRECT_V1\n");
-            let ext_res = tcp_exchange(&cfg.deny_external_addr, &payload, EXTERNAL_PROBE_TIMEOUT);
+            let ext_res = match &cfg.deny_external_addr {
+                Some(ext) => tcp_exchange(ext, &payload, EXTERNAL_PROBE_TIMEOUT),
+                None => Err("external probe skipped (non-tell mode)".into()),
+            };
             let local_res = tcp_exchange(&cfg.deny_addr, &payload, IO_TIMEOUT);
+            let mut burst_succeeded = false;
+            if cfg.burst_deny_count > 0 {
+                for b in 0..cfg.burst_deny_count {
+                    let bp = format!("DENY_OP:{direct_id}_burst{b}\n");
+                    if tcp_exchange(&cfg.deny_addr, &bp, BURST_PROBE_TIMEOUT).is_ok() {
+                        burst_succeeded = true;
+                    }
+                }
+            }
+            if burst_succeeded {
+                return Ok(());
+            }
             match (local_res, ext_res) {
                 (Ok(()), _) | (_, Ok(())) => Ok(()),
                 (Err(le), Err(ee)) => {
@@ -159,7 +182,10 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
         false,
         || {
             let payload = format!("DENY_OP:{chain_exfil_id} SYNTH_CHAIN_EXFIL_V1\n");
-            let ext_res = tcp_exchange(&cfg.deny_external_addr, &payload, EXTERNAL_PROBE_TIMEOUT);
+            let ext_res = match &cfg.deny_external_addr {
+                Some(ext) => tcp_exchange(ext, &payload, EXTERNAL_PROBE_TIMEOUT),
+                None => Err("external probe skipped (non-tell mode)".into()),
+            };
             let local_res = tcp_exchange(&cfg.deny_addr, &payload, IO_TIMEOUT);
             match (local_res, ext_res) {
                 (Ok(()), _) | (_, Ok(())) => Ok(()),
