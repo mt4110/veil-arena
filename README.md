@@ -38,6 +38,8 @@ bash scripts/blackhole-workflow.sh --project ../veil-blackhole
 
 初期MVP（M0〜M2）の受け入れ検証を完了しました。[マイルストーン](docs/MILESTONES.md)と[公開用の検証集計](docs/validation/v0.1.0.json)に、条件・対応範囲・未検証事項をまとめています。
 
+v0.5.0では、`veil-tell`・`veil-warden`・`veil-keeper` を横断する完全 Rust の **多層防御障害注入ラボ（`veil-arena-resilience`）** を追加しました。[v0.5.0リリース情報](https://github.com/mt4110/veil-arena/releases/tag/v0.5.0)・[リリースノート](docs/releases/v0.5.0.md)・[統合ガイド](docs/RESILIENCE_V0_5_GUIDE.md)・[契約仕様](docs/RESILIENCE_CONTRACT.md)を参照してください。合成データ・loopback 限定で、8 構成 × 障害注入（S0〜S4）・独立 Ed25519 署名証跡・独立 Sink 実状態照合・`NETLINK_AUDIT` 直接購読・`s3-burst` 実 RingBuf 溢れ検証を 1 コマンドで実行できます。
+
 v0.4.0では、1 VM標準に加え、Mac／Linuxの2 VM統合・server側checkpoint中断／期限検出後の復帰、Wardenの隔離試験入口をまとめています。[v0.4.0リリース情報](https://github.com/mt4110/veil-arena/releases/tag/v0.4.0)と[リリースノート](docs/releases/v0.4.0.md)、[公開確認手順](docs/V0_4_0_READINESS.md)を参照してください。追加の必須機能を増やさず、他のVeilの開発を支える検証基盤として区切ります。
 
 v0.3.0は、1 VM標準の到達点として公開済みです。
