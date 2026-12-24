@@ -21,9 +21,10 @@ let
   bundleMetadata = if bundle == null then null else
     builtins.fromJSON (builtins.readFile (bundle + "/original-vm-manifest.json"));
   bundleCheck = if bundle == null then null else hostPkgs.runCommand "arena-guest-bundle-check" {} ''
-    ${hostPkgs.python314}/bin/python3 ${../../scripts/guest_bundle.py} check ${bundle}
+    ${hostArena}/bin/veil-arena-ops guest-bundle check ${bundle}
     touch $out
   '';
+  hostArena = arenaFor hostPkgs;
   arena = arenaFor pkgs;
   tcReference = tcReferenceFor pkgs;
   controller = vmControllerFor hostPkgs;
@@ -109,7 +110,7 @@ let
           EOF
         '';
         script = ''
-          export CARGO_HOME=/work/cargo PYTHONNOUSERSITE=1
+          export CARGO_HOME=/work/cargo
           ${lib.optionalString batch ''export ARENA_TC_OBJECT=${tcReference}/tc_ingress.o
             export ARENA_TC_REJECT_OBJECT=${tcReference}/tc_load_reject.o''}
           uname -a > /out/guest-kernel.txt
@@ -178,14 +179,9 @@ let
     host_controller = toString controller;
   });
   console = if guestSystem == "aarch64-linux" then "ttyAMA0" else "ttyS0";
-  volumeTools = hostPkgs.runCommand "arena-volume-tools" {} ''
-    mkdir -p $out
-    cp ${../../scripts/guest_bundle.py} $out/guest_bundle.py
-    cp ${../../scripts/volume_guest.py} $out/volume_guest.py
-  '';
   launcher = hostPkgs.writeShellApplication {
     name = "arena-vm-${if batch then "netns-batch" else if netns then "netns" else "offline"}";
-    runtimeInputs = [ hostPkgs.coreutils hostPkgs.qemu hostPkgs.python314 ];
+    runtimeInputs = [ hostPkgs.coreutils hostPkgs.qemu hostArena ];
     text = ''
       ${lib.optionalString (bundle != null) ''test -f ${bundleCheck}''}
       boot_image=${image}
@@ -195,7 +191,7 @@ let
       selected_manifest=$(cat ${metadata})
       if [ -n "''${ARENA_VM_BOOT_BUNDLE:-}" ] || [ -n "''${ARENA_VM_VOLUME_ROOT:-}" ]; then
         ${if bundle == null then ''echo "external boot inputs require a prepared guest bundle" >&2; exit 3'' else ''
-          selected_manifest=$(python3 ${volumeTools}/volume_guest.py ${metadata} ${bundle} \
+          selected_manifest=$(veil-arena-ops volume-guest ${metadata} ${bundle} \
             "''${ARENA_VM_BOOT_BUNDLE:-}" "''${ARENA_VM_VOLUME_ROOT:-}")
           boot_image=$(realpath -- "$ARENA_VM_BOOT_BUNDLE")
           boot_kernel="$boot_image/Image"
@@ -217,7 +213,7 @@ let
       if [ "$(id -u)" -ne ${toString hostUid} ]; then echo "host UID differs from VM definition" >&2; exit 3; fi
       case "$1" in *','*|*$'\n'*) echo "output path contains an unsupported character" >&2; exit 2;; esac
       ${lib.optionalString (bundle != null) ''if [ -n "''${ARENA_VM_BOOT_BUNDLE:-}" ]; then
-        python3 ${volumeTools}/volume_guest.py ${metadata} ${bundle} \
+        veil-arena-ops volume-guest ${metadata} ${bundle} \
           "$ARENA_VM_BOOT_BUNDLE" "$ARENA_VM_VOLUME_ROOT" "$1" > /dev/null
       fi''}
       umask 077
@@ -252,27 +248,27 @@ let
       set -e
       if [ "$fixture" = true ]; then
         if [ "$code" -ne 3 ]; then echo "watchdog fixture returned unexpected lifecycle status" >&2; exit 3; fi
-        python3 ${../../scripts/check_vm_result.py} "$ARENA_VM_OUT" netns-watchdog
+        veil-arena-ops check-vm-result "$ARENA_VM_OUT" netns-watchdog
         echo "Expected watchdog environment error verified: $ARENA_VM_OUT"
         exit 3
       fi
       if [ "$code" -ne 0 ]; then echo "VM failed or timed out: $ARENA_VM_OUT" >&2; exit 3; fi
-      python3 ${../../scripts/check_vm_result.py} "$ARENA_VM_OUT" ${lib.optionalString netns scenario}
+      veil-arena-ops check-vm-result "$ARENA_VM_OUT" ${lib.optionalString netns scenario}
     '';
   };
   workflow = hostPkgs.writeShellApplication {
     name = "arena-netns";
-    text = ''exec ${controller}/bin/veil-arena-netns-workflow ${launcher}/bin/arena-vm-netns-batch "$@" --diagnose ${hostPkgs.python314}/bin/python3 ${../../scripts/diagnose_netns.py}'';
+    text = ''exec ${controller}/bin/veil-arena-netns-workflow ${launcher}/bin/arena-vm-netns-batch "$@" --diagnose ${hostArena}/bin/veil-arena-ops diagnose-netns'';
   };
   volumeWorkflow = hostPkgs.writeShellApplication {
     name = "arena-netns-volume";
-    runtimeInputs = [ hostPkgs.coreutils hostPkgs.python314 ];
+    runtimeInputs = [ hostPkgs.coreutils hostArena ];
     text = ''
       if [ "$#" -ne 4 ]; then echo "usage: arena-netns-volume VOLUME_ROOT GUEST_BUNDLE daily|acceptance|watchdog-daily NEW_OUTPUT_DIRECTORY" >&2; exit 2; fi
       case "$3" in daily|acceptance|watchdog-daily) ;; *) echo "use daily, acceptance or watchdog-daily" >&2; exit 2;; esac
       if [ "$(id -u)" -ne ${toString hostUid} ]; then echo "host UID differs from VM definition" >&2; exit 3; fi
       export ARENA_VM_VOLUME_ROOT="$1" ARENA_VM_BOOT_BUNDLE="$2"
-      python3 ${volumeTools}/volume_guest.py ${metadata} ${bundle} "$2" "$1" "$4" > /dev/null
+      veil-arena-ops volume-guest ${metadata} ${bundle} "$2" "$1" "$4" > /dev/null
       exec ${workflow}/bin/arena-netns "$3" "$4"
     '';
   };

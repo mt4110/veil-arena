@@ -2,8 +2,9 @@
 {
   nixpkgs,
   hostUid,
+  arenaFor,
   wardenPackage,
-  wardenVerifier,
+  wardenVerifier ? null,
   guestSystem ? "aarch64-linux",
 }:
 assert builtins.isInt hostUid && hostUid > 0;
@@ -14,6 +15,7 @@ assert builtins.elem guestSystem [
 let
   pkgs = import nixpkgs { system = guestSystem; };
   lib = nixpkgs.lib;
+  arena = arenaFor pkgs;
   system = lib.nixosSystem {
     system = guestSystem;
     modules = [
@@ -92,14 +94,10 @@ let
             "arena-fixture.service"
           ];
           path = [
-            pkgs.python314
+            arena
             pkgs.strace
             pkgs.systemd
           ];
-          environment = {
-            PYTHONDONTWRITEBYTECODE = "1";
-            PYTHONNOUSERSITE = "1";
-          };
           serviceConfig = {
             Type = "oneshot";
             User = "arena-diagnose";
@@ -120,9 +118,9 @@ let
           };
           script = ''
             mkdir /out/nonloading
-            ${pkgs.python314}/bin/python3 ${../../scripts/warden_preflight.py} guest ${wardenPackage} ${wardenVerifier} /out/nonloading
+            ${arena}/bin/veil-arena-ops warden-preflight guest ${wardenPackage} ${lib.optionalString (wardenVerifier != null) (toString wardenVerifier)} /out/nonloading
           '';
-          postStop = "${pkgs.python314}/bin/python3 ${../../scripts/warden_preflight_terminal.py} /out";
+          postStop = "${arena}/bin/veil-arena-ops warden-preflight-terminal /out";
           unitConfig.OnSuccess = "arena-preflight-poweroff.service";
           unitConfig.OnFailure = "arena-preflight-poweroff.service";
         };

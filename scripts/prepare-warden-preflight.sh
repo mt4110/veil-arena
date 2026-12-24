@@ -14,7 +14,7 @@ case "${1:-}" in
     ARENA_WARDEN_SOURCE=$(cd "$2" && pwd -P)
     # Nix interpolation is intentionally passed literally to Nix.
     # shellcheck disable=SC2016
-    expression='let w = builtins.getFlake (builtins.unsafeDiscardStringContext (toString (clean (builtins.getEnv "ARENA_WARDEN_SOURCE")))); in f.lib.mkWardenPreflightGuest { hostUid = builtins.fromJSON (builtins.getEnv "ARENA_HOST_UID"); guestSystem = builtins.getEnv "ARENA_HOST_SYSTEM"; wardenPackage = w.packages.${builtins.getEnv "ARENA_HOST_SYSTEM"}.veil-warden; wardenVerifier = (clean (builtins.getEnv "ARENA_WARDEN_SOURCE")) + "/scripts/verify-package.py"; }'
+    expression='let w = builtins.getFlake (builtins.unsafeDiscardStringContext (toString (clean (builtins.getEnv "ARENA_WARDEN_SOURCE")))); in f.lib.mkWardenPreflightGuest { hostUid = builtins.fromJSON (builtins.getEnv "ARENA_HOST_UID"); guestSystem = builtins.getEnv "ARENA_HOST_SYSTEM"; wardenPackage = w.packages.${builtins.getEnv "ARENA_HOST_SYSTEM"}.veil-warden; }'
     ;;
   runner)
     if [ "$#" -ne 1 ] || [ "$(id -u)" -eq 0 ]; then echo 'use an ordinary host preparation user' >&2; exit 3; fi

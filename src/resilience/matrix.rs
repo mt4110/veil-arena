@@ -87,7 +87,7 @@ impl MatrixSummary {
 
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        out.push_str("# veil-arena v0.5.0 Fault-Injection Matrix Report\n\n");
+        out.push_str("# veil-arena v0.6.0 Fault-Injection Matrix Report\n\n");
         out.push_str(
             "| Layer Profile | Fault | Verdict | Unauth Success | Auth Success | p50 / p99 / max (ms, n) | MTTR (ms) | Evidence Integrity | Caught False-Allow |\n",
         );
