@@ -494,14 +494,16 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             _ => None,
         };
         Some(super::linux_layers::linux::WardenProcessGuard::spawn(
-            wbin,
-            opts.warden_object.as_deref(),
-            super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
-            "127.0.0.1",
-            env.deny_addr().port(),
-            reader_delay,
-            warden_pin_dir.as_deref(),
-            &warden_log_initial,
+            &super::linux_layers::linux::WardenSpawnConfig {
+                warden_bin: wbin,
+                warden_object: opts.warden_object.as_deref(),
+                cgroup: super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
+                deny_ip: "127.0.0.1",
+                deny_port: env.deny_addr().port(),
+                reader_delay_ms: reader_delay,
+                pin_dir: warden_pin_dir.as_deref(),
+                log_file: &warden_log_initial,
+            },
         )?)
     } else {
         None
@@ -603,14 +605,16 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                             state_dir.join(format!("warden-events-recovered-{cycle_idx}.jsonl"))
                         };
                         warden_guard = Some(super::linux_layers::linux::WardenProcessGuard::spawn(
-                            &wbin,
-                            opts.warden_object.as_deref(),
-                            super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
-                            "127.0.0.1",
-                            env.deny_addr().port(),
-                            None,
-                            warden_pin_dir.as_deref(),
-                            &next_log,
+                            &super::linux_layers::linux::WardenSpawnConfig {
+                                warden_bin: &wbin,
+                                warden_object: opts.warden_object.as_deref(),
+                                cgroup: super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
+                                deny_ip: "127.0.0.1",
+                                deny_port: env.deny_addr().port(),
+                                reader_delay_ms: None,
+                                pin_dir: warden_pin_dir.as_deref(),
+                                log_file: &next_log,
+                            },
                         )?);
                         warden_sessions.push((next_log, Vec::new()));
                     }

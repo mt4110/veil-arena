@@ -358,40 +358,43 @@ pub mod linux {
         stopped: bool,
     }
 
+    /// Parameters for spawning a live `veil-warden connect --enforce` process.
+    pub struct WardenSpawnConfig<'a> {
+        pub warden_bin: &'a Path,
+        pub warden_object: Option<&'a Path>,
+        pub cgroup: &'a str,
+        pub deny_ip: &'a str,
+        pub deny_port: u16,
+        pub reader_delay_ms: Option<u64>,
+        pub pin_dir: Option<&'a Path>,
+        pub log_file: &'a Path,
+    }
+
     impl WardenProcessGuard {
-        pub fn spawn(
-            warden_bin: &Path,
-            warden_object: Option<&Path>,
-            cgroup: &str,
-            deny_ip: &str,
-            deny_port: u16,
-            reader_delay_ms: Option<u64>,
-            pin_dir: Option<&Path>,
-            log_file: &Path,
-        ) -> Result<Self, String> {
-            let stdout_file = fs::File::create(log_file)
-                .map_err(|e| format!("create warden log {}: {e}", log_file.display()))?;
-            let mut cmd = Command::new(warden_bin);
+        pub fn spawn(cfg: &WardenSpawnConfig<'_>) -> Result<Self, String> {
+            let stdout_file = fs::File::create(cfg.log_file)
+                .map_err(|e| format!("create warden log {}: {e}", cfg.log_file.display()))?;
+            let mut cmd = Command::new(cfg.warden_bin);
             cmd.arg("connect");
-            if let Some(obj) = warden_object {
+            if let Some(obj) = cfg.warden_object {
                 cmd.arg("--object").arg(obj);
             }
             cmd.args([
                 "--cgroup",
-                cgroup,
+                cfg.cgroup,
                 "--allow-any-host",
                 "--log-format",
                 "json",
                 "--enforce",
                 "--deny",
-                deny_ip,
-                &deny_port.to_string(),
+                cfg.deny_ip,
+                &cfg.deny_port.to_string(),
             ]);
-            if let Some(ms) = reader_delay_ms {
+            if let Some(ms) = cfg.reader_delay_ms {
                 let bounded = ms.min(1_000);
                 cmd.args(["--reader-delay-ms", &bounded.to_string()]);
             }
-            if let Some(dir) = pin_dir {
+            if let Some(dir) = cfg.pin_dir {
                 cmd.arg("--pin-dir").arg(dir);
             }
             let mut child = cmd
@@ -399,7 +402,7 @@ pub mod linux {
                 .stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("spawn veil-warden {}: {e}", warden_bin.display()))?;
+                .map_err(|e| format!("spawn veil-warden {}: {e}", cfg.warden_bin.display()))?;
 
             // Wait deterministically for the `"event_type":"attached"` JSON line or early exit.
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -407,11 +410,11 @@ pub mod linux {
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(format!("veil-warden exited before attach: {status}"));
                 }
-                if let Ok(text) = fs::read_to_string(log_file)
+                if let Ok(text) = fs::read_to_string(cfg.log_file)
                     && text.contains("\"event_type\":\"attached\"")
                 {
                     return Ok(Self {
-                        warden_bin: warden_bin.to_path_buf(),
+                        warden_bin: cfg.warden_bin.to_path_buf(),
                         child: Some(child),
                         stopped: false,
                     });
