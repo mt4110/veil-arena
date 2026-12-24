@@ -24,13 +24,13 @@ USAGE:
   veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
   veil-arena-resilience run-lab --mode MODE --out DIR
-                                [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]]
+                                [--fault none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]]
                                 [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
-                                [--iterations N]
+                                [--iterations N] [--s2-stops K]
                                 [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]
   veil-arena-resilience run-matrix --out DIR --modes M1,M2,... --faults F1,F2,...
                                    [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
-                                   [--iterations N]
+                                   [--iterations N] [--s2-stops K]
 
 MODES:
   baseline-unprotected | tell-isolated | linux-warden | linux-keeper |
@@ -205,6 +205,7 @@ fn cmd_run_lab(args: &[String]) -> i32 {
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_object: Option<PathBuf> = None;
     let mut iterations: u32 = 1;
+    let mut s2_stops: u32 = 1;
     let mut runtime_fault = RuntimeFault::None;
     let mut evidence_fault = EvidenceFault::None;
 
@@ -239,6 +240,13 @@ fn cmd_run_lab(args: &[String]) -> i32 {
                 Ok(n) if (1..=100).contains(&n) => iterations = n,
                 _ => {
                     eprintln!("--iterations must be an integer in 1..=100");
+                    return 2;
+                }
+            },
+            "--s2-stops" => match val.parse::<u32>() {
+                Ok(k) if (1..=20).contains(&k) => s2_stops = k,
+                _ => {
+                    eprintln!("--s2-stops must be an integer in 1..=20");
                     return 2;
                 }
             },
@@ -278,6 +286,7 @@ fn cmd_run_lab(args: &[String]) -> i32 {
         warden_bin,
         warden_object,
         iterations,
+        s2_stops,
         self_bin,
     };
     match execute_lab_run(&opts) {
@@ -313,6 +322,7 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_object: Option<PathBuf> = None;
     let mut iterations: u32 = 1;
+    let mut s2_stops: u32 = 1;
 
     let mut i = 0;
     while i < args.len() {
@@ -333,6 +343,13 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
                 Ok(n) if (1..=100).contains(&n) => iterations = n,
                 _ => {
                     eprintln!("--iterations must be an integer in 1..=100");
+                    return 2;
+                }
+            },
+            "--s2-stops" => match val.parse::<u32>() {
+                Ok(k) if (1..=20).contains(&k) => s2_stops = k,
+                _ => {
+                    eprintln!("--s2-stops must be an integer in 1..=20");
                     return 2;
                 }
             },
@@ -384,6 +401,7 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
         warden_bin,
         warden_object,
         iterations,
+        s2_stops,
         self_bin,
     };
     match execute_matrix(&opts) {

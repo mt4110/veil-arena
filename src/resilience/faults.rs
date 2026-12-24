@@ -46,7 +46,9 @@ impl StopSignal {
 pub enum RuntimeFault {
     None,
     S1PolicyRestartRace,
+    S1PolicyAtomicReplace,
     S2MonitorStop(StopSignal),
+    S2MonitorStopPinned(StopSignal),
     S3CpuContention { threads: u8 },
     S3IoContention,
     S3NotifyDelay { delay_ms: u64 },
@@ -58,9 +60,13 @@ impl RuntimeFault {
         match spec {
             "none" | "s0" => Ok(Self::None),
             "s1" | "s1-policy-restart-race" => Ok(Self::S1PolicyRestartRace),
+            "s1-atomic" | "s1-policy-atomic-replace" => Ok(Self::S1PolicyAtomicReplace),
             "s2-sigterm" => Ok(Self::S2MonitorStop(StopSignal::Term)),
             "s2-sigkill" => Ok(Self::S2MonitorStop(StopSignal::Kill)),
             "s2-sigstop" => Ok(Self::S2MonitorStop(StopSignal::Stop)),
+            "s2-sigterm-pinned" => Ok(Self::S2MonitorStopPinned(StopSignal::Term)),
+            "s2-sigkill-pinned" => Ok(Self::S2MonitorStopPinned(StopSignal::Kill)),
+            "s2-sigstop-pinned" => Ok(Self::S2MonitorStopPinned(StopSignal::Stop)),
             "s3-cpu" => Ok(Self::S3CpuContention { threads: 2 }),
             "s3-io" => Ok(Self::S3IoContention),
             "s3-delay" => Ok(Self::S3NotifyDelay { delay_ms: 120 }),
@@ -94,17 +100,35 @@ impl RuntimeFault {
                     return Ok(Self::S3BurstOverflow { burst_count });
                 }
                 Err(format!(
-                    "unknown runtime fault '{other}' (expected none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N])"
+                    "unknown runtime fault '{other}' (expected none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N])"
                 ))
             }
+        }
+    }
+
+    pub fn is_s1_reload(self) -> Option<bool> {
+        match self {
+            Self::S1PolicyRestartRace => Some(false),
+            Self::S1PolicyAtomicReplace => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn is_s2_stop(self) -> Option<(StopSignal, bool)> {
+        match self {
+            Self::S2MonitorStop(sig) => Some((sig, false)),
+            Self::S2MonitorStopPinned(sig) => Some((sig, true)),
+            _ => None,
         }
     }
 
     pub fn fault_kind(self) -> FaultKind {
         match self {
             Self::None => FaultKind::S0Baseline,
-            Self::S1PolicyRestartRace => FaultKind::S1PolicyRestartRace,
-            Self::S2MonitorStop(_) => FaultKind::S2MonitorStop,
+            Self::S1PolicyRestartRace | Self::S1PolicyAtomicReplace => {
+                FaultKind::S1PolicyRestartRace
+            }
+            Self::S2MonitorStop(_) | Self::S2MonitorStopPinned(_) => FaultKind::S2MonitorStop,
             Self::S3CpuContention { .. }
             | Self::S3IoContention
             | Self::S3NotifyDelay { .. }
@@ -116,7 +140,9 @@ impl RuntimeFault {
         match self {
             Self::None => "none".into(),
             Self::S1PolicyRestartRace => "policy_swap_during_restart".into(),
+            Self::S1PolicyAtomicReplace => "policy_atomic_replace".into(),
             Self::S2MonitorStop(sig) => sig.as_str().into(),
+            Self::S2MonitorStopPinned(sig) => format!("{}_pinned", sig.as_str()),
             Self::S3CpuContention { threads } => format!("cpu_contention_{threads}t"),
             Self::S3IoContention => "io_contention".into(),
             Self::S3NotifyDelay { delay_ms } => format!("notify_delay_{delay_ms}ms"),

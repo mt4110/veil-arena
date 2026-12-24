@@ -712,6 +712,16 @@ fn runtime_fault_stress_and_reload_primitives_clean_up() {
         RuntimeFault::S3NotifyDelay { delay_ms: 75 }
     );
     assert_eq!(
+        RuntimeFault::parse("s1-atomic").unwrap(),
+        RuntimeFault::S1PolicyAtomicReplace
+    );
+    assert_eq!(
+        RuntimeFault::parse("s2-sigkill-pinned")
+            .unwrap()
+            .is_s2_stop(),
+        Some((super::faults::StopSignal::Kill, true))
+    );
+    assert_eq!(
         RuntimeFault::parse("s3-burst:500").unwrap(),
         RuntimeFault::S3BurstOverflow { burst_count: 500 }
     );

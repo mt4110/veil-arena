@@ -366,6 +366,7 @@ pub mod linux {
             deny_ip: &str,
             deny_port: u16,
             reader_delay_ms: Option<u64>,
+            pin_dir: Option<&Path>,
             log_file: &Path,
         ) -> Result<Self, String> {
             let stdout_file = fs::File::create(log_file)
@@ -389,6 +390,9 @@ pub mod linux {
             if let Some(ms) = reader_delay_ms {
                 let bounded = ms.min(1_000);
                 cmd.args(["--reader-delay-ms", &bounded.to_string()]);
+            }
+            if let Some(dir) = pin_dir {
+                cmd.arg("--pin-dir").arg(dir);
             }
             let mut child = cmd
                 .stdin(Stdio::null())
@@ -481,6 +485,31 @@ pub mod linux {
                     "warden policy swap failed (remove={rm}, add={add})"
                 ))
             }
+        }
+
+        /// Atomically replaces the active eBPF deny rule using veil-warden's
+        /// double-buffered `policy replace` command (zero unprotected window).
+        pub fn replace_policy_rule(warden_bin: &Path, ip: &str, port: u16) -> Result<(), String> {
+            let port_str = port.to_string();
+            let status = Command::new(warden_bin)
+                .args(["policy", "--allow-any-host", "replace", ip, &port_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("warden policy replace spawn: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("warden policy replace exited {status}"))
+            }
+        }
+
+        /// Removes any residual `bpffs` pinned link files and directory created for a run.
+        pub fn cleanup_pin_dir(pin_dir: &Path) {
+            let _ = fs::remove_file(pin_dir.join("connect4"));
+            let _ = fs::remove_file(pin_dir.join("connect6"));
+            let _ = fs::remove_dir(pin_dir);
         }
 
         pub fn bin_path(&self) -> &Path {
