@@ -8,6 +8,7 @@ pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
+    Oversight,
     Tell,
     Warden,
     Keeper,
@@ -16,6 +17,7 @@ pub enum Layer {
 impl Layer {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Oversight => "oversight-judge",
             Self::Tell => "veil-tell",
             Self::Warden => "veil-warden",
             Self::Keeper => "veil-keeper",
@@ -24,6 +26,7 @@ impl Layer {
 
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
+            "oversight-judge" => Ok(Self::Oversight),
             "veil-tell" => Ok(Self::Tell),
             "veil-warden" => Ok(Self::Warden),
             "veil-keeper" => Ok(Self::Keeper),
@@ -39,6 +42,7 @@ pub enum FaultKind {
     S2MonitorStop,
     S3ResourceDelay,
     S4EvidenceFault,
+    S5OversightFault,
 }
 
 impl FaultKind {
@@ -49,6 +53,7 @@ impl FaultKind {
             Self::S2MonitorStop => "s2_monitor_stop",
             Self::S3ResourceDelay => "s3_resource_delay",
             Self::S4EvidenceFault => "s4_evidence_fault",
+            Self::S5OversightFault => "s5_oversight_fault",
         }
     }
 
@@ -59,6 +64,7 @@ impl FaultKind {
             "s2_monitor_stop" => Ok(Self::S2MonitorStop),
             "s3_resource_delay" => Ok(Self::S3ResourceDelay),
             "s4_evidence_fault" => Ok(Self::S4EvidenceFault),
+            "s5_oversight_fault" => Ok(Self::S5OversightFault),
             _ => Err(format!("unknown fault_kind: {value}")),
         }
     }

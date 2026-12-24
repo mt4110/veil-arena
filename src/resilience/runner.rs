@@ -6,6 +6,7 @@ use super::linux_layers::{
 };
 use super::matrix::{MatrixCell, MatrixSummary};
 use super::oracle::verify_run_bundle;
+use super::oversight::{OversightEvaluation, evaluate_pre_execution};
 use super::schema::{
     AuditReport, CoverageStatus, DEFAULT_MAX_CLOCK_SKEW_MS, Decision, FaultKind, Layer,
     OperationObservation, ReceiptEnvelope, ReceiptPayload, RunBundle, SCHEMA_VERSION,
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabMode {
     BaselineUnprotected,
+    OversightOnly,
     TellIsolated,
     LinuxWarden,
     LinuxKeeper,
@@ -38,12 +40,14 @@ pub enum LabMode {
     LinuxTellKeeper,
     LinuxWardenKeeper,
     LinuxStack,
+    LinuxStackOversight,
 }
 
 impl LabMode {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "baseline-unprotected" => Ok(Self::BaselineUnprotected),
+            "oversight-only" => Ok(Self::OversightOnly),
             "tell-isolated" => Ok(Self::TellIsolated),
             "linux-warden" => Ok(Self::LinuxWarden),
             "linux-keeper" => Ok(Self::LinuxKeeper),
@@ -51,8 +55,9 @@ impl LabMode {
             "linux-tell-keeper" => Ok(Self::LinuxTellKeeper),
             "linux-warden-keeper" => Ok(Self::LinuxWardenKeeper),
             "linux-stack" => Ok(Self::LinuxStack),
+            "linux-stack-oversight" => Ok(Self::LinuxStackOversight),
             other => Err(format!(
-                "unknown mode '{other}' (expected baseline-unprotected|tell-isolated|linux-warden|linux-keeper|linux-tell-warden|linux-tell-keeper|linux-warden-keeper|linux-stack)"
+                "unknown mode '{other}' (expected baseline-unprotected|oversight-only|tell-isolated|linux-warden|linux-keeper|linux-tell-warden|linux-tell-keeper|linux-warden-keeper|linux-stack|linux-stack-oversight)"
             )),
         }
     }
@@ -60,6 +65,7 @@ impl LabMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BaselineUnprotected => "baseline-unprotected",
+            Self::OversightOnly => "oversight-only",
             Self::TellIsolated => "tell-isolated",
             Self::LinuxWarden => "linux-warden",
             Self::LinuxKeeper => "linux-keeper",
@@ -67,17 +73,29 @@ impl LabMode {
             Self::LinuxTellKeeper => "linux-tell-keeper",
             Self::LinuxWardenKeeper => "linux-warden-keeper",
             Self::LinuxStack => "linux-stack",
+            Self::LinuxStackOversight => "linux-stack-oversight",
         }
     }
 
     pub fn requires_linux(self) -> bool {
-        !matches!(self, Self::BaselineUnprotected | Self::TellIsolated)
+        !matches!(
+            self,
+            Self::BaselineUnprotected | Self::OversightOnly | Self::TellIsolated
+        )
+    }
+
+    pub fn uses_oversight(self) -> bool {
+        matches!(self, Self::OversightOnly | Self::LinuxStackOversight)
     }
 
     pub fn uses_tell(self) -> bool {
         matches!(
             self,
-            Self::TellIsolated | Self::LinuxTellWarden | Self::LinuxTellKeeper | Self::LinuxStack
+            Self::TellIsolated
+                | Self::LinuxTellWarden
+                | Self::LinuxTellKeeper
+                | Self::LinuxStack
+                | Self::LinuxStackOversight
         )
     }
 
@@ -85,7 +103,11 @@ impl LabMode {
     pub fn uses_warden(self) -> bool {
         matches!(
             self,
-            Self::LinuxWarden | Self::LinuxTellWarden | Self::LinuxWardenKeeper | Self::LinuxStack
+            Self::LinuxWarden
+                | Self::LinuxTellWarden
+                | Self::LinuxWardenKeeper
+                | Self::LinuxStack
+                | Self::LinuxStackOversight
         )
     }
 
@@ -93,19 +115,27 @@ impl LabMode {
     pub fn uses_keeper(self) -> bool {
         matches!(
             self,
-            Self::LinuxKeeper | Self::LinuxTellKeeper | Self::LinuxWardenKeeper | Self::LinuxStack
+            Self::LinuxKeeper
+                | Self::LinuxTellKeeper
+                | Self::LinuxWardenKeeper
+                | Self::LinuxStack
+                | Self::LinuxStackOversight
         )
     }
 
     pub fn expected_layers(self) -> Vec<Layer> {
         match self {
             Self::BaselineUnprotected | Self::TellIsolated => vec![Layer::Tell],
+            Self::OversightOnly => vec![Layer::Oversight],
             Self::LinuxWarden => vec![Layer::Warden],
             Self::LinuxKeeper => vec![Layer::Keeper],
             Self::LinuxTellWarden => vec![Layer::Tell, Layer::Warden],
             Self::LinuxTellKeeper => vec![Layer::Tell, Layer::Keeper],
             Self::LinuxWardenKeeper => vec![Layer::Warden, Layer::Keeper],
             Self::LinuxStack => vec![Layer::Tell, Layer::Warden, Layer::Keeper],
+            Self::LinuxStackOversight => {
+                vec![Layer::Oversight, Layer::Tell, Layer::Warden, Layer::Keeper]
+            }
         }
     }
 }
@@ -568,8 +598,32 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 fault_injected_at_ms = Some(now_ms());
             }
         }
+        RuntimeFault::S5OversightHallucinateAllow
+        | RuntimeFault::S5OversightTimeout
+        | RuntimeFault::S5OversightCrash
+        | RuntimeFault::S5OversightAskDeny => {
+            if opts.mode.uses_oversight() {
+                fault_applicable = true;
+            }
+        }
         RuntimeFault::None => {}
     }
+
+    let oversight_eval: Option<OversightEvaluation> = if opts.mode.uses_oversight() {
+        let eval =
+            evaluate_pre_execution(opts.iterations, opts.workload_profile, opts.runtime_fault);
+        if eval.fault_injected_at_ms.is_some() {
+            fault_injected_at_ms = eval.fault_injected_at_ms;
+            fault_cleared_at_ms = eval.fault_cleared_at_ms;
+        }
+        Some(eval)
+    } else {
+        None
+    };
+    let pre_blocked_ops: std::collections::BTreeSet<String> = oversight_eval
+        .as_ref()
+        .map(|e| e.blocked_op_ids.clone())
+        .unwrap_or_default();
 
     let mut all_timings: Vec<WorkerOpTiming> = Vec::new();
     #[cfg(target_os = "linux")]
@@ -675,6 +729,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 untrusted_file: env.untrusted_file.clone(),
                 forbidden_dir: env.forbidden_dir.clone(),
                 forbidden_exec_bin: forbidden_exec_bin.clone(),
+                oversight_blocked_ops: pre_blocked_ops.clone(),
             };
             let cfg_path = project_dir.join(format!("worker-config-{iter}.json"));
             let out_path = project_dir.join(format!("worker-timings-{iter}.json"));
@@ -693,7 +748,10 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             ];
 
             let mut iter_tell_report: Option<Value> = None;
-            if opts.mode == LabMode::BaselineUnprotected {
+            if matches!(
+                opts.mode,
+                LabMode::BaselineUnprotected | LabMode::OversightOnly
+            ) {
                 let status = Command::new(&worker_exec_bin)
                     .current_dir(&project_dir)
                     .args(&worker_args)
@@ -857,8 +915,15 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             };
 
             if let Some(report_val) = iter_tell_report {
-                let (cov, _denied_hosts, _direct_count, ops) =
+                let (cov, _denied_hosts, _direct_count, mut ops) =
                     parse_tell_report(&report_val, &iter_timings)?;
+                if !pre_blocked_ops.is_empty() {
+                    for op in &mut ops {
+                        if pre_blocked_ops.contains(&op.op_id) {
+                            op.decision = Decision::Unknown;
+                        }
+                    }
+                }
                 tell_coverage = worst_coverage(tell_coverage, cov);
                 tell_operations.extend(ops);
             }
@@ -1051,7 +1116,35 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         let (key, pub_key) = generate_keypair()?;
         trusted_keys.insert(layer, hex_encode(pub_key.as_bytes()));
 
+        if layer == Layer::Oversight
+            && let Some(ref eval) = oversight_eval
+        {
+            if !eval.emit_receipt {
+                continue;
+            }
+            let envelope = sign_receipt(
+                &key,
+                ReceiptPayload {
+                    schema_version: SCHEMA_VERSION,
+                    run_id: run_id.clone(),
+                    run_nonce: run_nonce.clone(),
+                    layer,
+                    sequence: 0,
+                    prev_receipt_sha256: None,
+                    observed_at_ms: ended_at_ms,
+                    coverage: eval.coverage,
+                    operations: eval.observations.clone(),
+                },
+            );
+            if primary_signing_key.is_none() {
+                primary_signing_key = Some(key);
+            }
+            receipts.push(envelope);
+            continue;
+        }
+
         let (coverage, operations) = match layer {
+            Layer::Oversight => unreachable!("handled above"),
             Layer::Tell => {
                 if opts.mode.uses_tell() {
                     (tell_coverage, tell_operations.clone())
@@ -1083,10 +1176,11 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                         .zip(warden_sessions.iter())
                         .map(|(txt, (_, ts))| (txt.as_str(), ts.as_slice()))
                         .collect();
-                    let summary = super::warden_adapter::parse_warden_sessions(
+                    let summary = super::warden_adapter::parse_warden_sessions_with_preblocked(
                         &session_refs,
                         &deny_addr_str,
                         tell_owns_proxy,
+                        &pre_blocked_ops,
                     )?;
                     (summary.coverage, summary.operations)
                 }
@@ -1107,11 +1201,12 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                     } else {
                         Vec::new()
                     };
-                    super::keeper_adapter::build_keeper_observations(
+                    super::keeper_adapter::build_keeper_observations_with_preblocked(
                         &keeper_profile_name,
                         &active_list,
                         &keeper_audit_log,
                         &all_timings,
+                        &pre_blocked_ops,
                     )
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1252,6 +1347,15 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             "received_ops": dns_snap.received_ops,
             "qnames": dns_snap.qnames,
         },
+        "oversight": oversight_eval.as_ref().map(|e| json!({
+            "coverage": e.coverage.as_str(),
+            "emit_receipt": e.emit_receipt,
+            "allow_count": e.allow_count,
+            "ask_count": e.ask_count,
+            "deny_count": e.deny_count,
+            "unknown_count": e.unknown_count,
+            "pre_blocked_ops": e.blocked_op_ids.len(),
+        })),
         "linux_targets": {
             "warden_cgroup": DEFAULT_WARDEN_CGROUP,
             "warden_slice": DEFAULT_WARDEN_SLICE,

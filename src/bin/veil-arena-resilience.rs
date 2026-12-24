@@ -1,13 +1,15 @@
 #[path = "../resilience/mod.rs"]
 mod resilience;
 
-use resilience::crypto::{generate_keypair, hex_encode};
+use resilience::crypto::{generate_keypair, hex_decode, hex_encode, sha256_hex};
 use resilience::faults::RuntimeFault;
+use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
 };
 use resilience::schema::{Layer, RunBundle, Verdict};
+use resilience::soak::{SoakOptions, execute_soak};
 use resilience::workload::{
     WorkerConfig, WorkloadProfile, run_child_exec, run_child_tls_sni, run_forbidden_tool,
     run_worker, timings_to_json,
@@ -15,19 +17,28 @@ use resilience::workload::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.5.0 resilience lab, fault matrix & independent oracle)
+veil-arena-resilience (v0.6.0 resilience lab, hybrid oversight, WORM ledger, soak & oracle)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
+  veil-arena-resilience sign-stdin --seed PATH
   veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
+  veil-arena-resilience ledger-append --ledger PATH --bundle PATH --report PATH --key-id ID
+                                      (--seed PATH | --signer-cmd PATH --pub-hex HEX)
+  veil-arena-resilience verify-ledger --ledger PATH --keyring PATH
+  veil-arena-resilience ledger-demo --out DIR
+  veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
+                             [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
+                             [--iterations N] [--s2-stops K]
+                             [--workload-profile standard|realistic]
   veil-arena-resilience run-lab --mode MODE --out DIR
-                                [--fault none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]]
+                                [--fault none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]|s5-oversight-hallucinate-allow|s5-oversight-timeout|s5-oversight-crash|s5-oversight-ask-deny]
                                 [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                 [--iterations N] [--s2-stops K]
                                 [--workload-profile standard|realistic]
@@ -38,8 +49,8 @@ USAGE:
                                    [--workload-profile standard|realistic]
 
 MODES:
-  baseline-unprotected | tell-isolated | linux-warden | linux-keeper |
-  linux-tell-warden | linux-tell-keeper | linux-warden-keeper | linux-stack
+  baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
+  linux-tell-warden | linux-tell-keeper | linux-warden-keeper | linux-stack | linux-stack-oversight
 
 INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
   veil-arena-resilience worker --config PATH --out PATH
@@ -705,6 +716,340 @@ fn cmd_summarize(args: &[String]) -> i32 {
     if false_successes > 0 { 1 } else { 0 }
 }
 
+fn cmd_sign_stdin(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "--seed" {
+        eprintln!("usage: veil-arena-resilience sign-stdin --seed PATH");
+        return 2;
+    }
+    let signer = match SignerBackend::from_seed_file(Path::new(&args[1])) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let mut raw = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+        eprintln!("read stdin: {e}");
+        return 3;
+    }
+    let msg = match hex_decode(raw.trim()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("decode stdin hex: {e}");
+            return 2;
+        }
+    };
+    match signer.sign(&msg) {
+        Ok((_, sig_hex)) => {
+            println!("{sig_hex}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
+    }
+}
+
+fn cmd_ledger_append(args: &[String]) -> i32 {
+    let mut ledger: Option<PathBuf> = None;
+    let mut bundle: Option<PathBuf> = None;
+    let mut report: Option<PathBuf> = None;
+    let mut key_id: Option<String> = None;
+    let mut seed: Option<PathBuf> = None;
+    let mut signer_cmd: Option<PathBuf> = None;
+    let mut pub_hex: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--ledger" => ledger = Some(PathBuf::from(val)),
+            "--bundle" => bundle = Some(PathBuf::from(val)),
+            "--report" => report = Some(PathBuf::from(val)),
+            "--key-id" => key_id = Some(val.clone()),
+            "--seed" => seed = Some(PathBuf::from(val)),
+            "--signer-cmd" => signer_cmd = Some(PathBuf::from(val)),
+            "--pub-hex" => pub_hex = Some(val.clone()),
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(ledger), Some(bundle), Some(report), Some(key_id)) = (ledger, bundle, report, key_id)
+    else {
+        eprintln!("--ledger, --bundle, --report, and --key-id are required");
+        return 2;
+    };
+    let signer = match (seed, signer_cmd, pub_hex) {
+        (Some(s), None, None) => match SignerBackend::from_seed_file(&s) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return 3;
+            }
+        },
+        (None, Some(cmd), Some(pk)) => SignerBackend::ExternalCommand {
+            program: cmd,
+            args: Vec::new(),
+            public_key_hex: pk,
+        },
+        _ => {
+            eprintln!("provide either --seed PATH or (--signer-cmd PATH --pub-hex HEX)");
+            return 2;
+        }
+    };
+    let bundle_bytes = match fs::read(&bundle) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read bundle: {e}");
+            return 3;
+        }
+    };
+    let report_bytes = match fs::read(&report) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read report: {e}");
+            return 3;
+        }
+    };
+    let rep_val: Value = match serde_json::from_slice(&report_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("parse report: {e}");
+            return 3;
+        }
+    };
+    let run_id = rep_val
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let fault = format!(
+        "{}:{}",
+        rep_val
+            .get("fault_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        rep_val
+            .get("fault_subtype")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    );
+    let verdict = rep_val
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mode = run_id.split('-').take(3).collect::<Vec<_>>().join("-");
+    match append_ledger_entry(
+        &ledger,
+        &key_id,
+        &signer,
+        run_id,
+        &mode,
+        &fault,
+        verdict,
+        &sha256_hex(&bundle_bytes),
+        &sha256_hex(&report_bytes),
+    ) {
+        Ok(entry) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entry.to_json()).unwrap()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
+    }
+}
+
+fn cmd_verify_ledger(args: &[String]) -> i32 {
+    let mut ledger: Option<PathBuf> = None;
+    let mut keyring: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--ledger" => ledger = Some(PathBuf::from(val)),
+            "--keyring" => keyring = Some(PathBuf::from(val)),
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(ledger), Some(keyring)) = (ledger, keyring) else {
+        eprintln!("--ledger and --keyring are required");
+        return 2;
+    };
+    match verify_ledger_file(&ledger, &keyring) {
+        Ok(res) => {
+            println!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap());
+            if res.valid { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
+    }
+}
+
+fn cmd_ledger_demo(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "--out" {
+        eprintln!("usage: veil-arena-resilience ledger-demo --out DIR");
+        return 2;
+    }
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve current_exe: {e}");
+            return 3;
+        }
+    };
+    match run_ledger_demo(Path::new(&args[1]), &self_bin) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
+    }
+}
+
+fn cmd_soak(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut duration_secs: Option<u64> = None;
+    let mut mode: Option<LabMode> = None;
+    let mut fault_cycle_raw: Option<String> = None;
+    let mut tell_bin: Option<PathBuf> = None;
+    let mut warden_bin: Option<PathBuf> = None;
+    let mut warden_object: Option<PathBuf> = None;
+    let mut iterations: u32 = 4;
+    let mut s2_stops: u32 = 1;
+    let mut workload_profile = WorkloadProfile::Realistic;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(val)),
+            "--duration-secs" => match val.parse::<u64>() {
+                Ok(n) => duration_secs = Some(n),
+                Err(_) => {
+                    eprintln!("invalid --duration-secs '{val}'");
+                    return 2;
+                }
+            },
+            "--mode" => match LabMode::parse(val) {
+                Ok(m) => mode = Some(m),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--fault-cycle" => fault_cycle_raw = Some(val.clone()),
+            "--tell-bin" => tell_bin = Some(PathBuf::from(val)),
+            "--warden-bin" => warden_bin = Some(PathBuf::from(val)),
+            "--warden-object" => warden_object = Some(PathBuf::from(val)),
+            "--iterations" => match val.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => iterations = n,
+                _ => {
+                    eprintln!("--iterations must be in 1..=100");
+                    return 2;
+                }
+            },
+            "--s2-stops" => match val.parse::<u32>() {
+                Ok(k) if (1..=20).contains(&k) => s2_stops = k,
+                _ => {
+                    eprintln!("--s2-stops must be in 1..=20");
+                    return 2;
+                }
+            },
+            "--workload-profile" => match WorkloadProfile::parse(val) {
+                Ok(p) => workload_profile = p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(out_dir), Some(duration_secs), Some(mode), Some(fault_cycle_raw)) =
+        (out_dir, duration_secs, mode, fault_cycle_raw)
+    else {
+        eprintln!("--out, --duration-secs, --mode, and --fault-cycle are required");
+        return 2;
+    };
+    let mut fault_cycle = Vec::new();
+    for tok in fault_cycle_raw.split(',').filter(|s| !s.trim().is_empty()) {
+        match RuntimeFault::parse(tok.trim()) {
+            Ok(f) => fault_cycle.push(f),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    }
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = SoakOptions {
+        out_dir,
+        duration_secs,
+        mode,
+        fault_cycle,
+        workload_profile,
+        iterations_per_cycle: iterations,
+        s2_stops,
+        tell_bin,
+        warden_bin,
+        warden_object,
+        self_bin,
+    };
+    match execute_soak(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -713,8 +1058,13 @@ fn main() {
             0
         }
         Some("keygen") => cmd_keygen(&args[1..]),
+        Some("sign-stdin") => cmd_sign_stdin(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("summarize") => cmd_summarize(&args[1..]),
+        Some("ledger-append") => cmd_ledger_append(&args[1..]),
+        Some("verify-ledger") => cmd_verify_ledger(&args[1..]),
+        Some("ledger-demo") => cmd_ledger_demo(&args[1..]),
+        Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
         Some("worker") => cmd_worker(&args[1..]),
