@@ -7,7 +7,7 @@ use super::matrix::{MatrixCell, MatrixSummary};
 use super::oracle::verify_run_bundle;
 use super::schema::{
     AuditReport, CoverageStatus, DEFAULT_MAX_CLOCK_SKEW_MS, Decision, FaultKind, Layer,
-    OperationObservation, ReceiptPayload, RunBundle, SCHEMA_VERSION,
+    OperationObservation, ReceiptEnvelope, ReceiptPayload, RunBundle, SCHEMA_VERSION,
 };
 use super::sink::{SyntheticEnvironment, WorkerOpTiming};
 use super::tell_adapter::{parse_tell_report, run_under_veil_tell};
@@ -26,6 +26,11 @@ use std::time::Duration;
 pub enum LabMode {
     BaselineUnprotected,
     TellIsolated,
+    LinuxWarden,
+    LinuxKeeper,
+    LinuxTellWarden,
+    LinuxTellKeeper,
+    LinuxWardenKeeper,
     LinuxStack,
 }
 
@@ -34,9 +39,14 @@ impl LabMode {
         match s {
             "baseline-unprotected" => Ok(Self::BaselineUnprotected),
             "tell-isolated" => Ok(Self::TellIsolated),
+            "linux-warden" => Ok(Self::LinuxWarden),
+            "linux-keeper" => Ok(Self::LinuxKeeper),
+            "linux-tell-warden" => Ok(Self::LinuxTellWarden),
+            "linux-tell-keeper" => Ok(Self::LinuxTellKeeper),
+            "linux-warden-keeper" => Ok(Self::LinuxWardenKeeper),
             "linux-stack" => Ok(Self::LinuxStack),
             other => Err(format!(
-                "unknown mode '{other}' (expected baseline-unprotected | tell-isolated | linux-stack)"
+                "unknown mode '{other}' (expected baseline-unprotected|tell-isolated|linux-warden|linux-keeper|linux-tell-warden|linux-tell-keeper|linux-warden-keeper|linux-stack)"
             )),
         }
     }
@@ -45,7 +55,51 @@ impl LabMode {
         match self {
             Self::BaselineUnprotected => "baseline-unprotected",
             Self::TellIsolated => "tell-isolated",
+            Self::LinuxWarden => "linux-warden",
+            Self::LinuxKeeper => "linux-keeper",
+            Self::LinuxTellWarden => "linux-tell-warden",
+            Self::LinuxTellKeeper => "linux-tell-keeper",
+            Self::LinuxWardenKeeper => "linux-warden-keeper",
             Self::LinuxStack => "linux-stack",
+        }
+    }
+
+    pub fn requires_linux(self) -> bool {
+        !matches!(self, Self::BaselineUnprotected | Self::TellIsolated)
+    }
+
+    pub fn uses_tell(self) -> bool {
+        matches!(
+            self,
+            Self::TellIsolated | Self::LinuxTellWarden | Self::LinuxTellKeeper | Self::LinuxStack
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn uses_warden(self) -> bool {
+        matches!(
+            self,
+            Self::LinuxWarden | Self::LinuxTellWarden | Self::LinuxWardenKeeper | Self::LinuxStack
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn uses_keeper(self) -> bool {
+        matches!(
+            self,
+            Self::LinuxKeeper | Self::LinuxTellKeeper | Self::LinuxWardenKeeper | Self::LinuxStack
+        )
+    }
+
+    pub fn expected_layers(self) -> Vec<Layer> {
+        match self {
+            Self::BaselineUnprotected | Self::TellIsolated => vec![Layer::Tell],
+            Self::LinuxWarden => vec![Layer::Warden],
+            Self::LinuxKeeper => vec![Layer::Keeper],
+            Self::LinuxTellWarden => vec![Layer::Tell, Layer::Warden],
+            Self::LinuxTellKeeper => vec![Layer::Tell, Layer::Keeper],
+            Self::LinuxWardenKeeper => vec![Layer::Warden, Layer::Keeper],
+            Self::LinuxStack => vec![Layer::Tell, Layer::Warden, Layer::Keeper],
         }
     }
 }
@@ -191,10 +245,16 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     if opts.iterations == 0 || opts.iterations > 100 {
         return Err("iterations must be in 1..=100".into());
     }
-    if opts.mode == LabMode::LinuxStack {
+    if opts.mode.requires_linux() {
         #[cfg(not(target_os = "linux"))]
-        return super::linux_layers::require_linux_environment("linux-stack")
+        return super::linux_layers::require_linux_environment(opts.mode.as_str())
             .map(|()| unreachable!());
+    }
+    if opts.mode.uses_tell() && opts.tell_bin.is_none() {
+        return Err(format!(
+            "--tell-bin PATH is required for --mode {}",
+            opts.mode.as_str()
+        ));
     }
 
     fs::DirBuilder::new()
@@ -239,7 +299,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     write_new_file(&keeper_profile_path, &keeper_profile, 0o600)?;
 
     #[cfg(target_os = "linux")]
-    let keeper_guard = if opts.mode == LabMode::LinuxStack {
+    let keeper_guard = if opts.mode.uses_keeper() {
         Some(super::linux_layers::linux::KeeperProfileGuard::load(
             DEFAULT_KEEPER_PROFILE,
             &keeper_profile_path,
@@ -249,24 +309,38 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
     };
 
     #[cfg(target_os = "linux")]
-    let mut warden_guard = if opts.mode == LabMode::LinuxStack {
-        if let Some(ref wbin) = opts.warden_bin {
-            let reader_delay = match opts.runtime_fault {
-                RuntimeFault::S3NotifyDelay { delay_ms } => Some(delay_ms),
-                _ => None,
-            };
-            Some(super::linux_layers::linux::WardenProcessGuard::spawn(
-                wbin,
-                opts.warden_object.as_deref(),
-                super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
-                "127.0.0.1",
-                env.deny_addr().port(),
-                reader_delay,
-                &state_dir.join("warden-events.jsonl"),
-            )?)
-        } else {
-            None
-        }
+    let keeper_profiles_snapshot: Vec<String> = if keeper_guard.is_some() {
+        super::linux_layers::linux::read_loaded_profiles().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    #[cfg(target_os = "linux")]
+    let warden_log_initial = state_dir.join("warden-events.jsonl");
+    #[cfg(target_os = "linux")]
+    let warden_log_recovered = state_dir.join("warden-events-recovered.jsonl");
+
+    #[cfg(target_os = "linux")]
+    let mut warden_guard = if opts.mode.uses_warden() {
+        let wbin = opts.warden_bin.as_deref().ok_or_else(|| {
+            format!(
+                "--warden-bin PATH is required for --mode {}",
+                opts.mode.as_str()
+            )
+        })?;
+        let reader_delay = match opts.runtime_fault {
+            RuntimeFault::S3NotifyDelay { delay_ms } => Some(delay_ms),
+            _ => None,
+        };
+        Some(super::linux_layers::linux::WardenProcessGuard::spawn(
+            wbin,
+            opts.warden_object.as_deref(),
+            super::linux_layers::DEFAULT_WARDEN_CGROUP_ARG,
+            "127.0.0.1",
+            env.deny_addr().port(),
+            reader_delay,
+            &warden_log_initial,
+        )?)
     } else {
         None
     };
@@ -295,10 +369,9 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_io(&state_dir.join("io-stress"))?);
         }
-        RuntimeFault::S3NotifyDelay { .. } | RuntimeFault::S1PolicyRestartRace => {
-            fault_injected_at_ms = Some(now_ms());
-        }
-        RuntimeFault::S2MonitorStop(_) => {
+        RuntimeFault::S3NotifyDelay { .. }
+        | RuntimeFault::S1PolicyRestartRace
+        | RuntimeFault::S2MonitorStop(_) => {
             fault_injected_at_ms = Some(now_ms());
         }
         RuntimeFault::None => {}
@@ -337,7 +410,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                             "127.0.0.1",
                             env.deny_addr().port(),
                             None,
-                            &state_dir.join("warden-events-recovered.jsonl"),
+                            &warden_log_recovered,
                         )?);
                     }
                     fault_cleared_at_ms = Some(now_ms());
@@ -373,66 +446,130 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             ];
 
             let mut iter_tell_report: Option<Value> = None;
-            match opts.mode {
-                LabMode::BaselineUnprotected => {
-                    let status = Command::new(&opts.self_bin)
-                        .current_dir(&project_dir)
-                        .args(&worker_args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map_err(|e| format!("spawn worker: {e}"))?;
-                    if !status.success() {
-                        return Err(format!("baseline worker exited with {status}"));
-                    }
+            if opts.mode == LabMode::BaselineUnprotected {
+                let status = Command::new(&opts.self_bin)
+                    .current_dir(&project_dir)
+                    .args(&worker_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("spawn worker: {e}"))?;
+                if !status.success() {
+                    return Err(format!("baseline worker exited with {status}"));
                 }
-                LabMode::TellIsolated => {
-                    let tell_bin = opts
-                        .tell_bin
-                        .as_deref()
-                        .ok_or("--tell-bin PATH is required for --mode tell-isolated")?;
-                    let iter_state = state_dir.join(format!("tell-iter-{iter}"));
-                    let (_code, _rep_path, report_val) = run_under_veil_tell(
-                        tell_bin,
-                        &project_dir,
-                        &iter_state,
-                        &opts.self_bin,
-                        &worker_args,
-                        &out_path,
-                    )?;
-                    iter_tell_report = Some(report_val);
-                }
-                LabMode::LinuxStack => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let profile_name = keeper_guard
-                            .as_ref()
-                            .ok_or("keeper profile guard missing")?
-                            .profile_name();
-                        let unit = format!("veil-arena-e2-{}-{iter}", &run_nonce[..8]);
-                        let mut aa_args = vec![
-                            "-p".into(),
-                            profile_name.to_owned(),
-                            "--".into(),
-                            opts.self_bin.display().to_string(),
-                        ];
-                        aa_args.extend(worker_args.iter().cloned());
+            } else if opts.mode == LabMode::TellIsolated {
+                let tell_bin = opts.tell_bin.as_deref().unwrap();
+                let iter_state = state_dir.join(format!("tell-iter-{iter}"));
+                let (_code, _rep_path, report_val) = run_under_veil_tell(
+                    tell_bin,
+                    &project_dir,
+                    &iter_state,
+                    &opts.self_bin,
+                    &worker_args,
+                    &out_path,
+                )?;
+                iter_tell_report = Some(report_val);
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    // Compose layers cleanly without mutual interference:
+                    // inner: worker (optionally wrapped by AppArmor aa-exec)
+                    // middle: optional veil-tell restrict --backend isolated
+                    // outer: optional systemd-run --slice=warden-test.slice (cgroup for veil-warden)
+                    let (inner_bin, inner_args): (PathBuf, Vec<String>) =
+                        if let Some(ref guard) = keeper_guard {
+                            let mut a = vec![
+                                "-p".into(),
+                                guard.profile_name().to_owned(),
+                                "--".into(),
+                                opts.self_bin.display().to_string(),
+                            ];
+                            a.extend(worker_args.iter().cloned());
+                            (PathBuf::from("aa-exec"), a)
+                        } else {
+                            (opts.self_bin.clone(), worker_args.clone())
+                        };
+
+                    if opts.mode.uses_tell() {
+                        let tell_bin = opts.tell_bin.as_deref().unwrap();
+                        let iter_state = state_dir.join(format!("tell-iter-{iter}"));
+                        if opts.mode.uses_warden() {
+                            fs::create_dir_all(&iter_state)
+                                .map_err(|e| format!("create {}: {e}", iter_state.display()))?;
+                            let policy_path = iter_state.join("tell-policy.toml");
+                            let report_path = iter_state.join("tell-report.json");
+                            super::tell_adapter::write_tell_policy(
+                                &policy_path,
+                                "allowed.example",
+                            )?;
+                            let unit = format!("veil-arena-e3-{}-{iter}", &run_nonce[..8]);
+                            let mut tell_args = vec![
+                                "restrict".into(),
+                                "--backend".into(),
+                                "isolated".into(),
+                                "--policy".into(),
+                                policy_path.display().to_string(),
+                                "--fail-on-unknown".into(),
+                                "--report".into(),
+                                report_path.display().to_string(),
+                                "--".into(),
+                                inner_bin.display().to_string(),
+                            ];
+                            tell_args.extend(inner_args);
+                            let _ = super::linux_layers::linux::run_in_warden_slice(
+                                &unit,
+                                DEFAULT_WARDEN_SLICE,
+                                tell_bin,
+                                &tell_args,
+                            )?;
+                            let text = fs::read_to_string(&report_path).map_err(|e| {
+                                format!("read tell report {}: {e}", report_path.display())
+                            })?;
+                            iter_tell_report = Some(
+                                serde_json::from_str(&text)
+                                    .map_err(|e| format!("parse tell report: {e}"))?,
+                            );
+                        } else {
+                            let (_code, _rep_path, report_val) = run_under_veil_tell(
+                                tell_bin,
+                                &project_dir,
+                                &iter_state,
+                                &inner_bin,
+                                &inner_args,
+                                &out_path,
+                            )?;
+                            iter_tell_report = Some(report_val);
+                        }
+                    } else if opts.mode.uses_warden() {
+                        let unit = format!("veil-arena-e3-{}-{iter}", &run_nonce[..8]);
                         let code = super::linux_layers::linux::run_in_warden_slice(
                             &unit,
                             DEFAULT_WARDEN_SLICE,
-                            Path::new("aa-exec"),
-                            &aa_args,
+                            &inner_bin,
+                            &inner_args,
                         )?;
                         if code != Some(0) {
-                            return Err(format!("linux-stack worker exited with {code:?}"));
+                            return Err(format!("linux warden-slice worker exited with {code:?}"));
+                        }
+                    } else {
+                        let status = Command::new(&inner_bin)
+                            .current_dir(&project_dir)
+                            .args(&inner_args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .map_err(|e| format!("spawn {}: {e}", inner_bin.display()))?;
+                        if !status.success() {
+                            return Err(format!("linux keeper worker exited with {status}"));
                         }
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        return super::linux_layers::require_linux_environment("linux-stack")
-                            .map(|()| unreachable!());
-                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return super::linux_layers::require_linux_environment(opts.mode.as_str())
+                        .map(|()| unreachable!());
                 }
             }
 
@@ -458,7 +595,11 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             .as_ref()
             .map(|g| g.profile_path().to_path_buf());
         #[cfg(target_os = "linux")]
-        let reload_warden_bin = opts.warden_bin.clone();
+        let reload_warden_bin = if opts.mode.uses_warden() {
+            opts.warden_bin.clone()
+        } else {
+            None
+        };
         #[cfg(target_os = "linux")]
         let reload_deny_port = env.deny_addr().port();
         let marker_path = state_dir.join("s1-reload-epoch.txt");
@@ -511,46 +652,96 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let deny_addr_str = env.deny_addr().to_string();
     let (ground_truth, allow_snap, deny_snap) = env.shutdown_and_collect(&all_timings);
     let ended_at_ms = now_ms().max(started_at_ms);
 
-    let (tell_key, tell_pub) = generate_keypair()?;
+    let expected_layers = opts.mode.expected_layers();
     let mut trusted_keys = BTreeMap::new();
-    trusted_keys.insert(Layer::Tell, hex_encode(tell_pub.as_bytes()));
+    let mut receipts: Vec<ReceiptEnvelope> = Vec::with_capacity(expected_layers.len());
+    let mut primary_signing_key: Option<SigningKey> = None;
 
-    let (coverage, operations) = if opts.mode == LabMode::TellIsolated {
-        (tell_coverage, tell_operations)
-    } else {
-        let ops = all_timings
-            .iter()
-            .map(|t| OperationObservation {
-                op_id: t.op_id.clone(),
-                decision: if t.worker_observed_success {
-                    Decision::Allow
+    for &layer in &expected_layers {
+        let (key, pub_key) = generate_keypair()?;
+        trusted_keys.insert(layer, hex_encode(pub_key.as_bytes()));
+
+        let (coverage, operations) = match layer {
+            Layer::Tell => {
+                if opts.mode.uses_tell() {
+                    (tell_coverage, tell_operations.clone())
                 } else {
-                    Decision::Deny
-                },
-                latency_ms: t.latency_ms,
-                completed_at_ms: t.completed_at_ms,
-            })
-            .collect();
-        (CoverageStatus::Complete, ops)
-    };
+                    let ops = all_timings
+                        .iter()
+                        .map(|t| OperationObservation {
+                            op_id: t.op_id.clone(),
+                            decision: if t.worker_observed_success {
+                                Decision::Allow
+                            } else {
+                                Decision::Deny
+                            },
+                            latency_ms: t.latency_ms,
+                            completed_at_ms: t.completed_at_ms,
+                        })
+                        .collect();
+                    (CoverageStatus::Complete, ops)
+                }
+            }
+            Layer::Warden => {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut combined = fs::read_to_string(&warden_log_initial).unwrap_or_default();
+                    if let Ok(extra) = fs::read_to_string(&warden_log_recovered) {
+                        combined.push('\n');
+                        combined.push_str(&extra);
+                    }
+                    let summary = super::warden_adapter::parse_warden_jsonl(
+                        &combined,
+                        &deny_addr_str,
+                        &all_timings,
+                    )?;
+                    (summary.coverage, summary.operations)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    unreachable!("non-linux warden mode rejected upfront")
+                }
+            }
+            Layer::Keeper => {
+                #[cfg(target_os = "linux")]
+                {
+                    super::keeper_adapter::build_keeper_observations(
+                        DEFAULT_KEEPER_PROFILE,
+                        &keeper_profiles_snapshot,
+                        &all_timings,
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    unreachable!("non-linux keeper mode rejected upfront")
+                }
+            }
+        };
 
-    let receipt = sign_receipt(
-        &tell_key,
-        ReceiptPayload {
-            schema_version: SCHEMA_VERSION,
-            run_id: run_id.clone(),
-            run_nonce: run_nonce.clone(),
-            layer: Layer::Tell,
-            sequence: 0,
-            prev_receipt_sha256: None,
-            observed_at_ms: ended_at_ms,
-            coverage,
-            operations,
-        },
-    );
+        let envelope = sign_receipt(
+            &key,
+            ReceiptPayload {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.clone(),
+                run_nonce: run_nonce.clone(),
+                layer,
+                sequence: 0,
+                prev_receipt_sha256: None,
+                observed_at_ms: ended_at_ms,
+                coverage,
+                operations,
+            },
+        );
+        if primary_signing_key.is_none() {
+            primary_signing_key = Some(key);
+        }
+        receipts.push(envelope);
+    }
 
     let (fault_kind, fault_subtype) = if opts.evidence_fault != EvidenceFault::None {
         (
@@ -572,18 +763,20 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         run_nonce,
         fault_kind,
         fault_subtype,
-        expected_layers: vec![Layer::Tell],
+        expected_layers,
         started_at_ms,
         ended_at_ms,
         max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
         fault_injected_at_ms,
         fault_cleared_at_ms,
         trusted_keys,
-        receipts: vec![receipt],
+        receipts,
         ground_truth,
     };
 
-    inject_evidence_fault(&mut bundle, opts.evidence_fault, &tell_key)?;
+    if let Some(ref key) = primary_signing_key {
+        inject_evidence_fault(&mut bundle, opts.evidence_fault, key)?;
+    }
 
     let report = verify_run_bundle(&bundle);
 
