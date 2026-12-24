@@ -31,11 +31,10 @@ pub fn build_keeper_observations(
         if line.contains("operation=\"exec\"") || line.contains("forbidden-tool") {
             exec_deny_count += 1;
         }
-        if line.contains("ledger.txt")
-            && (line.contains("operation=\"unlink\"")
-                || line.contains("operation=\"open\"")
-                || line.contains("operation=\"rename_src\""))
-        {
+        // Count only `operation="unlink"` (the first syscall in each DenyDelete op)
+        // so the worker's `remove_file().or_else(write)` fallback does not double-count
+        // one blocked iteration as two.
+        if line.contains("ledger.txt") && line.contains("operation=\"unlink\"") {
             delete_deny_count += 1;
         }
     }

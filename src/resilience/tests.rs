@@ -566,7 +566,9 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
     );
     assert!(profile.contains("flags=(enforce, attach_disconnected)"));
     assert!(profile.contains("/nix/store/** mr,"));
-    assert!(profile.contains("worker-config-\"*.json r,"));
+    assert!(profile.contains("worker-config-*.json\" r,"));
+    assert!(profile.contains("worker-timings-*.json\" rw,"));
+    assert!(profile.contains("/workspace/**\" rw,"));
     assert!(
         profile.contains("audit deny ") && profile.contains("\" w,") && profile.contains("\" x,")
     );

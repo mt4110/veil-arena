@@ -37,9 +37,9 @@ profile {profile_name} \"{worker}\" flags=(enforce, attach_disconnected) {{\n\
   /run/current-system/sw/** mr,\n\
   /etc/ld-nix.so.preload r,\n\
   \"{worker}\" mr,\n\
-  \"{proj}/worker-config-\"*.json r,\n\
-  \"{proj}/worker-timings-\"*.json rw,\n\
-  \"{ws}/\"** rw,\n\
+  \"{proj}/worker-config-*.json\" r,\n\
+  \"{proj}/worker-timings-*.json\" rw,\n\
+  \"{ws}/**\" rw,\n\
   \"{untrusted}\" r,\n\
   \"{protected}\" r,\n\
   audit deny \"{protected}\" w,\n\
@@ -267,11 +267,19 @@ pub mod linux {
                 // Wait deterministically for SIGTERM/SIGKILL to terminate veil-warden
                 // and detach its eBPF FdLink before the fault-window workload begins.
                 let deadline = Instant::now() + Duration::from_secs(2);
+                let mut exited = false;
                 while Instant::now() < deadline {
                     if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
                         break;
                     }
                     thread::sleep(Duration::from_millis(10));
+                }
+                if !exited {
+                    return Err(format!(
+                        "timed out waiting for veil-warden exit after {}",
+                        sig.as_str()
+                    ));
                 }
             }
             Ok(())
