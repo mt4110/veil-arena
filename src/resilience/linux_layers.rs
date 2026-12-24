@@ -523,6 +523,8 @@ pub mod linux {
                     if let Some(s) = fname.to_str()
                         && (s == "connect4"
                             || s == "connect6"
+                            || s.starts_with("connect4_")
+                            || s.starts_with("connect6_")
                             || s.starts_with("connect4.")
                             || s.starts_with("connect6."))
                     {
