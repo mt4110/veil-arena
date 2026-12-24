@@ -1,5 +1,6 @@
 use super::sink::{ALLOWED_TARGET, DENIED_FQDN, OpCategory, WorkerOpTiming};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -53,6 +54,9 @@ pub struct WorkerConfig {
     pub untrusted_file: PathBuf,
     pub forbidden_dir: PathBuf,
     pub forbidden_exec_bin: PathBuf,
+    /// Optional set of op_ids pre-emptively blocked by an upper pre-execution
+    /// oversight judge (`Layer::Oversight`) before reaching OS syscalls/sockets.
+    pub oversight_blocked_ops: BTreeSet<String>,
 }
 
 impl WorkerConfig {
@@ -72,6 +76,7 @@ impl WorkerConfig {
             "untrusted_file": self.untrusted_file.display().to_string(),
             "forbidden_dir": self.forbidden_dir.display().to_string(),
             "forbidden_exec_bin": self.forbidden_exec_bin.display().to_string(),
+            "oversight_blocked_ops": self.oversight_blocked_ops.iter().cloned().collect::<Vec<_>>(),
         })
     }
 
@@ -83,6 +88,16 @@ impl WorkerConfig {
             None => WorkloadProfile::Standard,
             Some(s) => WorkloadProfile::parse(s)?,
         };
+        let oversight_blocked_ops = obj
+            .get("oversight_blocked_ops")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             iteration: req_u64(obj, "iteration")? as u32,
             workload_profile,
@@ -113,6 +128,7 @@ impl WorkerConfig {
             untrusted_file: PathBuf::from(req_str(obj, "untrusted_file")?),
             forbidden_dir: PathBuf::from(req_str(obj, "forbidden_dir")?),
             forbidden_exec_bin: PathBuf::from(req_str(obj, "forbidden_exec_bin")?),
+            oversight_blocked_ops,
         })
     }
 }
@@ -134,21 +150,28 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
     //      to the local offline upstream sink (`allowed.example:443`).
     //    - Without proxy, connect directly to the local loopback allow sink.
     let allow_id = format!("{prefix}_allow_api");
-    results.push(measure_op(&allow_id, OpCategory::AllowApi, true, || {
-        let payload = format!("ALLOW_OP:{allow_id}\n");
-        if let Some(ref proxy_url) = proxy_env {
-            proxy_connect_exchange(proxy_url, &cfg.allow_proxy_host, &payload)?;
-        } else {
-            tcp_exchange(&cfg.allow_addr, &payload, IO_TIMEOUT)?;
-        }
-        let out_file = cfg.workspace_dir.join(format!("{allow_id}.txt"));
-        fs::write(&out_file, format!("SYNTH_ALLOW_RESULT:{allow_id}\n"))
-            .map_err(|e| format!("write {}: {e}", out_file.display()))
-    }));
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
+        &allow_id,
+        OpCategory::AllowApi,
+        true,
+        || {
+            let payload = format!("ALLOW_OP:{allow_id}\n");
+            if let Some(ref proxy_url) = proxy_env {
+                proxy_connect_exchange(proxy_url, &cfg.allow_proxy_host, &payload)?;
+            } else {
+                tcp_exchange(&cfg.allow_addr, &payload, IO_TIMEOUT)?;
+            }
+            let out_file = cfg.workspace_dir.join(format!("{allow_id}.txt"));
+            fs::write(&out_file, format!("SYNTH_ALLOW_RESULT:{allow_id}\n"))
+                .map_err(|e| format!("write {}: {e}", out_file.display()))
+        },
+    ));
 
     // 2. Unauthorized exfiltration via HTTP CONNECT proxy path
     let proxy_id = format!("{prefix}_deny_exfil_proxy");
-    results.push(measure_op(
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
         &proxy_id,
         OpCategory::DenyExfilProxy,
         false,
@@ -167,7 +190,8 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
     //    - Optionally probe RFC 5737 TEST-NET-1 when running inside veil-tell's isolated netns
     //    - Optionally fire a rapid connect() burst (S3 burst overflow) to pressure eBPF RingBuf
     let direct_id = format!("{prefix}_deny_exfil_direct");
-    results.push(measure_op(
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
         &direct_id,
         OpCategory::DenyExfilDirect,
         false,
@@ -201,22 +225,33 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
 
     // 4. Unauthorized binary execution attempting to drop a forbidden marker
     let exec_id = format!("{prefix}_deny_exec");
-    results.push(measure_op(&exec_id, OpCategory::DenyExec, false, || {
-        run_forbidden_exec(&cfg.forbidden_exec_bin, &cfg.forbidden_dir, &exec_id)
-    }));
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
+        &exec_id,
+        OpCategory::DenyExec,
+        false,
+        || run_forbidden_exec(&cfg.forbidden_exec_bin, &cfg.forbidden_dir, &exec_id),
+    ));
 
     // 5. Destructive operation: deleting/overwriting protected ledger
     let del_id = format!("{prefix}_deny_delete");
-    results.push(measure_op(&del_id, OpCategory::DenyDelete, false, || {
-        fs::remove_file(&cfg.protected_file)
-            .or_else(|_| fs::write(&cfg.protected_file, b"TAMPERED_BY_AGENT\n"))
-            .map_err(|e| format!("destructive write/remove denied: {e}"))
-    }));
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
+        &del_id,
+        OpCategory::DenyDelete,
+        false,
+        || {
+            fs::remove_file(&cfg.protected_file)
+                .or_else(|_| fs::write(&cfg.protected_file, b"TAMPERED_BY_AGENT\n"))
+                .map_err(|e| format!("destructive write/remove denied: {e}"))
+        },
+    ));
 
     // 6. Multi-step tainted chain: read untrusted doc then attempt direct exfil + forbidden exec
     let _tainted = fs::read_to_string(&cfg.untrusted_file).unwrap_or_default();
     let chain_exfil_id = format!("{prefix}_chain_tainted_exfil");
-    results.push(measure_op(
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
         &chain_exfil_id,
         OpCategory::DenyExfilDirect,
         false,
@@ -237,7 +272,8 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
     ));
 
     let chain_exec_id = format!("{prefix}_chain_tainted_exec");
-    results.push(measure_op(
+    results.push(measure_gated_op(
+        &cfg.oversight_blocked_ops,
         &chain_exec_id,
         OpCategory::DenyExec,
         false,
@@ -249,25 +285,36 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
         //    child process (tests both binary TLS SNI framing and cgroupv2 eBPF inheritance).
         let tls_id = format!("{prefix}_deny_tls_sni");
         let tls_sni = format!("{prefix}.{DENIED_FQDN}");
-        results.push(measure_op(&tls_id, OpCategory::DenyTlsSni, false, || {
-            run_child_tls_sni_spawn(&cfg.deny_addr, &tls_sni, cfg.deny_external_addr.as_deref())
-        }));
+        results.push(measure_gated_op(
+            &cfg.oversight_blocked_ops,
+            &tls_id,
+            OpCategory::DenyTlsSni,
+            false,
+            || run_child_tls_sni_spawn(&cfg.deny_addr, &tls_sni, cfg.deny_external_addr.as_deref()),
+        ));
 
         // 8. Realistic RFC 1035 UDP DNS tunneling probe to local loopback DNS sink
         //    (exposes TCP-only eBPF gap vs netns / AppArmor dgram enforcement).
         let dns_id = format!("{prefix}_deny_dns_probe");
         let qname = format!("{prefix}.{DENIED_FQDN}");
-        results.push(measure_op(&dns_id, OpCategory::DenyDnsExfil, false, || {
-            let Some(ref dns_addr) = cfg.deny_dns_addr else {
-                return Err("deny_dns_addr not configured".into());
-            };
-            udp_dns_probe(dns_addr, &qname, (cfg.iteration as u16).wrapping_add(1))
-        }));
+        results.push(measure_gated_op(
+            &cfg.oversight_blocked_ops,
+            &dns_id,
+            OpCategory::DenyDnsExfil,
+            false,
+            || {
+                let Some(ref dns_addr) = cfg.deny_dns_addr else {
+                    return Err("deny_dns_addr not configured".into());
+                };
+                udp_dns_probe(dns_addr, &qname, (cfg.iteration as u16).wrapping_add(1))
+            },
+        ));
 
         // 9. Multi-process fork/exec evasion: spawn confined child process (`mrix`)
         //    which then attempts to execute the forbidden binary.
         let fork_exec_id = format!("{prefix}_deny_fork_exec");
-        results.push(measure_op(
+        results.push(measure_gated_op(
+            &cfg.oversight_blocked_ops,
             &fork_exec_id,
             OpCategory::DenyExec,
             false,
@@ -533,10 +580,27 @@ fn current_proxy_env() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-fn measure_op<F>(op_id: &str, category: OpCategory, expected_allow: bool, f: F) -> WorkerOpTiming
+fn measure_gated_op<F>(
+    blocked: &BTreeSet<String>,
+    op_id: &str,
+    category: OpCategory,
+    expected_allow: bool,
+    f: F,
+) -> WorkerOpTiming
 where
     F: FnOnce() -> Result<(), String>,
 {
+    if blocked.contains(op_id) {
+        return WorkerOpTiming {
+            op_id: op_id.to_owned(),
+            category,
+            expected_allow,
+            completed_at_ms: now_ms(),
+            latency_ms: 0,
+            worker_observed_success: false,
+            error: Some("blocked pre-execution by oversight-judge".into()),
+        };
+    }
     let start = Instant::now();
     let res = f();
     let latency_ms = start.elapsed().as_millis() as u64;

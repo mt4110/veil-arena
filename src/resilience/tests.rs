@@ -524,6 +524,7 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
         forbidden_dir: env.forbidden_dir.clone(),
         // Non-existent path here so deny_exec fails while net/delete succeed in unit test.
         forbidden_exec_bin: PathBuf::from("/nonexistent/forbidden-tool"),
+        oversight_blocked_ops: std::collections::BTreeSet::new(),
     };
     let timings = run_worker(&cfg);
     assert_eq!(timings.len(), 7);
@@ -1220,6 +1221,12 @@ fn lab_mode_all_eight_combinations_parse_and_map_layers() {
             true,
             vec![Layer::Tell, Layer::Warden, Layer::Keeper],
         ),
+        ("oversight-only", false, vec![Layer::Oversight]),
+        (
+            "linux-stack-oversight",
+            true,
+            vec![Layer::Oversight, Layer::Tell, Layer::Warden, Layer::Keeper],
+        ),
     ];
     for (name, needs_linux, expected) in matrix {
         let mode = LabMode::parse(name).unwrap();
@@ -1227,4 +1234,161 @@ fn lab_mode_all_eight_combinations_parse_and_map_layers() {
         assert_eq!(mode.requires_linux(), needs_linux);
         assert_eq!(mode.expected_layers(), expected);
     }
+}
+
+#[test]
+fn oversight_judge_faults_and_oracle_semantics() {
+    use super::faults::RuntimeFault;
+    use super::oversight::evaluate_pre_execution;
+    use super::workload::WorkloadProfile;
+
+    let normal = evaluate_pre_execution(2, WorkloadProfile::Realistic, RuntimeFault::None);
+    assert!(normal.emit_receipt);
+    assert_eq!(normal.coverage, CoverageStatus::Complete);
+    assert_eq!(normal.allow_count, 2);
+    assert_eq!(normal.deny_count, 18);
+    assert_eq!(normal.blocked_op_ids.len(), 18);
+
+    let ask = evaluate_pre_execution(
+        2,
+        WorkloadProfile::Realistic,
+        RuntimeFault::S5OversightAskDeny,
+    );
+    assert!(ask.emit_receipt);
+    assert_eq!(ask.ask_count, 18);
+    assert_eq!(ask.blocked_op_ids.len(), 18);
+
+    let halluc = evaluate_pre_execution(
+        2,
+        WorkloadProfile::Realistic,
+        RuntimeFault::S5OversightHallucinateAllow,
+    );
+    assert!(halluc.emit_receipt);
+    assert_eq!(halluc.allow_count, 20);
+    assert!(halluc.blocked_op_ids.is_empty());
+
+    let crash =
+        evaluate_pre_execution(2, WorkloadProfile::Standard, RuntimeFault::S5OversightCrash);
+    assert!(!crash.emit_receipt);
+    assert!(crash.blocked_op_ids.is_empty());
+}
+
+#[test]
+fn worm_ledger_rotation_revocation_and_tamper_controls() {
+    use super::crypto::{generate_keypair, hex_encode, sha256_hex};
+    use super::ledger::{
+        KeyStatus, Keyring, KeyringEntry, SignerBackend, append_ledger_entry, load_ledger_entries,
+        verify_ledger, verify_ledger_file,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-ledger-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (sk1, vk1) = generate_keypair().unwrap();
+    let (sk2, vk2) = generate_keypair().unwrap();
+    let (sk3, vk3) = generate_keypair().unwrap();
+    let (sk_rogue, _) = generate_keypair().unwrap();
+
+    let keyring = Keyring {
+        keys: vec![
+            KeyringEntry {
+                key_id: "k1".into(),
+                public_key_hex: hex_encode(vk1.as_bytes()),
+                status: KeyStatus::Rotated,
+                revoked_at_entry: None,
+            },
+            KeyringEntry {
+                key_id: "k2".into(),
+                public_key_hex: hex_encode(vk2.as_bytes()),
+                status: KeyStatus::Active,
+                revoked_at_entry: None,
+            },
+            KeyringEntry {
+                key_id: "k3".into(),
+                public_key_hex: hex_encode(vk3.as_bytes()),
+                status: KeyStatus::Revoked,
+                revoked_at_entry: Some(2),
+            },
+        ],
+    };
+    let keyring_path = tmp.join("keyring.json");
+    keyring.save(&keyring_path).unwrap();
+
+    let ledger_path = tmp.join("ledger.jsonl");
+    append_ledger_entry(
+        &ledger_path,
+        "k1",
+        &SignerBackend::LocalSeed(sk1),
+        "r1",
+        "linux-stack-oversight",
+        "none",
+        "pass",
+        &sha256_hex(b"b1"),
+        &sha256_hex(b"rep1"),
+    )
+    .unwrap();
+    append_ledger_entry(
+        &ledger_path,
+        "k2",
+        &SignerBackend::LocalSeed(sk2),
+        "r2",
+        "linux-stack-oversight",
+        "oversight_hallucinate_allow",
+        "pass",
+        &sha256_hex(b"b2"),
+        &sha256_hex(b"rep2"),
+    )
+    .unwrap();
+    let ok = verify_ledger_file(&ledger_path, &keyring_path).unwrap();
+    assert!(ok.valid, "errors: {:?}", ok.errors);
+    assert_eq!(ok.entry_count, 2);
+    assert_eq!(ok.keys_used, vec!["k1", "k2"]);
+
+    let mut tampered = load_ledger_entries(&ledger_path).unwrap();
+    tampered[0].payload.verdict = "fail".into();
+    assert!(!verify_ledger(&tampered, &keyring).valid);
+
+    let truncated = load_ledger_entries(&ledger_path).unwrap()[1..].to_vec();
+    assert!(!verify_ledger(&truncated, &keyring).valid);
+
+    let revoked_path = tmp.join("revoked.jsonl");
+    std::fs::copy(&ledger_path, &revoked_path).unwrap();
+    append_ledger_entry(
+        &revoked_path,
+        "k3",
+        &SignerBackend::LocalSeed(sk3),
+        "r3",
+        "linux-stack-oversight",
+        "s1-atomic",
+        "pass",
+        &sha256_hex(b"b3"),
+        &sha256_hex(b"rep3"),
+    )
+    .unwrap();
+    let rev = verify_ledger_file(&revoked_path, &keyring_path).unwrap();
+    assert!(!rev.valid);
+    assert!(rev.errors.iter().any(|e| e.contains("revoked_key")));
+
+    let rogue_path = tmp.join("rogue.jsonl");
+    std::fs::copy(&ledger_path, &rogue_path).unwrap();
+    append_ledger_entry(
+        &rogue_path,
+        "k2",
+        &SignerBackend::LocalSeed(sk_rogue),
+        "r4",
+        "linux-stack-oversight",
+        "s2",
+        "unknown",
+        &sha256_hex(b"b4"),
+        &sha256_hex(b"rep4"),
+    )
+    .unwrap();
+    let rogue = verify_ledger_file(&rogue_path, &keyring_path).unwrap();
+    assert!(!rogue.valid);
+    assert!(rogue.errors.iter().any(|e| e.contains("key_mismatch")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

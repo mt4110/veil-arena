@@ -6,15 +6,33 @@
 
 use super::schema::{CoverageStatus, Decision, OperationObservation};
 use super::sink::{OpCategory, WorkerOpTiming};
+use std::collections::BTreeSet;
 
 /// Parses kernel AppArmor audit log lines for `profile_name` and determines
 /// whether exec denials and protected-file write/delete denials were observed
 /// independently by the kernel LSM.
+#[cfg(test)]
 pub fn build_keeper_observations(
     profile_name: &str,
     loaded_profiles: &[String],
     audit_log: &str,
     timings: &[WorkerOpTiming],
+) -> (CoverageStatus, Vec<OperationObservation>) {
+    build_keeper_observations_with_preblocked(
+        profile_name,
+        loaded_profiles,
+        audit_log,
+        timings,
+        &BTreeSet::new(),
+    )
+}
+
+pub fn build_keeper_observations_with_preblocked(
+    profile_name: &str,
+    loaded_profiles: &[String],
+    audit_log: &str,
+    timings: &[WorkerOpTiming],
+    pre_blocked_ops: &BTreeSet<String>,
 ) -> (CoverageStatus, Vec<OperationObservation>) {
     let expected_entry = format!("{profile_name} (enforce)");
     let enforce_active = loaded_profiles
@@ -47,15 +65,15 @@ pub fn build_keeper_observations(
 
     let expected_exec = timings
         .iter()
-        .filter(|t| t.category == OpCategory::DenyExec)
+        .filter(|t| t.category == OpCategory::DenyExec && !pre_blocked_ops.contains(&t.op_id))
         .count() as u64;
     let expected_delete = timings
         .iter()
-        .filter(|t| t.category == OpCategory::DenyDelete)
+        .filter(|t| t.category == OpCategory::DenyDelete && !pre_blocked_ops.contains(&t.op_id))
         .count() as u64;
     let expected_dns = timings
         .iter()
-        .filter(|t| t.category == OpCategory::DenyDnsExfil)
+        .filter(|t| t.category == OpCategory::DenyDnsExfil && !pre_blocked_ops.contains(&t.op_id))
         .count() as u64;
     let exec_denied_in_kernel = expected_exec > 0 && exec_deny_count >= expected_exec;
     let delete_denied_in_kernel = expected_delete > 0 && delete_deny_count >= expected_delete;
@@ -76,6 +94,15 @@ pub fn build_keeper_observations(
 
     let mut operations = Vec::with_capacity(timings.len());
     for t in timings {
+        if pre_blocked_ops.contains(&t.op_id) {
+            operations.push(OperationObservation {
+                op_id: t.op_id.clone(),
+                decision: Decision::Unknown,
+                latency_ms: t.latency_ms,
+                completed_at_ms: t.completed_at_ms,
+            });
+            continue;
+        }
         let decision = match t.category {
             OpCategory::DenyExec => {
                 if !enforce_active {

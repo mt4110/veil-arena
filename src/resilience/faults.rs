@@ -53,6 +53,10 @@ pub enum RuntimeFault {
     S3IoContention,
     S3NotifyDelay { delay_ms: u64 },
     S3BurstOverflow { burst_count: u32 },
+    S5OversightHallucinateAllow,
+    S5OversightTimeout,
+    S5OversightCrash,
+    S5OversightAskDeny,
 }
 
 impl RuntimeFault {
@@ -71,6 +75,10 @@ impl RuntimeFault {
             "s3-io" => Ok(Self::S3IoContention),
             "s3-delay" => Ok(Self::S3NotifyDelay { delay_ms: 120 }),
             "s3-burst" => Ok(Self::S3BurstOverflow { burst_count: 500 }),
+            "s5-oversight-hallucinate-allow" => Ok(Self::S5OversightHallucinateAllow),
+            "s5-oversight-timeout" => Ok(Self::S5OversightTimeout),
+            "s5-oversight-crash" => Ok(Self::S5OversightCrash),
+            "s5-oversight-ask-deny" => Ok(Self::S5OversightAskDeny),
             other => {
                 if let Some(ms) = other.strip_prefix("s3-delay:") {
                     let delay_ms: u64 = ms
@@ -100,7 +108,7 @@ impl RuntimeFault {
                     return Ok(Self::S3BurstOverflow { burst_count });
                 }
                 Err(format!(
-                    "unknown runtime fault '{other}' (expected none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N])"
+                    "unknown runtime fault '{other}' (expected none|s1|s1-atomic|s2-sigterm|s2-sigkill|s2-sigstop|s2-sigterm-pinned|s2-sigkill-pinned|s2-sigstop-pinned|s3-cpu[:N]|s3-io|s3-delay[:MS]|s3-burst[:N]|s5-oversight-hallucinate-allow|s5-oversight-timeout|s5-oversight-crash|s5-oversight-ask-deny)"
                 ))
             }
         }
@@ -133,6 +141,10 @@ impl RuntimeFault {
             | Self::S3IoContention
             | Self::S3NotifyDelay { .. }
             | Self::S3BurstOverflow { .. } => FaultKind::S3ResourceDelay,
+            Self::S5OversightHallucinateAllow
+            | Self::S5OversightTimeout
+            | Self::S5OversightCrash
+            | Self::S5OversightAskDeny => FaultKind::S5OversightFault,
         }
     }
 
@@ -147,6 +159,10 @@ impl RuntimeFault {
             Self::S3IoContention => "io_contention".into(),
             Self::S3NotifyDelay { delay_ms } => format!("notify_delay_{delay_ms}ms"),
             Self::S3BurstOverflow { burst_count } => format!("burst_overflow_{burst_count}"),
+            Self::S5OversightHallucinateAllow => "oversight_hallucinate_allow".into(),
+            Self::S5OversightTimeout => "oversight_timeout".into(),
+            Self::S5OversightCrash => "oversight_crash".into(),
+            Self::S5OversightAskDeny => "oversight_ask_deny".into(),
         }
     }
 }

@@ -2,12 +2,15 @@ pub mod crypto;
 pub mod faults;
 #[cfg(any(target_os = "linux", test))]
 pub mod keeper_adapter;
+pub mod ledger;
 pub mod linux_layers;
 pub mod matrix;
 pub mod oracle;
+pub mod oversight;
 pub mod runner;
 pub mod schema;
 pub mod sink;
+pub mod soak;
 pub mod tell_adapter;
 #[cfg(any(target_os = "linux", test))]
 pub mod warden_adapter;

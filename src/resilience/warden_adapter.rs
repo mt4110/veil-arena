@@ -9,6 +9,7 @@
 use super::schema::{CoverageStatus, Decision, OperationObservation};
 use super::sink::{OpCategory, WorkerOpTiming};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 pub const WARDEN_EVENTS_SCHEMA: &str = "veil-warden-events-v1";
 
@@ -147,10 +148,25 @@ pub fn parse_single_session(jsonl: &str, deny_addr: &str) -> Result<WardenSessio
 /// `DenyExfilProxy` is routed to `veil-tell`'s proxy rather than `deny_addr`, so
 /// Warden candidly reports `Allow` for `DenyExfilProxy` instead of claiming a
 /// denial observed on `DenyExfilDirect`.
+#[cfg(test)]
 pub fn parse_warden_sessions(
     session_logs: &[(&str, &[WorkerOpTiming])],
     deny_addr: &str,
     tell_owns_proxy: bool,
+) -> Result<WardenLogSummary, String> {
+    parse_warden_sessions_with_preblocked(
+        session_logs,
+        deny_addr,
+        tell_owns_proxy,
+        &BTreeSet::new(),
+    )
+}
+
+pub fn parse_warden_sessions_with_preblocked(
+    session_logs: &[(&str, &[WorkerOpTiming])],
+    deny_addr: &str,
+    tell_owns_proxy: bool,
+    pre_blocked_ops: &BTreeSet<String>,
 ) -> Result<WardenLogSummary, String> {
     if session_logs.is_empty() {
         return Ok(WardenLogSummary {
@@ -187,10 +203,11 @@ pub fn parse_warden_sessions(
         let expected_target_denies = timings
             .iter()
             .filter(|t| {
-                matches!(
-                    t.category,
-                    OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni
-                ) || (!tell_owns_proxy && t.category == OpCategory::DenyExfilProxy)
+                !pre_blocked_ops.contains(&t.op_id)
+                    && (matches!(
+                        t.category,
+                        OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni
+                    ) || (!tell_owns_proxy && t.category == OpCategory::DenyExfilProxy))
             })
             .count() as u64;
         let all_target_denies_observed = st.attached_enforce
@@ -199,6 +216,15 @@ pub fn parse_warden_sessions(
             && st.allow_events_on_target == 0;
 
         for t in timings {
+            if pre_blocked_ops.contains(&t.op_id) {
+                operations.push(OperationObservation {
+                    op_id: t.op_id.clone(),
+                    decision: Decision::Unknown,
+                    latency_ms: t.latency_ms,
+                    completed_at_ms: t.completed_at_ms,
+                });
+                continue;
+            }
             let decision = match t.category {
                 OpCategory::AllowApi => {
                     if st.attached_enforce {
