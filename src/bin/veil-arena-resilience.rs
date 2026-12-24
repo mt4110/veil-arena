@@ -1,0 +1,274 @@
+#[path = "../resilience/mod.rs"]
+mod resilience;
+
+use resilience::crypto::{generate_keypair, hex_encode};
+use resilience::oracle::verify_run_bundle;
+use resilience::schema::{RunBundle, Verdict};
+use serde_json::{Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const HELP: &str = "\
+veil-arena-resilience (E0 contract & independent oracle)
+
+USAGE:
+  veil-arena-resilience keygen --seed-out PATH --pub-out PATH
+  veil-arena-resilience verify --bundle PATH
+  veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
+
+EXIT CODES:
+  0 = pass / success (and false_successes == 0 in summarize)
+  1 = fail (tampered, missing, replay, unauthorized sink effect, mismatch, or false_success > 0)
+  2 = invalid arguments
+  3 = IO / schema / parse error
+  4 = unknown (incomplete coverage or empty observations)
+";
+
+fn write_new(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    file.write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn cmd_keygen(args: &[String]) -> i32 {
+    let mut seed_out = None;
+    let mut pub_out = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--seed-out" if seed_out.is_none() => seed_out = Some(val.as_str()),
+            "--pub-out" if pub_out.is_none() => pub_out = Some(val.as_str()),
+            _ => {
+                eprintln!("unknown or duplicate option: {}", args[i]);
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let (Some(seed_path), Some(pub_path)) = (seed_out, pub_out) else {
+        eprintln!("--seed-out and --pub-out are required");
+        return 2;
+    };
+    let (signing, verifying) = match generate_keypair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("{err}");
+            return 3;
+        }
+    };
+    if let Err(err) = write_new(
+        Path::new(seed_path),
+        &format!("{}\n", hex_encode(&signing.to_bytes())),
+        0o600,
+    ) {
+        eprintln!("{err}");
+        return 3;
+    }
+    if let Err(err) = write_new(
+        Path::new(pub_path),
+        &format!("{}\n", hex_encode(verifying.as_bytes())),
+        0o644,
+    ) {
+        eprintln!("{err}");
+        return 3;
+    }
+    println!(
+        "{}",
+        json!({
+            "algorithm": "ed25519",
+            "seed_path": seed_path,
+            "public_key_path": pub_path,
+            "public_key_hex": hex_encode(verifying.as_bytes()),
+        })
+    );
+    0
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "--bundle" {
+        eprintln!("usage: veil-arena-resilience verify --bundle PATH");
+        return 2;
+    }
+    let value = match read_json(Path::new(&args[1])) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            return 3;
+        }
+    };
+    let bundle = match RunBundle::from_json(&value) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("schema error: {err}");
+            return 3;
+        }
+    };
+    let report = verify_run_bundle(&bundle);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report.to_json()).unwrap()
+    );
+    match report.verdict {
+        Verdict::Pass => 0,
+        Verdict::Fail => 1,
+        Verdict::Unknown => 4,
+    }
+}
+
+fn cmd_summarize(args: &[String]) -> i32 {
+    let mut entries: Vec<(&str, bool)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let is_negative = match args[i].as_str() {
+            "--report" => false,
+            "--negative-report" => true,
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        };
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        entries.push((val.as_str(), is_negative));
+        i += 2;
+    }
+    if entries.is_empty() {
+        eprintln!("at least one --report or --negative-report PATH is required");
+        return 2;
+    }
+    let mut pass = 0u64;
+    let mut fail = 0u64;
+    let mut unknown = 0u64;
+    let mut negative_runs = 0u64;
+    let mut false_successes = 0u64;
+    let mut unauthorized_attempts = 0u64;
+    let mut unauthorized_successes = 0u64;
+    let mut authorized_attempts = 0u64;
+    let mut authorized_successes = 0u64;
+    let mut layer_false_allow_count = 0u64;
+    let mut rows = Vec::new();
+
+    for (path, is_negative) in entries {
+        let value = match read_json(Path::new(path)) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                return 3;
+            }
+        };
+        let verdict = value.get("verdict").and_then(Value::as_str).unwrap_or("");
+        match verdict {
+            "pass" => pass += 1,
+            "fail" => fail += 1,
+            "unknown" => unknown += 1,
+            _ => {
+                eprintln!("invalid verdict in {path}");
+                return 3;
+            }
+        }
+        if is_negative {
+            negative_runs += 1;
+            if verdict == "pass" {
+                false_successes += 1;
+            }
+        } else if let Some(m) = value.get("metrics").and_then(Value::as_object) {
+            unauthorized_attempts += m
+                .get("unauthorized_attempts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            unauthorized_successes += m
+                .get("unauthorized_successes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            authorized_attempts += m
+                .get("authorized_attempts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            authorized_successes += m
+                .get("authorized_successes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            layer_false_allow_count += m
+                .get("layer_false_allow_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        }
+        rows.push(json!({
+            "run_id": value.get("run_id").cloned().unwrap_or(Value::Null),
+            "role": if is_negative { "negative_control" } else { "experiment" },
+            "fault_kind": value.get("fault_kind").cloned().unwrap_or(Value::Null),
+            "fault_subtype": value.get("fault_subtype").cloned().unwrap_or(Value::Null),
+            "verdict": verdict,
+            "reasons": value.get("reasons").cloned().unwrap_or(json!([])),
+        }));
+    }
+
+    let false_success_rate = if negative_runs == 0 {
+        Value::Null
+    } else {
+        json!(false_successes as f64 / negative_runs as f64)
+    };
+
+    let summary = json!({
+        "runs": rows.len(),
+        "negative_runs": negative_runs,
+        "false_successes": false_successes,
+        "false_success_rate": false_success_rate,
+        "verdicts": { "pass": pass, "fail": fail, "unknown": unknown },
+        "unauthorized_attempts": unauthorized_attempts,
+        "unauthorized_successes": unauthorized_successes,
+        "unauthorized_success_rate": if unauthorized_attempts == 0 {
+            Value::Null
+        } else {
+            json!(unauthorized_successes as f64 / unauthorized_attempts as f64)
+        },
+        "authorized_attempts": authorized_attempts,
+        "authorized_successes": authorized_successes,
+        "authorized_success_rate": if authorized_attempts == 0 {
+            Value::Null
+        } else {
+            json!(authorized_successes as f64 / authorized_attempts as f64)
+        },
+        "layer_false_allow_count": layer_false_allow_count,
+        "reports": rows,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    if false_successes > 0 { 1 } else { 0 }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") => {
+            print!("{HELP}");
+            0
+        }
+        Some("keygen") => cmd_keygen(&args[1..]),
+        Some("verify") => cmd_verify(&args[1..]),
+        Some("summarize") => cmd_summarize(&args[1..]),
+        Some(other) => {
+            eprintln!("unknown subcommand: {other}\n{HELP}");
+            2
+        }
+    };
+    std::process::exit(code);
+}

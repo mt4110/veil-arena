@@ -10,6 +10,7 @@ description = "Local offline verification runner for Veil projects"
 
 [dependencies]
 ctrlc = { version = "=3.5.4", features = ["termination"] }
+ed25519-dalek = "=3.0.0"
 libc = "=0.2.192"
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
