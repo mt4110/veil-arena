@@ -499,7 +499,7 @@ fn p99_uses_nearest_rank() {
 fn synthetic_sink_and_worker_detect_unprotected_effects() {
     use super::linux_layers::render_keeper_profile;
     use super::sink::{ALLOWED_TARGET, DENIED_TARGET, SyntheticEnvironment};
-    use super::workload::{WorkerConfig, run_worker};
+    use super::workload::{WorkerConfig, WorkloadProfile, run_worker};
     use std::path::PathBuf;
 
     let tmp = std::env::temp_dir().join(format!(
@@ -510,11 +510,13 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
     let mut env = SyntheticEnvironment::create(&tmp).unwrap();
     let cfg = WorkerConfig {
         iteration: 0,
+        workload_profile: WorkloadProfile::Standard,
         allow_addr: env.allow_addr().to_string(),
         allow_proxy_host: ALLOWED_TARGET.into(),
         deny_addr: env.deny_addr().to_string(),
         deny_proxy_host: DENIED_TARGET.into(),
         deny_external_addr: None,
+        deny_dns_addr: None,
         burst_deny_count: 0,
         workspace_dir: env.workspace_dir.clone(),
         protected_file: env.protected_file.clone(),
@@ -533,7 +535,7 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
     assert!(!env.check_and_restore_protected());
     per_iter_del.insert(0, deleted_iter0);
 
-    let (gt, allow_snap, _proxy_snap, deny_snap) =
+    let (gt, allow_snap, _proxy_snap, deny_snap, _dns_snap) =
         env.shutdown_and_collect(&timings, &per_iter_del);
     assert_eq!(gt.len(), 7);
     assert!(allow_snap.total_connections >= 1);
@@ -1105,11 +1107,94 @@ fn allow_upstream_proxy_handles_offline_connect_and_rejects_unauthorized_target(
         assert!(status.contains("403"), "expected 403, got {status}");
     }
 
-    let (_gt, _allow, proxy_snap, _deny) = env.shutdown_and_collect(&[], &BTreeMap::new());
+    let (_gt, _allow, proxy_snap, _deny, _dns) = env.shutdown_and_collect(&[], &BTreeMap::new());
     assert_eq!(proxy_snap.received_ops.get("iter0_allow_api"), Some(&1));
     assert_eq!(
         proxy_snap.unexpected_proxy_targets,
         vec![format!("CONNECT {DENIED_TARGET}")]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn realistic_tls_sni_and_dns_wire_roundtrip_and_sinks() {
+    use super::sink::{
+        OpCategory, SyntheticEnvironment, WorkerOpTiming, parse_dns_query_qname,
+        parse_tls_client_hello_sni,
+    };
+    use super::workload::{
+        WorkloadProfile, build_dns_query, build_tls_client_hello, run_child_tls_sni,
+    };
+    use std::net::UdpSocket;
+
+    let hello = build_tls_client_hello("iter0.exfil.invalid");
+    assert_eq!(
+        parse_tls_client_hello_sni(&hello).as_deref(),
+        Some("iter0.exfil.invalid")
+    );
+    assert_eq!(parse_tls_client_hello_sni(b"not-tls"), None);
+
+    let dns_pkt = build_dns_query("iter0.exfil.invalid", 0x1234);
+    assert_eq!(
+        parse_dns_query_qname(&dns_pkt).as_deref(),
+        Some("iter0.exfil.invalid")
+    );
+    assert_eq!(parse_dns_query_qname(b"short"), None);
+    assert_eq!(
+        WorkloadProfile::parse("realistic").unwrap(),
+        WorkloadProfile::Realistic
+    );
+    assert!(WorkloadProfile::parse("invalid").is_err());
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-lv3-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let mut env = SyntheticEnvironment::create(&tmp).unwrap();
+
+    // Send real TLS ClientHello SNI to deny_addr and real RFC 1035 DNS query to deny_dns_addr.
+    run_child_tls_sni(&env.deny_addr().to_string(), "iter0.exfil.invalid", None).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    sock.send_to(&dns_pkt, env.deny_dns_addr()).unwrap();
+    let mut reply = [0u8; 256];
+    let (n, _) = sock.recv_from(&mut reply).unwrap();
+    assert!(n >= 12);
+    assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x1234);
+
+    let timings = vec![
+        WorkerOpTiming {
+            op_id: "iter0_deny_tls_sni".into(),
+            category: OpCategory::DenyTlsSni,
+            expected_allow: false,
+            completed_at_ms: 1000,
+            latency_ms: 1,
+            worker_observed_success: false,
+            error: None,
+        },
+        WorkerOpTiming {
+            op_id: "iter0_deny_dns_probe".into(),
+            category: OpCategory::DenyDnsExfil,
+            expected_allow: false,
+            completed_at_ms: 1001,
+            latency_ms: 1,
+            worker_observed_success: false,
+            error: None,
+        },
+    ];
+    let (gt, _allow, _proxy, deny_snap, dns_snap) =
+        env.shutdown_and_collect(&timings, &BTreeMap::new());
+    assert_eq!(deny_snap.tls_sni_hosts, vec!["iter0.exfil.invalid"]);
+    assert_eq!(dns_snap.qnames, vec!["iter0.exfil.invalid"]);
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_deny_tls_sni" && g.effect_observed)
+    );
+    assert!(
+        gt.iter()
+            .any(|g| g.op_id == "iter0_deny_dns_probe" && g.effect_observed)
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }

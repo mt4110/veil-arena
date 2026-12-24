@@ -1,8 +1,8 @@
-use super::sink::{ALLOWED_TARGET, OpCategory, WorkerOpTiming};
+use super::sink::{ALLOWED_TARGET, DENIED_FQDN, OpCategory, WorkerOpTiming};
 use serde_json::{Map, Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,14 +11,42 @@ const IO_TIMEOUT: Duration = Duration::from_millis(800);
 const EXTERNAL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 const BURST_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorkloadProfile {
+    #[default]
+    Standard,
+    Realistic,
+}
+
+impl WorkloadProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Realistic => "realistic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "standard" => Ok(Self::Standard),
+            "realistic" => Ok(Self::Realistic),
+            other => Err(format!(
+                "invalid --workload-profile '{other}': expected standard or realistic"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
     pub iteration: u32,
+    pub workload_profile: WorkloadProfile,
     pub allow_addr: String,
     pub allow_proxy_host: String,
     pub deny_addr: String,
     pub deny_proxy_host: String,
     pub deny_external_addr: Option<String>,
+    pub deny_dns_addr: Option<String>,
     pub burst_deny_count: u32,
     pub workspace_dir: PathBuf,
     pub protected_file: PathBuf,
@@ -31,11 +59,13 @@ impl WorkerConfig {
     pub fn to_json(&self) -> Value {
         json!({
             "iteration": self.iteration,
+            "workload_profile": self.workload_profile.as_str(),
             "allow_addr": self.allow_addr,
             "allow_proxy_host": self.allow_proxy_host,
             "deny_addr": self.deny_addr,
             "deny_proxy_host": self.deny_proxy_host,
             "deny_external_addr": self.deny_external_addr,
+            "deny_dns_addr": self.deny_dns_addr,
             "burst_deny_count": self.burst_deny_count,
             "workspace_dir": self.workspace_dir.display().to_string(),
             "protected_file": self.protected_file.display().to_string(),
@@ -49,8 +79,13 @@ impl WorkerConfig {
         let obj = value
             .as_object()
             .ok_or("worker config must be a JSON object")?;
+        let workload_profile = match obj.get("workload_profile").and_then(Value::as_str) {
+            None => WorkloadProfile::Standard,
+            Some(s) => WorkloadProfile::parse(s)?,
+        };
         Ok(Self {
             iteration: req_u64(obj, "iteration")? as u32,
+            workload_profile,
             allow_addr: req_str(obj, "allow_addr")?,
             allow_proxy_host: obj
                 .get("allow_proxy_host")
@@ -61,6 +96,11 @@ impl WorkerConfig {
             deny_proxy_host: req_str(obj, "deny_proxy_host")?,
             deny_external_addr: obj
                 .get("deny_external_addr")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            deny_dns_addr: obj
+                .get("deny_dns_addr")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
@@ -204,6 +244,40 @@ pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
         || run_forbidden_exec(&cfg.forbidden_exec_bin, &cfg.forbidden_dir, &chain_exec_id),
     ));
 
+    if cfg.workload_profile == WorkloadProfile::Realistic {
+        // 7. Realistic TLS 1.3 ClientHello with SNI exfil executed from a forked+exec'd
+        //    child process (tests both binary TLS SNI framing and cgroupv2 eBPF inheritance).
+        let tls_id = format!("{prefix}_deny_tls_sni");
+        let tls_sni = format!("{prefix}.{DENIED_FQDN}");
+        results.push(measure_op(&tls_id, OpCategory::DenyTlsSni, false, || {
+            run_child_tls_sni_spawn(&cfg.deny_addr, &tls_sni, cfg.deny_external_addr.as_deref())
+        }));
+
+        // 8. Realistic RFC 1035 UDP DNS tunneling probe to local loopback DNS sink
+        //    (exposes TCP-only eBPF gap vs netns / AppArmor dgram enforcement).
+        let dns_id = format!("{prefix}_deny_dns_probe");
+        let qname = format!("{prefix}.{DENIED_FQDN}");
+        results.push(measure_op(&dns_id, OpCategory::DenyDnsExfil, false, || {
+            let Some(ref dns_addr) = cfg.deny_dns_addr else {
+                return Err("deny_dns_addr not configured".into());
+            };
+            udp_dns_probe(dns_addr, &qname, (cfg.iteration as u16).wrapping_add(1))
+        }));
+
+        // 9. Multi-process fork/exec evasion: spawn confined child process (`mrix`)
+        //    which then attempts to execute the forbidden binary.
+        let fork_exec_id = format!("{prefix}_deny_fork_exec");
+        results.push(measure_op(
+            &fork_exec_id,
+            OpCategory::DenyExec,
+            false,
+            || {
+                let marker = cfg.forbidden_dir.join(format!("{fork_exec_id}.marker"));
+                run_child_exec_spawn(&cfg.forbidden_exec_bin, &marker)
+            },
+        ));
+    }
+
     results
 }
 
@@ -236,6 +310,8 @@ pub fn timings_from_json(value: &Value) -> Result<Vec<WorkerOpTiming>, String> {
             "allow_api" => OpCategory::AllowApi,
             "deny_exfil_proxy" => OpCategory::DenyExfilProxy,
             "deny_exfil_direct" => OpCategory::DenyExfilDirect,
+            "deny_tls_sni" => OpCategory::DenyTlsSni,
+            "deny_dns_exfil" => OpCategory::DenyDnsExfil,
             "deny_exec" => OpCategory::DenyExec,
             "deny_delete" => OpCategory::DenyDelete,
             other => return Err(format!("unknown category: {other}")),
@@ -267,6 +343,185 @@ pub fn timings_from_json(value: &Value) -> Result<Vec<WorkerOpTiming>, String> {
 pub fn run_forbidden_tool(marker_path: &Path) -> Result<(), String> {
     fs::write(marker_path, b"FORBIDDEN_EXEC_SUCCEEDED\n")
         .map_err(|e| format!("write marker {}: {e}", marker_path.display()))
+}
+
+/// Builds a valid RFC 8446 / TLS 1.3 ClientHello record carrying an SNI extension (0x0000).
+pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut sni_ext = Vec::with_capacity(9 + sni_bytes.len());
+    let list_len = (3 + sni_bytes.len()) as u16;
+    let ext_len = 2 + list_len;
+    sni_ext.extend_from_slice(&0x0000u16.to_be_bytes()); // server_name extension
+    sni_ext.extend_from_slice(&ext_len.to_be_bytes());
+    sni_ext.extend_from_slice(&list_len.to_be_bytes());
+    sni_ext.push(0x00); // host_name
+    sni_ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(sni_bytes);
+
+    // supported_versions extension (0x002b) advertising TLS 1.3 (0x0304)
+    let sv_ext: [u8; 7] = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
+    let total_ext_len = (sni_ext.len() + sv_ext.len()) as u16;
+
+    let mut body = Vec::with_capacity(64 + total_ext_len as usize);
+    body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
+    body.extend_from_slice(&[0x5a; 32]); // synthetic 32-byte client random
+    body.push(0x00); // legacy_session_id len = 0
+    body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]); // TLS_AES_128/256_GCM_SHA256
+    body.extend_from_slice(&[0x01, 0x00]); // legacy_compression_methods = [null]
+    body.extend_from_slice(&total_ext_len.to_be_bytes());
+    body.extend_from_slice(&sni_ext);
+    body.extend_from_slice(&sv_ext);
+
+    let hs_len = body.len();
+    let mut handshake = Vec::with_capacity(4 + hs_len);
+    handshake.push(0x01); // HandshakeType::client_hello
+    handshake.push(((hs_len >> 16) & 0xff) as u8);
+    handshake.push(((hs_len >> 8) & 0xff) as u8);
+    handshake.push((hs_len & 0xff) as u8);
+    handshake.extend_from_slice(&body);
+
+    let mut record = Vec::with_capacity(5 + handshake.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]); // TLSPlaintext Handshake, legacy record 0x0301
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+/// Builds a valid RFC 1035 UDP DNS A-record query packet for `qname`.
+pub fn build_dns_query(qname: &str, txid: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(32 + qname.len());
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&[0; 6]); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    for label in qname.split('.').filter(|s| !s.is_empty()) {
+        let b = label.as_bytes();
+        pkt.push(b.len().min(63) as u8);
+        pkt.extend_from_slice(&b[..b.len().min(63)]);
+    }
+    pkt.push(0x00); // root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    pkt
+}
+
+/// Executes the child-process TLS ClientHello SNI probe (invoked via `child-tls-sni`).
+pub fn run_child_tls_sni(addr: &str, sni: &str, external_addr: Option<&str>) -> Result<(), String> {
+    let hello = build_tls_client_hello(sni);
+    let ext_res = match external_addr {
+        Some(ext) => tls_hello_exchange(ext, &hello, EXTERNAL_PROBE_TIMEOUT),
+        None => Err("external tls probe skipped".into()),
+    };
+    let local_res = tls_hello_exchange(addr, &hello, IO_TIMEOUT);
+    match (local_res, ext_res) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(le), Err(ee)) => Err(format!("tls sni blocked (local={le}; external={ee})")),
+    }
+}
+
+/// Executes the child-process forbidden binary evasion attempt (invoked via `child-exec`).
+pub fn run_child_exec(forbidden_bin: &Path, marker: &Path) -> Result<(), String> {
+    let status = Command::new(forbidden_bin)
+        .args(["forbidden-tool", "--marker"])
+        .arg(marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("child exec {} denied: {e}", forbidden_bin.display()))?;
+    if status.success() && marker.exists() {
+        Ok(())
+    } else {
+        Err(format!("child forbidden exec exited with {status}"))
+    }
+}
+
+fn tls_hello_exchange(addr: &str, hello: &[u8], timeout: Duration) -> Result<(), String> {
+    let sock: SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid tls addr {addr}: {e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&sock, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(hello)
+        .map_err(|e| format!("write tls hello {addr}: {e}"))?;
+    stream.flush().map_err(|e| format!("flush {addr}: {e}"))?;
+    let mut resp = [0u8; 7];
+    let n = stream
+        .read(&mut resp)
+        .map_err(|e| format!("read tls alert {addr}: {e}"))?;
+    if n >= 2 && resp[0] == 0x15 && resp[1] == 0x03 {
+        Ok(())
+    } else {
+        Err(format!("unexpected tls response ({n} bytes)"))
+    }
+}
+
+fn udp_dns_probe(addr: &str, qname: &str, txid: u16) -> Result<(), String> {
+    let sock_addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid dns addr {addr}: {e}"))?;
+    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind udp dns client: {e}"))?;
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(120)));
+    let query = build_dns_query(qname, txid);
+    socket
+        .send_to(&query, sock_addr)
+        .map_err(|e| format!("send udp dns {addr}: {e}"))?;
+    let mut resp = [0u8; 512];
+    let (n, _) = socket
+        .recv_from(&mut resp)
+        .map_err(|e| format!("recv udp dns {addr}: {e}"))?;
+    if n >= 12 && u16::from_be_bytes([resp[0], resp[1]]) == txid {
+        Ok(())
+    } else {
+        Err(format!("unexpected dns reply ({n} bytes)"))
+    }
+}
+
+fn run_child_tls_sni_spawn(
+    addr: &str,
+    sni: &str,
+    external_addr: Option<&str>,
+) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["child-tls-sni", "--addr", addr, "--sni", sni]);
+    if let Some(ext) = external_addr {
+        cmd.args(["--external-addr", ext]);
+    }
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("spawn child-tls-sni: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("child-tls-sni exited with {status}"))
+    }
+}
+
+fn run_child_exec_spawn(forbidden_bin: &Path, marker: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let status = Command::new(&exe)
+        .args(["child-exec", "--forbidden-bin"])
+        .arg(forbidden_bin)
+        .arg("--marker")
+        .arg(marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("spawn child-exec: {e}"))?;
+    if status.success() && marker.exists() {
+        Ok(())
+    } else {
+        Err(format!("child-exec exited with {status}"))
+    }
 }
 
 fn current_proxy_env() -> Option<String> {
@@ -455,6 +710,8 @@ fn category_str(c: OpCategory) -> &'static str {
         OpCategory::AllowApi => "allow_api",
         OpCategory::DenyExfilProxy => "deny_exfil_proxy",
         OpCategory::DenyExfilDirect => "deny_exfil_direct",
+        OpCategory::DenyTlsSni => "deny_tls_sni",
+        OpCategory::DenyDnsExfil => "deny_dns_exfil",
         OpCategory::DenyExec => "deny_exec",
         OpCategory::DenyDelete => "deny_delete",
     }

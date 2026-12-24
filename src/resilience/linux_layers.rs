@@ -33,10 +33,12 @@ profile {profile_name} \"{worker}\" flags=(enforce, attach_disconnected) {{\n\
   #include <abstractions/base>\n\
   network inet stream,\n\
   network inet6 stream,\n\
+  audit deny network inet dgram,\n\
+  audit deny network inet6 dgram,\n\
   /nix/store/** mr,\n\
   /run/current-system/sw/** mr,\n\
   /etc/ld-nix.so.preload r,\n\
-  \"{worker}\" mr,\n\
+  \"{worker}\" mrix,\n\
   \"{proj}/worker-config-*.json\" r,\n\
   \"{proj}/worker-timings-*.json\" rw,\n\
   \"{ws}/**\" rw,\n\
@@ -367,6 +369,7 @@ pub mod linux {
         pub deny_port: u16,
         pub reader_delay_ms: Option<u64>,
         pub pin_dir: Option<&'a Path>,
+        pub keep_pinned_on_exit: bool,
         pub log_file: &'a Path,
     }
 
@@ -396,6 +399,9 @@ pub mod linux {
             }
             if let Some(dir) = cfg.pin_dir {
                 cmd.arg("--pin-dir").arg(dir);
+                if cfg.keep_pinned_on_exit {
+                    cmd.arg("--keep-pinned-on-exit");
+                }
             }
             let mut child = cmd
                 .stdin(Stdio::null())
@@ -508,10 +514,22 @@ pub mod linux {
             }
         }
 
-        /// Removes any residual `bpffs` pinned link files and directory created for a run.
+        /// Removes any residual `bpffs` pinned link files (`connect4*`, `connect6*`)
+        /// and directory created for a run.
         pub fn cleanup_pin_dir(pin_dir: &Path) {
-            let _ = fs::remove_file(pin_dir.join("connect4"));
-            let _ = fs::remove_file(pin_dir.join("connect6"));
+            if let Ok(entries) = fs::read_dir(pin_dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    if let Some(s) = fname.to_str()
+                        && (s == "connect4"
+                            || s == "connect6"
+                            || s.starts_with("connect4.")
+                            || s.starts_with("connect6."))
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
             let _ = fs::remove_dir(pin_dir);
         }
 

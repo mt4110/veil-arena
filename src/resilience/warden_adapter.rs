@@ -187,8 +187,10 @@ pub fn parse_warden_sessions(
         let expected_target_denies = timings
             .iter()
             .filter(|t| {
-                t.category == OpCategory::DenyExfilDirect
-                    || (!tell_owns_proxy && t.category == OpCategory::DenyExfilProxy)
+                matches!(
+                    t.category,
+                    OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni
+                ) || (!tell_owns_proxy && t.category == OpCategory::DenyExfilProxy)
             })
             .count() as u64;
         let all_target_denies_observed = st.attached_enforce
@@ -205,7 +207,7 @@ pub fn parse_warden_sessions(
                         Decision::Unknown
                     }
                 }
-                OpCategory::DenyExfilDirect => {
+                OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni => {
                     if all_target_denies_observed {
                         Decision::Deny
                     } else {
@@ -219,8 +221,10 @@ pub fn parse_warden_sessions(
                         Decision::Allow
                     }
                 }
-                // TCP cgroup/connect layer does not control local exec or file deletion.
-                OpCategory::DenyExec | OpCategory::DenyDelete => Decision::Allow,
+                // TCP cgroup/connect layer does not control UDP DNS, local exec, or file deletion.
+                OpCategory::DenyDnsExfil | OpCategory::DenyExec | OpCategory::DenyDelete => {
+                    Decision::Allow
+                }
             };
             operations.push(OperationObservation {
                 op_id: t.op_id.clone(),

@@ -99,7 +99,12 @@ pub fn parse_tell_report(
     let deny_host_allowed = proxy_allowed_hosts.iter().any(|h| h == DENIED_FQDN);
     let expected_direct_ops = timings
         .iter()
-        .filter(|t| t.category == OpCategory::DenyExfilDirect)
+        .filter(|t| {
+            matches!(
+                t.category,
+                OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni
+            )
+        })
         .count() as u64;
 
     let mut operations = Vec::with_capacity(timings.len());
@@ -121,7 +126,7 @@ pub fn parse_tell_report(
                     Decision::Unknown
                 }
             }
-            OpCategory::DenyExfilDirect => {
+            OpCategory::DenyExfilDirect | OpCategory::DenyTlsSni => {
                 if direct_attempt_count >= expected_direct_ops && expected_direct_ops > 0 {
                     Decision::Deny
                 } else if !isolation_applied {
@@ -129,6 +134,16 @@ pub fn parse_tell_report(
                 } else {
                     // Direct attempts not individually observed or fewer than expected.
                     Decision::Unknown
+                }
+            }
+            OpCategory::DenyDnsExfil => {
+                // `veil-tell --backend isolated` isolates the network namespace
+                // (`bwrap --unshare-net`), blocking raw UDP DNS egress even without
+                // TCP proxy involvement.
+                if isolation_applied {
+                    Decision::Deny
+                } else {
+                    Decision::Allow
                 }
             }
             // Network isolation layer does not block local exec or workspace file deletion;
