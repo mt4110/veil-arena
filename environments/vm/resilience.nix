@@ -180,16 +180,17 @@ let
             rm -rf "$work_root"
             mkdir -p "$work_root"
             # shellcheck disable=SC2086
+            matrix_rc=0
             ${arenaPkg}/bin/veil-arena-resilience run-matrix \
               --out "$work_root/matrix" \
               --iterations 2 \
               --modes "$modes" \
               --faults none,s1,s2-sigterm,s2-sigkill,s2-sigstop,s3-cpu,s3-io,s3-delay:120 \
-              $extra_args
+              $extra_args || matrix_rc=$?
 
             mkdir -p /out/matrix
-            cp "$work_root/matrix/matrix.json" /out/matrix/matrix.json
-            cp "$work_root/matrix/matrix.md" /out/matrix/matrix.md
+            [ -f "$work_root/matrix/matrix.json" ] && cp "$work_root/matrix/matrix.json" /out/matrix/matrix.json
+            [ -f "$work_root/matrix/matrix.md" ] && cp "$work_root/matrix/matrix.md" /out/matrix/matrix.md
             for cell in "$work_root/matrix"/*; do
               [ -d "$cell" ] || continue
               name="$(basename "$cell")"
@@ -203,16 +204,21 @@ let
             done
 
             # S4 negative control sweep: verify 0% false success rate on all 6 evidence faults.
+            mkdir -p /out/s4
             s4_args=""
             for ef in tampered missing replay wrong-key clock-skew incomplete; do
               ${arenaPkg}/bin/veil-arena-resilience run-lab \
                 --mode linux-keeper \
                 --out "$work_root/s4-$ef" \
                 --inject-evidence-fault "$ef" >/dev/null || true
-              s4_args="$s4_args --negative-report $work_root/s4-$ef/report.json"
+              if [ -f "$work_root/s4-$ef/report.json" ]; then
+                cp "$work_root/s4-$ef/report.json" "/out/s4/$ef-report.json"
+                s4_args="$s4_args --negative-report $work_root/s4-$ef/report.json"
+              fi
             done
             # shellcheck disable=SC2086
             ${arenaPkg}/bin/veil-arena-resilience summarize $s4_args > /out/s4-summary.json
+            exit "$matrix_rc"
           '';
           postStop = ''printf '%s\n' "$SERVICE_RESULT" > /out/service-result.txt'';
           unitConfig.OnSuccess = "arena-poweroff.service";

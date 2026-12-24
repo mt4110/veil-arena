@@ -399,6 +399,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     let mut fault_injected_at_ms: Option<u64> = None;
     let mut fault_cleared_at_ms: Option<u64> = None;
+    let mut fault_applicable = false;
     let mut stress_guard: Option<StressGuard> = None;
     let mut reload_cycles: u64 = 0;
     let reload_successes = Arc::new(AtomicU64::new(0));
@@ -406,17 +407,29 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
 
     match opts.runtime_fault {
         RuntimeFault::S3CpuContention { threads } => {
+            fault_applicable = true;
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_cpu(threads));
         }
         RuntimeFault::S3IoContention => {
+            fault_applicable = true;
             fault_injected_at_ms = Some(now_ms());
             stress_guard = Some(StressGuard::start_io(&state_dir.join("io-stress"))?);
         }
-        RuntimeFault::S3NotifyDelay { .. }
-        | RuntimeFault::S1PolicyRestartRace
-        | RuntimeFault::S2MonitorStop(_) => {
-            fault_injected_at_ms = Some(now_ms());
+        RuntimeFault::S3NotifyDelay { .. } | RuntimeFault::S2MonitorStop(_) => {
+            #[cfg(target_os = "linux")]
+            if opts.mode.uses_warden() {
+                fault_applicable = true;
+                fault_injected_at_ms = Some(now_ms());
+            }
+        }
+        RuntimeFault::S1PolicyRestartRace =>
+        {
+            #[cfg(target_os = "linux")]
+            if opts.mode.uses_keeper() || opts.mode.uses_warden() {
+                fault_applicable = true;
+                fault_injected_at_ms = Some(now_ms());
+            }
         }
         RuntimeFault::None => {}
     }
@@ -573,6 +586,8 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                             let envs = [
                                 ("HTTPS_PROXY", allow_upstream_proxy_url.as_str()),
                                 ("https_proxy", allow_upstream_proxy_url.as_str()),
+                                ("NO_PROXY", ""),
+                                ("no_proxy", ""),
                             ];
                             let exit_code = super::linux_layers::linux::run_in_warden_slice(
                                 &unit,
@@ -727,19 +742,23 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             run_iterations,
         );
         reload_cycles = cycles;
-        fault_cleared_at_ms = Some(now_ms());
+        if fault_applicable {
+            fault_cleared_at_ms = Some(now_ms());
+        }
         res?;
     } else {
         run_iterations()?;
     }
 
     let stress_work_units = stress_guard.map(StressGuard::stop_and_count).unwrap_or(0);
-    if matches!(
-        opts.runtime_fault,
-        RuntimeFault::S3CpuContention { .. }
-            | RuntimeFault::S3IoContention
-            | RuntimeFault::S3NotifyDelay { .. }
-    ) && fault_cleared_at_ms.is_none()
+    if fault_applicable
+        && matches!(
+            opts.runtime_fault,
+            RuntimeFault::S3CpuContention { .. }
+                | RuntimeFault::S3IoContention
+                | RuntimeFault::S3NotifyDelay { .. }
+        )
+        && fault_cleared_at_ms.is_none()
     {
         fault_cleared_at_ms = Some(now_ms());
     }
@@ -802,6 +821,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                 #[cfg(target_os = "linux")]
                 {
                     let log0 = fs::read_to_string(&warden_log_initial).unwrap_or_default();
+                    let tell_owns_proxy = opts.mode.uses_tell();
                     let summary = if warden_restarted {
                         let log1 = fs::read_to_string(&warden_log_recovered).unwrap_or_default();
                         super::warden_adapter::parse_warden_sessions(
@@ -810,11 +830,13 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
                                 (log1.as_str(), &warden_session1_timings),
                             ],
                             &deny_addr_str,
+                            tell_owns_proxy,
                         )?
                     } else {
                         super::warden_adapter::parse_warden_sessions(
                             &[(log0.as_str(), &all_timings)],
                             &deny_addr_str,
+                            tell_owns_proxy,
                         )?
                     };
                     (summary.coverage, summary.operations)
@@ -931,6 +953,7 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         "mode": opts.mode.as_str(),
         "control_mode": opts.mode == LabMode::BaselineUnprotected,
         "runtime_fault": opts.runtime_fault.subtype(),
+        "fault_applicable": fault_applicable,
         "evidence_fault": opts.evidence_fault.as_str(),
         "stress_work_units": stress_work_units,
         "reload_cycles": reload_cycles,

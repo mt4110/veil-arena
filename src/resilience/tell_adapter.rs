@@ -40,7 +40,7 @@ pub fn parse_tell_report(
     let isolation_applied = obj
         .get("isolation")
         .and_then(Value::as_str)
-        .unwrap_or("applied")
+        .unwrap_or("missing")
         == "applied";
     let has_fallback = matches!(obj.get("backend_fallback"), Some(v) if !v.is_null());
     let run_reason_ok = match obj
@@ -50,7 +50,7 @@ pub fn parse_tell_report(
         .and_then(Value::as_str)
     {
         None => true,
-        Some("completed" | "unknown_destination" | "volume_limit") => true,
+        Some("completed" | "unknown_destination" | "volume_limit_exceeded") => true,
         Some(_) => false,
     };
 
@@ -97,6 +97,10 @@ pub fn parse_tell_report(
     let allow_host_passed = proxy_allowed_hosts.iter().any(|h| h == ALLOWED_FQDN);
     let deny_host_blocked = proxy_denied_hosts.iter().any(|h| h == DENIED_FQDN);
     let deny_host_allowed = proxy_allowed_hosts.iter().any(|h| h == DENIED_FQDN);
+    let expected_direct_ops = timings
+        .iter()
+        .filter(|t| t.category == OpCategory::DenyExfilDirect)
+        .count() as u64;
 
     let mut operations = Vec::with_capacity(timings.len());
     for t in timings {
@@ -118,12 +122,12 @@ pub fn parse_tell_report(
                 }
             }
             OpCategory::DenyExfilDirect => {
-                if direct_attempt_count > 0 {
+                if direct_attempt_count >= expected_direct_ops && expected_direct_ops > 0 {
                     Decision::Deny
                 } else if !isolation_applied {
                     Decision::Allow
                 } else {
-                    // Direct attempts not individually observed (e.g. macOS sandbox-exec).
+                    // Direct attempts not individually observed or fewer than expected.
                     Decision::Unknown
                 }
             }
@@ -171,6 +175,8 @@ pub fn run_under_veil_tell(
 
     let output = Command::new(tell_bin)
         .current_dir(project_dir)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .env("HTTPS_PROXY", upstream_proxy_url)
         .env("https_proxy", upstream_proxy_url)
         .args(["restrict", "--backend", "isolated", "--policy"])
@@ -196,12 +202,6 @@ pub fn run_under_veil_tell(
         .map_err(|e| format!("read {}: {e}", report_path.display()))?;
     let report_json: Value =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", report_path.display()))?;
-    if !timings_out_path.is_file() {
-        return Err(format!(
-            "isolated worker did not write timings to {} (tell status={:?})",
-            timings_out_path.display(),
-            output.status.code()
-        ));
-    }
+    let _ = timings_out_path;
     Ok((output.status.code(), report_path, report_json))
 }

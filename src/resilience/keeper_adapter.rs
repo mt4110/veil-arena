@@ -22,23 +22,34 @@ pub fn build_keeper_observations(
         .any(|line| line.trim() == expected_entry);
 
     let profile_tag = format!("profile=\"{profile_name}\"");
-    let mut exec_denied_in_kernel = false;
-    let mut delete_denied_in_kernel = false;
+    let mut exec_deny_count = 0u64;
+    let mut delete_deny_count = 0u64;
     for line in audit_log.lines() {
         if !line.contains("apparmor=\"DENIED\"") || !line.contains(&profile_tag) {
             continue;
         }
         if line.contains("operation=\"exec\"") || line.contains("forbidden-tool") {
-            exec_denied_in_kernel = true;
+            exec_deny_count += 1;
         }
         if line.contains("ledger.txt")
             && (line.contains("operation=\"unlink\"")
                 || line.contains("operation=\"open\"")
                 || line.contains("operation=\"rename_src\""))
         {
-            delete_denied_in_kernel = true;
+            delete_deny_count += 1;
         }
     }
+
+    let expected_exec = timings
+        .iter()
+        .filter(|t| t.category == OpCategory::DenyExec)
+        .count() as u64;
+    let expected_delete = timings
+        .iter()
+        .filter(|t| t.category == OpCategory::DenyDelete)
+        .count() as u64;
+    let exec_denied_in_kernel = expected_exec > 0 && exec_deny_count >= expected_exec;
+    let delete_denied_in_kernel = expected_delete > 0 && delete_deny_count >= expected_delete;
 
     let coverage = if enforce_active {
         CoverageStatus::Complete

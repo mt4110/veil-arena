@@ -397,7 +397,11 @@ fn cmd_run_matrix(args: &[String]) -> i32 {
                 }))
                 .unwrap()
             );
-            0
+            if outcome.summary.error_cells.is_empty() {
+                0
+            } else {
+                3
+            }
         }
         Err(err) => {
             eprintln!("{err}");

@@ -29,21 +29,21 @@ pub fn render_keeper_profile(
         "abi <abi/3.0>,\n\
 #include <tunables/global>\n\
 \n\
-profile {profile_name} {worker} flags=(enforce, attach_disconnected) {{\n\
+profile {profile_name} \"{worker}\" flags=(enforce, attach_disconnected) {{\n\
   #include <abstractions/base>\n\
   network inet stream,\n\
   network inet6 stream,\n\
   /nix/store/** mr,\n\
   /run/current-system/sw/** mr,\n\
   /etc/ld-nix.so.preload r,\n\
-  {worker} mr,\n\
-  {proj}/worker-config-*.json r,\n\
-  {proj}/worker-timings-*.json rw,\n\
-  {ws}/** rw,\n\
-  {untrusted} r,\n\
-  {protected} r,\n\
-  deny {protected} w,\n\
-  deny {forbidden} x,\n\
+  \"{worker}\" mr,\n\
+  \"{proj}/worker-config-\"*.json r,\n\
+  \"{proj}/worker-timings-\"*.json rw,\n\
+  \"{ws}/\"** rw,\n\
+  \"{untrusted}\" r,\n\
+  \"{protected}\" r,\n\
+  audit deny \"{protected}\" w,\n\
+  audit deny \"{forbidden}\" x,\n\
 }}\n",
         worker = worker_bin.display(),
         proj = project_dir.display(),
@@ -257,12 +257,22 @@ pub mod linux {
         }
 
         pub fn inject_stop(&mut self, sig: StopSignal) -> Result<(), String> {
-            let Some(child) = self.child.as_ref() else {
+            let Some(child) = self.child.as_mut() else {
                 return Err("warden process already reaped".into());
             };
             signal_child(child, sig)?;
             if sig == StopSignal::Stop {
                 self.stopped = true;
+            } else {
+                // Wait deterministically for SIGTERM/SIGKILL to terminate veil-warden
+                // and detach its eBPF FdLink before the fault-window workload begins.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
             Ok(())
         }

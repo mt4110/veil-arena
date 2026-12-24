@@ -48,7 +48,7 @@ pub fn verify_run_bundle_with_keys(
     }
 
     let active_keys = external_trusted_keys.unwrap_or(&bundle.trusted_keys);
-    for &layer in active_keys.keys() {
+    for &layer in bundle.trusted_keys.keys().chain(active_keys.keys()) {
         if !bundle.expected_layers.contains(&layer) {
             reasons.insert(ReasonCode::SchemaInvalid);
             details.push(format!(

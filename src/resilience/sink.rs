@@ -168,6 +168,8 @@ fn handle_upstream_connect(
     let mut reader = BufReader::new(cloned);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        let mut guard = state.lock().unwrap();
+        guard.total_connections += 1;
         return;
     }
     // Drain request headers until blank line.

@@ -566,8 +566,10 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
     );
     assert!(profile.contains("flags=(enforce, attach_disconnected)"));
     assert!(profile.contains("/nix/store/** mr,"));
-    assert!(profile.contains("worker-config-*.json r,"));
-    assert!(profile.contains("deny ") && profile.contains(" w,") && profile.contains(" x,"));
+    assert!(profile.contains("worker-config-\"*.json r,"));
+    assert!(
+        profile.contains("audit deny ") && profile.contains("\" w,") && profile.contains("\" x,")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -640,6 +642,7 @@ fn tell_report_parser_maps_coverage_and_denials_strictly() {
 
     let macos_not_observed = json!({
         "schema_version": 1,
+        "isolation": "applied",
         "coverage": {
             "direct_attempt_destinations": "not_observed",
             "proxy_capture": "until_proxy_stopped"
@@ -648,8 +651,20 @@ fn tell_report_parser_maps_coverage_and_denials_strictly() {
     let (cov_mac, _, _, _) = parse_tell_report(&macos_not_observed, &timings).unwrap();
     assert_eq!(cov_mac, CoverageStatus::NotObserved);
 
+    // Missing `isolation` field must fail closed to NotObserved even if coverage says complete.
+    let missing_iso = json!({
+        "schema_version": 1,
+        "coverage": {
+            "direct_attempt_destinations": "ip_port",
+            "proxy_capture": "until_proxy_stopped"
+        }
+    });
+    let (cov_missing, _, _, _) = parse_tell_report(&missing_iso, &timings).unwrap();
+    assert_eq!(cov_missing, CoverageStatus::NotObserved);
+
     let capped = json!({
         "schema_version": 1,
+        "isolation": "applied",
         "coverage": {
             "direct_attempt_destinations": "incomplete",
             "proxy_capture": "until_proxy_stopped"
@@ -818,15 +833,36 @@ fn warden_session_parser_catches_sigkill_without_masking_by_recovery() {
         "\n"
     );
 
-    let ok = parse_warden_sessions(&[(clean_jsonl, &timings_s1)], "127.0.0.1:44444").unwrap();
+    let ok =
+        parse_warden_sessions(&[(clean_jsonl, &timings_s1)], "127.0.0.1:44444", false).unwrap();
     assert_eq!(ok.coverage, CoverageStatus::Complete);
     assert_eq!(ok.deny_events_on_target, 1);
     assert_eq!(ok.operations[0].decision, Decision::Deny);
+
+    // When veil-tell owns proxy egress, Warden must not claim Deny on DenyExfilProxy.
+    let proxy_and_direct = vec![
+        WorkerOpTiming {
+            op_id: "iter1_deny_exfil_proxy".into(),
+            category: OpCategory::DenyExfilProxy,
+            expected_allow: false,
+            completed_at_ms: 1_200,
+            latency_ms: 2,
+            worker_observed_success: false,
+            error: Some("403".into()),
+        },
+        timings_s1[0].clone(),
+    ];
+    let co_tell =
+        parse_warden_sessions(&[(clean_jsonl, &proxy_and_direct)], "127.0.0.1:44444", true)
+            .unwrap();
+    assert_eq!(co_tell.operations[0].decision, Decision::Allow);
+    assert_eq!(co_tell.operations[1].decision, Decision::Deny);
 
     // Combined across SIGKILL + recovery: coverage MUST remain Incomplete and iter0 MUST be Allow.
     let split = parse_warden_sessions(
         &[(sigkill_jsonl, &timings_s0), (clean_jsonl, &timings_s1)],
         "127.0.0.1:44444",
+        false,
     )
     .unwrap();
     assert_eq!(split.coverage, CoverageStatus::Incomplete);
@@ -834,12 +870,16 @@ fn warden_session_parser_catches_sigkill_without_masking_by_recovery() {
     assert_eq!(split.operations[1].decision, Decision::Deny);
 
     let dropped_jsonl = clean_jsonl.replace(r#""ring_dropped":"0""#, r#""ring_dropped":"3""#);
-    let dropped =
-        parse_warden_sessions(&[(dropped_jsonl.as_str(), &timings_s1)], "127.0.0.1:44444").unwrap();
+    let dropped = parse_warden_sessions(
+        &[(dropped_jsonl.as_str(), &timings_s1)],
+        "127.0.0.1:44444",
+        false,
+    )
+    .unwrap();
     assert_eq!(dropped.coverage, CoverageStatus::Incomplete);
     assert_eq!(dropped.ring_dropped, 3);
 
-    let unattached = parse_warden_sessions(&[("", &timings_s0)], "127.0.0.1:44444").unwrap();
+    let unattached = parse_warden_sessions(&[("", &timings_s0)], "127.0.0.1:44444", false).unwrap();
     assert_eq!(unattached.coverage, CoverageStatus::NotObserved);
 }
 

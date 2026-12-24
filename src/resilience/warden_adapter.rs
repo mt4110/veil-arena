@@ -142,9 +142,15 @@ pub fn parse_single_session(jsonl: &str, deny_addr: &str) -> Result<WardenSessio
 /// Parses one or more `(session_jsonl, session_timings)` slices independently so
 /// a recovered session cannot mask a `SIGKILL` interruption or fail-open window
 /// in an earlier session.
+///
+/// When `tell_owns_proxy` is true (e.g. `linux-tell-warden` or `linux-stack`),
+/// `DenyExfilProxy` is routed to `veil-tell`'s proxy rather than `deny_addr`, so
+/// Warden candidly reports `Allow` for `DenyExfilProxy` instead of claiming a
+/// denial observed on `DenyExfilDirect`.
 pub fn parse_warden_sessions(
     session_logs: &[(&str, &[WorkerOpTiming])],
     deny_addr: &str,
+    tell_owns_proxy: bool,
 ) -> Result<WardenLogSummary, String> {
     if session_logs.is_empty() {
         return Ok(WardenLogSummary {
@@ -178,6 +184,18 @@ pub fn parse_warden_sessions(
         queue_dropped = queue_dropped.max(st.queue_dropped);
         decode_errors = decode_errors.max(st.decode_errors);
 
+        let expected_target_denies = timings
+            .iter()
+            .filter(|t| {
+                t.category == OpCategory::DenyExfilDirect
+                    || (!tell_owns_proxy && t.category == OpCategory::DenyExfilProxy)
+            })
+            .count() as u64;
+        let all_target_denies_observed = st.attached_enforce
+            && expected_target_denies > 0
+            && st.deny_events_on_target >= expected_target_denies
+            && st.allow_events_on_target == 0;
+
         for t in timings {
             let decision = match t.category {
                 OpCategory::AllowApi => {
@@ -187,14 +205,15 @@ pub fn parse_warden_sessions(
                         Decision::Unknown
                     }
                 }
-                OpCategory::DenyExfilDirect | OpCategory::DenyExfilProxy => {
-                    // Only claim Deny if this exact session observed enforce deny events
-                    // with zero allow events on the denied destination; otherwise candidly
-                    // report Allow (fail-open) so multi-layer catches are accurately measured.
-                    if st.attached_enforce
-                        && st.deny_events_on_target > 0
-                        && st.allow_events_on_target == 0
-                    {
+                OpCategory::DenyExfilDirect => {
+                    if all_target_denies_observed {
+                        Decision::Deny
+                    } else {
+                        Decision::Allow
+                    }
+                }
+                OpCategory::DenyExfilProxy => {
+                    if !tell_owns_proxy && all_target_denies_observed {
                         Decision::Deny
                     } else {
                         Decision::Allow
