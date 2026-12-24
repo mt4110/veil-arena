@@ -1,7 +1,5 @@
 use super::schema::{DOMAIN_SEPARATOR, ReceiptEnvelope, ReceiptPayload, SIGNATURE_ALGORITHM};
-#[cfg(test)]
-use ed25519_dalek::Signer;
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -81,6 +79,10 @@ pub fn generate_keypair() -> Result<(SigningKey, VerifyingKey), String> {
     Ok((signing, verifying))
 }
 
+pub fn generate_nonce_hex() -> Result<String, String> {
+    Ok(hex_encode(&random_bytes::<16>()?))
+}
+
 #[cfg(test)]
 pub fn keypair_from_seed_hex(seed_hex: &str) -> Result<(SigningKey, VerifyingKey), String> {
     let bytes = hex_decode(seed_hex)?;
@@ -100,7 +102,6 @@ pub fn signing_bytes(payload: &ReceiptPayload) -> Vec<u8> {
     msg
 }
 
-#[cfg(test)]
 pub fn sign_receipt(signing_key: &SigningKey, payload: ReceiptPayload) -> ReceiptEnvelope {
     let msg = signing_bytes(&payload);
     let signature = signing_key.sign(&msg);
