@@ -46,7 +46,7 @@ profile {profile_name} flags=(enforce) {{\n\
 pub mod linux {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
 
     /// RAII guard that removes a loaded AppArmor profile on drop so failed runs
     /// never silently leave residual kernel state behind.
@@ -131,24 +131,6 @@ pub mod linux {
         let text = fs::read_to_string("/sys/kernel/security/apparmor/profiles")
             .map_err(|e| format!("read /sys/kernel/security/apparmor/profiles: {e}"))?;
         Ok(text.lines().map(ToOwned::to_owned).collect())
-    }
-
-    /// Sends a fault signal (`TERM`, `KILL`, `STOP`, `CONT`) to a monitored
-    /// child process (e.g., `veil-warden`) during S2 fault injection without unsafe code.
-    pub fn inject_signal(child: &Child, signal_name: &str) -> Result<(), String> {
-        let pid = child.id().to_string();
-        let status = Command::new("kill")
-            .args([format!("-{signal_name}"), pid.clone()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("kill -{signal_name} {pid} spawn failed: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("kill -{signal_name} {pid} exited with {status}"))
-        }
     }
 
     pub fn run_in_warden_slice(

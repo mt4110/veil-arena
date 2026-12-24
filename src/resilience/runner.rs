@@ -154,7 +154,18 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
         &forbidden_exec_bin,
         &opts.self_bin,
     );
-    write_new_file(&state_dir.join("keeper.profile"), &keeper_profile, 0o600)?;
+    let keeper_profile_path = state_dir.join("keeper.profile");
+    write_new_file(&keeper_profile_path, &keeper_profile, 0o600)?;
+
+    #[cfg(target_os = "linux")]
+    let keeper_guard = if opts.mode == LabMode::LinuxStack {
+        Some(super::linux_layers::linux::KeeperProfileGuard::load(
+            DEFAULT_KEEPER_PROFILE,
+            &keeper_profile_path,
+        )?)
+    } else {
+        None
+    };
 
     let started_at_ms = now_ms();
     let run_nonce = generate_nonce_hex()?;
@@ -231,11 +242,27 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             LabMode::LinuxStack => {
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = (DEFAULT_WARDEN_CGROUP, DEFAULT_WARDEN_SLICE);
-                    return Err(
-                        "linux-stack requires invoking inside the dedicated Linux VM with veil-warden and AppArmor active (E2 target)"
-                            .into(),
-                    );
+                    let profile_name = keeper_guard
+                        .as_ref()
+                        .ok_or("keeper profile guard missing")?
+                        .profile_name();
+                    let unit = format!("veil-arena-e1-{}-{iter}", &run_nonce[..8]);
+                    let mut aa_args = vec![
+                        "-p".into(),
+                        profile_name.to_owned(),
+                        "--".into(),
+                        opts.self_bin.display().to_string(),
+                    ];
+                    aa_args.extend(worker_args.iter().cloned());
+                    let code = super::linux_layers::linux::run_in_warden_slice(
+                        &unit,
+                        DEFAULT_WARDEN_SLICE,
+                        Path::new("aa-exec"),
+                        &aa_args,
+                    )?;
+                    if code != Some(0) {
+                        return Err(format!("linux-stack worker exited with {code:?}"));
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -257,6 +284,11 @@ pub fn execute_lab_run(opts: &LabRunOptions) -> Result<LabRunOutcome, String> {
             tell_operations.extend(ops);
         }
         all_timings.extend(iter_timings);
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(guard) = keeper_guard {
+        guard.unload()?;
     }
 
     let (ground_truth, allow_snap, deny_snap) = env.shutdown_and_collect(&all_timings);
