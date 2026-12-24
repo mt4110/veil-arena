@@ -16,6 +16,28 @@ fn automatic_diagnosis_preserves_workflow_and_owned_resources() {
     ));
     fs::create_dir_all(&root).unwrap();
 
+    // Inside root containers (e.g. nixos/nix CI), veil-arena-netns-workflow
+    // deliberately refuses root execution (exit 3) before touching outputs.
+    if unsafe { libc::geteuid() } == 0 {
+        let out = root.join("root-guard");
+        let status = Command::new(workflow_bin)
+            .args([
+                &fixtures.join("failed-vm.sh").display().to_string(),
+                "daily",
+                &out.display().to_string(),
+                "--diagnose",
+                "echo",
+                "diag-ran",
+            ])
+            .output()
+            .expect("run workflow as root");
+        assert_eq!(status.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&status.stderr).contains("run as an ordinary host user"));
+        assert!(!out.exists());
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
     // 1. Failed workflow retains original exit code (1) even when diagnostic helper runs.
     let out1 = root.join("failed-vm");
     let status1 = Command::new(workflow_bin)
@@ -24,7 +46,7 @@ fn automatic_diagnosis_preserves_workflow_and_owned_resources() {
             "daily",
             &out1.display().to_string(),
             "--diagnose",
-            "/bin/echo",
+            "echo",
             "diag-ran",
         ])
         .output()
@@ -46,7 +68,7 @@ fn automatic_diagnosis_preserves_workflow_and_owned_resources() {
             "daily",
             &out2.display().to_string(),
             "--diagnose",
-            "/usr/bin/false",
+            "false",
             "ignored",
         ])
         .output()
@@ -64,7 +86,7 @@ fn automatic_diagnosis_preserves_workflow_and_owned_resources() {
             "daily",
             &existing.display().to_string(),
             "--diagnose",
-            "/bin/echo",
+            "echo",
             "should-not-run",
         ])
         .output()
