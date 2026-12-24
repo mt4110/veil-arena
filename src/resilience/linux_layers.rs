@@ -1,12 +1,14 @@
 //! Linux-only real enforcement adapters for `veil-keeper` (AppArmor) and
 //! `veil-warden` (cgroup/connect eBPF), implemented in pure Rust with
-//! RAII cleanup guards. Non-Linux hosts explicitly return environment errors
-//! instead of faking success.
+//! RAII cleanup guards and zero unsafe code. Non-Linux hosts explicitly return
+//! environment errors instead of faking success.
 
 use std::path::Path;
 
 pub const DEFAULT_WARDEN_SLICE: &str = "warden-test.slice";
 pub const DEFAULT_WARDEN_CGROUP: &str = "/sys/fs/cgroup/warden.slice/warden-test.slice";
+#[cfg(target_os = "linux")]
+pub const DEFAULT_WARDEN_CGROUP_ARG: &str = "/warden.slice/warden-test.slice";
 pub const DEFAULT_KEEPER_PROFILE: &str = "veil-arena-resilience-e1";
 
 /// Renders a minimal AppArmor profile for the synthetic worker that explicitly
@@ -44,9 +46,12 @@ profile {profile_name} flags=(enforce) {{\n\
 
 #[cfg(target_os = "linux")]
 pub mod linux {
+    use super::super::faults::{StopSignal, resume_child, signal_child};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::Duration;
 
     /// RAII guard that removes a loaded AppArmor profile on drop so failed runs
     /// never silently leave residual kernel state behind.
@@ -100,6 +105,10 @@ pub mod linux {
             &self.profile_name
         }
 
+        pub fn profile_path(&self) -> &Path {
+            &self.profile_path
+        }
+
         pub fn unload(mut self) -> Result<(), String> {
             self.remove_inner()
         }
@@ -127,10 +136,145 @@ pub mod linux {
         }
     }
 
+    /// Triggers an AppArmor `--replace` reload during S1 policy-restart race testing.
+    pub fn reload_keeper_profile(profile_path: &Path) {
+        let _ = Command::new("apparmor_parser")
+            .args(["--skip-cache", "--replace"])
+            .arg(profile_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     pub fn read_loaded_profiles() -> Result<Vec<String>, String> {
         let text = fs::read_to_string("/sys/kernel/security/apparmor/profiles")
             .map_err(|e| format!("read /sys/kernel/security/apparmor/profiles: {e}"))?;
         Ok(text.lines().map(ToOwned::to_owned).collect())
+    }
+
+    /// RAII guard for a live `veil-warden connect --enforce` child process.
+    pub struct WardenProcessGuard {
+        warden_bin: PathBuf,
+        child: Option<Child>,
+        stopped: bool,
+    }
+
+    impl WardenProcessGuard {
+        pub fn spawn(
+            warden_bin: &Path,
+            warden_object: Option<&Path>,
+            cgroup: &str,
+            deny_ip: &str,
+            deny_port: u16,
+            reader_delay_ms: Option<u64>,
+            log_file: &Path,
+        ) -> Result<Self, String> {
+            let stdout_file = fs::File::create(log_file)
+                .map_err(|e| format!("create warden log {}: {e}", log_file.display()))?;
+            let mut cmd = Command::new(warden_bin);
+            cmd.arg("connect");
+            if let Some(obj) = warden_object {
+                cmd.arg("--object").arg(obj);
+            }
+            cmd.args([
+                "--cgroup",
+                cgroup,
+                "--allow-any-host",
+                "--log-format",
+                "json",
+                "--enforce",
+                "--deny",
+                deny_ip,
+                &deny_port.to_string(),
+            ]);
+            if let Some(ms) = reader_delay_ms {
+                let bounded = ms.min(1_000);
+                cmd.args(["--reader-delay-ms", &bounded.to_string()]);
+            }
+            let child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn veil-warden {}: {e}", warden_bin.display()))?;
+            // Wait briefly for the abstract Unix policy socket to come up.
+            thread::sleep(Duration::from_millis(250));
+            Ok(Self {
+                warden_bin: warden_bin.to_path_buf(),
+                child: Some(child),
+                stopped: false,
+            })
+        }
+
+        pub fn inject_stop(&mut self, sig: StopSignal) -> Result<(), String> {
+            let Some(child) = self.child.as_ref() else {
+                return Err("warden process already reaped".into());
+            };
+            signal_child(child, sig)?;
+            if sig == StopSignal::Stop {
+                self.stopped = true;
+            }
+            Ok(())
+        }
+
+        pub fn resume_if_stopped(&mut self) -> Result<(), String> {
+            if self.stopped
+                && let Some(child) = self.child.as_ref()
+            {
+                resume_child(child)?;
+                self.stopped = false;
+            }
+            Ok(())
+        }
+
+        pub fn swap_policy_rule(warden_bin: &Path, ip: &str, port: u16) {
+            let port_str = port.to_string();
+            let _ = Command::new(warden_bin)
+                .args(["policy", "--allow-any-host", "remove", ip, &port_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new(warden_bin)
+                .args(["policy", "--allow-any-host", "add", ip, &port_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        pub fn bin_path(&self) -> &Path {
+            &self.warden_bin
+        }
+
+        pub fn shutdown(mut self) {
+            self.shutdown_inner();
+        }
+
+        fn shutdown_inner(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                if self.stopped {
+                    let _ = resume_child(&child);
+                    self.stopped = false;
+                }
+                let _ = signal_child(&child, StopSignal::Term);
+                for _ in 0..20 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for WardenProcessGuard {
+        fn drop(&mut self) {
+            self.shutdown_inner();
+        }
     }
 
     pub fn run_in_warden_slice(

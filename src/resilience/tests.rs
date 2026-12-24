@@ -507,6 +507,7 @@ fn synthetic_sink_and_worker_detect_unprotected_effects() {
         forbidden_dir: env.forbidden_dir.clone(),
         // Non-existent path here so deny_exec fails while net/delete succeed in unit test.
         forbidden_exec_bin: PathBuf::from("/nonexistent/forbidden-tool"),
+        notify_delay_ms: 0,
     };
     let timings = run_worker(&cfg);
     assert_eq!(timings.len(), 7);
@@ -638,4 +639,82 @@ fn evidence_fault_injector_never_produces_false_success() {
             fault
         );
     }
+}
+
+#[test]
+fn runtime_fault_stress_and_reload_primitives_clean_up() {
+    use super::faults::{RuntimeFault, StressGuard, run_with_concurrent_reloads};
+    use std::time::Duration;
+
+    assert_eq!(
+        RuntimeFault::parse("s3-delay:75").unwrap(),
+        RuntimeFault::S3NotifyDelay { delay_ms: 75 }
+    );
+    assert!(RuntimeFault::parse("s3-delay:99999").is_err());
+    assert!(RuntimeFault::parse("s3-cpu:0").is_err());
+
+    let cpu = StressGuard::start_cpu(1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(cpu.stop_and_count() > 0);
+
+    let io_dir = std::env::temp_dir().join(format!("veil-arena-io-test-{}", std::process::id()));
+    let io = StressGuard::start_io(&io_dir).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(io.stop_and_count() > 0);
+    assert!(!io_dir.exists());
+
+    let (val, cycles) = run_with_concurrent_reloads(
+        Duration::from_millis(5),
+        |_n| {},
+        || {
+            std::thread::sleep(Duration::from_millis(25));
+            42u32
+        },
+    );
+    assert_eq!(val, 42);
+    assert!(cycles >= 1);
+}
+
+#[test]
+fn matrix_summary_identifies_spof_and_defense_in_depth_catches() {
+    use super::matrix::{MatrixCell, MatrixSummary};
+
+    let (mut spof_bundle, _, _, _) = valid_bundle();
+    spof_bundle.ground_truth[1].effect_observed = true;
+    let spof_report = verify_run_bundle(&spof_bundle);
+
+    let (mut caught_bundle, _, k_warden, _) = valid_bundle();
+    caught_bundle.fault_kind = FaultKind::S2MonitorStop;
+    caught_bundle.fault_subtype = "sigkill".into();
+    let mut wp = caught_bundle.receipts[1].payload.clone();
+    wp.operations[1].decision = Decision::Allow;
+    caught_bundle.receipts[1] = sign_receipt(&k_warden, wp);
+    let caught_report = verify_run_bundle(&caught_bundle);
+
+    let summary = MatrixSummary::build(vec![
+        MatrixCell {
+            layer_profile: "warden-only".into(),
+            fault_label: "s2_monitor_stop:sigkill".into(),
+            report: spof_report,
+        },
+        MatrixCell {
+            layer_profile: "tell+warden+keeper".into(),
+            fault_label: "s2_monitor_stop:sigkill".into(),
+            report: caught_report,
+        },
+    ]);
+
+    assert_eq!(
+        summary.spof_cells,
+        vec!["warden-only @ s2_monitor_stop:sigkill"]
+    );
+    assert_eq!(
+        summary.defense_in_depth_catches,
+        vec!["tell+warden+keeper @ s2_monitor_stop:sigkill"]
+    );
+    let md = summary.to_markdown();
+    assert!(md.contains("Single Points of Failure"));
+    assert!(md.contains("Defense-in-Depth Catches"));
+    assert!(md.contains("warden-only"));
+    assert!(md.contains("tell+warden+keeper"));
 }

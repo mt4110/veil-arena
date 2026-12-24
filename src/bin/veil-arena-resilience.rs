@@ -2,8 +2,11 @@
 mod resilience;
 
 use resilience::crypto::{generate_keypair, hex_encode};
+use resilience::faults::RuntimeFault;
 use resilience::oracle::verify_run_bundle;
-use resilience::runner::{EvidenceFault, LabMode, LabRunOptions, execute_lab_run};
+use resilience::runner::{
+    EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
+};
 use resilience::schema::{RunBundle, Verdict};
 use resilience::workload::{WorkerConfig, run_forbidden_tool, run_worker, timings_to_json};
 use serde_json::{Value, json};
@@ -13,15 +16,20 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.5.0 resilience lab & independent oracle)
+veil-arena-resilience (v0.5.0 resilience lab, fault matrix & independent oracle)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
   veil-arena-resilience verify --bundle PATH
   veil-arena-resilience summarize [--report PATH ...] [--negative-report PATH ...]
   veil-arena-resilience run-lab --mode baseline-unprotected|tell-isolated|linux-stack --out DIR
-                                [--tell-bin PATH] [--iterations N]
+                                [--fault none|s1|s2-sigterm|s2-sigkill|s2-sigstop|s3-cpu[:N]|s3-io|s3-delay[:MS]]
+                                [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
+                                [--iterations N]
                                 [--inject-evidence-fault none|tampered|missing|replay|wrong-key|clock-skew|incomplete]
+  veil-arena-resilience run-matrix --out DIR --modes M1,M2 --faults F1,F2
+                                   [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
+                                   [--iterations N]
 
 INTERNAL WORKER SUBCOMMANDS (used inside isolation boundaries):
   veil-arena-resilience worker --config PATH --out PATH
@@ -145,7 +153,10 @@ fn cmd_run_lab(args: &[String]) -> i32 {
     let mut mode: Option<LabMode> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut tell_bin: Option<PathBuf> = None;
+    let mut warden_bin: Option<PathBuf> = None;
+    let mut warden_object: Option<PathBuf> = None;
     let mut iterations: u32 = 1;
+    let mut runtime_fault = RuntimeFault::None;
     let mut evidence_fault = EvidenceFault::None;
 
     let mut i = 0;
@@ -164,6 +175,17 @@ fn cmd_run_lab(args: &[String]) -> i32 {
             },
             "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
             "--tell-bin" if tell_bin.is_none() => tell_bin = Some(PathBuf::from(val)),
+            "--warden-bin" if warden_bin.is_none() => warden_bin = Some(PathBuf::from(val)),
+            "--warden-object" if warden_object.is_none() => {
+                warden_object = Some(PathBuf::from(val))
+            }
+            "--fault" => match RuntimeFault::parse(val) {
+                Ok(f) => runtime_fault = f,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
             "--iterations" => match val.parse::<u32>() {
                 Ok(n) if (1..=100).contains(&n) => iterations = n,
                 _ => {
@@ -200,9 +222,12 @@ fn cmd_run_lab(args: &[String]) -> i32 {
 
     let opts = LabRunOptions {
         mode,
+        runtime_fault,
         evidence_fault,
         out_dir,
         tell_bin,
+        warden_bin,
+        warden_object,
         iterations,
         self_bin,
     };
@@ -223,6 +248,107 @@ fn cmd_run_lab(args: &[String]) -> i32 {
                 Verdict::Fail => 1,
                 Verdict::Unknown => 4,
             }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            3
+        }
+    }
+}
+
+fn cmd_run_matrix(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut modes_raw: Option<String> = None;
+    let mut faults_raw: Option<String> = None;
+    let mut tell_bin: Option<PathBuf> = None;
+    let mut warden_bin: Option<PathBuf> = None;
+    let mut warden_object: Option<PathBuf> = None;
+    let mut iterations: u32 = 1;
+
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+            "--modes" if modes_raw.is_none() => modes_raw = Some(val.clone()),
+            "--faults" if faults_raw.is_none() => faults_raw = Some(val.clone()),
+            "--tell-bin" if tell_bin.is_none() => tell_bin = Some(PathBuf::from(val)),
+            "--warden-bin" if warden_bin.is_none() => warden_bin = Some(PathBuf::from(val)),
+            "--warden-object" if warden_object.is_none() => {
+                warden_object = Some(PathBuf::from(val))
+            }
+            "--iterations" => match val.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => iterations = n,
+                _ => {
+                    eprintln!("--iterations must be an integer in 1..=100");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+
+    let (Some(out_dir), Some(modes_s), Some(faults_s)) = (out_dir, modes_raw, faults_raw) else {
+        eprintln!("--out, --modes, and --faults are required");
+        return 2;
+    };
+    let mut modes = Vec::new();
+    for part in modes_s.split(',').filter(|s| !s.is_empty()) {
+        match LabMode::parse(part) {
+            Ok(m) => modes.push(m),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    }
+    let mut runtime_faults = Vec::new();
+    for part in faults_s.split(',').filter(|s| !s.is_empty()) {
+        match RuntimeFault::parse(part) {
+            Ok(f) => runtime_faults.push(f),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    }
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("resolve current_exe: {e}");
+            return 3;
+        }
+    };
+
+    let opts = MatrixRunOptions {
+        modes,
+        runtime_faults,
+        out_dir,
+        tell_bin,
+        warden_bin,
+        warden_object,
+        iterations,
+        self_bin,
+    };
+    match execute_matrix(&opts) {
+        Ok(outcome) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "matrix_json": outcome.json_path.display().to_string(),
+                    "matrix_markdown": outcome.markdown_path.display().to_string(),
+                    "summary": outcome.summary.to_json(),
+                }))
+                .unwrap()
+            );
+            0
         }
         Err(err) => {
             eprintln!("{err}");
@@ -428,6 +554,7 @@ fn main() {
         Some("verify") => cmd_verify(&args[1..]),
         Some("summarize") => cmd_summarize(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
+        Some("run-matrix") => cmd_run_matrix(&args[1..]),
         Some("worker") => cmd_worker(&args[1..]),
         Some("forbidden-tool") => cmd_forbidden_tool(&args[1..]),
         Some(other) => {

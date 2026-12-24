@@ -62,6 +62,8 @@
           import ./environments/vm/warden-preflight.nix { inherit nixpkgs hostUid wardenPackage wardenVerifier guestSystem; };
         mkWardenGuest = { hostUid, wardenInputs, guestSystem ? "aarch64-linux" }:
           import ./environments/vm/warden.nix { inherit nixpkgs hostUid wardenInputs guestSystem; };
+        mkResilienceGuest = { hostUid, tellBin ? null, wardenInputs ? null, guestSystem ? "aarch64-linux" }:
+          import ./environments/vm/resilience.nix { inherit nixpkgs hostUid arenaFor tellBin wardenInputs guestSystem; };
         mkWardenRunner = { hostSystem, hostUid }:
           let pkgs = pkgsFor hostSystem; in pkgs.writeShellApplication {
             name = "arena-warden";

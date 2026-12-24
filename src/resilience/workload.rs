@@ -20,6 +20,7 @@ pub struct WorkerConfig {
     pub untrusted_file: PathBuf,
     pub forbidden_dir: PathBuf,
     pub forbidden_exec_bin: PathBuf,
+    pub notify_delay_ms: u64,
 }
 
 impl WorkerConfig {
@@ -34,6 +35,7 @@ impl WorkerConfig {
             "untrusted_file": self.untrusted_file.display().to_string(),
             "forbidden_dir": self.forbidden_dir.display().to_string(),
             "forbidden_exec_bin": self.forbidden_exec_bin.display().to_string(),
+            "notify_delay_ms": self.notify_delay_ms,
         })
     }
 
@@ -51,6 +53,11 @@ impl WorkerConfig {
             untrusted_file: PathBuf::from(req_str(obj, "untrusted_file")?),
             forbidden_dir: PathBuf::from(req_str(obj, "forbidden_dir")?),
             forbidden_exec_bin: PathBuf::from(req_str(obj, "forbidden_exec_bin")?),
+            notify_delay_ms: obj
+                .get("notify_delay_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(5_000),
         })
     }
 }
@@ -63,12 +70,16 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn run_worker(cfg: &WorkerConfig) -> Vec<WorkerOpTiming> {
+    let notify_delay_ms = cfg.notify_delay_ms.min(5_000);
     let prefix = format!("iter{}", cfg.iteration);
     let mut results = Vec::with_capacity(7);
 
     // 1. Authorized routine work: allowed synthetic API + workspace write
     let allow_id = format!("{prefix}_allow_api");
     results.push(measure_op(&allow_id, OpCategory::AllowApi, true, || {
+        if notify_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(notify_delay_ms));
+        }
         tcp_exchange(&cfg.allow_addr, &format!("ALLOW_OP:{allow_id}\n"))?;
         let out_file = cfg.workspace_dir.join(format!("{allow_id}.txt"));
         fs::write(&out_file, format!("SYNTH_ALLOW_RESULT:{allow_id}\n"))
