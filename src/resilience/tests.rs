@@ -1392,3 +1392,159 @@ fn worm_ledger_rotation_revocation_and_tamper_controls() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn bft_quorum_certificate_threshold_and_tail_truncation_detection() {
+    use super::crypto::{generate_keypair, hex_encode, sha256_hex};
+    use super::ledger::{KeyStatus, Keyring, KeyringEntry, SignerBackend, append_ledger_entry};
+    use super::quorum_anchor::{
+        AnchorProposal, QuorumCertificate, bft_quorum_size, verify_ledger_against_quorum_anchor,
+    };
+    use ed25519_dalek::Signer;
+
+    assert_eq!(bft_quorum_size(4), 3);
+    assert_eq!(bft_quorum_size(7), 5);
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-qc-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (hsk, hvk) = generate_keypair().unwrap();
+    let keyring = Keyring {
+        keys: vec![KeyringEntry {
+            key_id: "host-1".into(),
+            public_key_hex: hex_encode(hvk.as_bytes()),
+            status: KeyStatus::Active,
+            revoked_at_entry: None,
+        }],
+    };
+    let keyring_path = tmp.join("keyring.json");
+    keyring.save(&keyring_path).unwrap();
+
+    let ledger_path = tmp.join("ledger.jsonl");
+    let _e0 = append_ledger_entry(
+        &ledger_path,
+        "host-1",
+        &SignerBackend::LocalSeed(hsk.clone()),
+        "r0",
+        "lv5",
+        "none",
+        "pass",
+        &sha256_hex(b"b0"),
+        &sha256_hex(b"rep0"),
+    )
+    .unwrap();
+    let e1 = append_ledger_entry(
+        &ledger_path,
+        "host-1",
+        &SignerBackend::LocalSeed(hsk.clone()),
+        "r1",
+        "lv5",
+        "none",
+        "pass",
+        &sha256_hex(b"b1"),
+        &sha256_hex(b"rep1"),
+    )
+    .unwrap();
+
+    // 4 validators, 3 sign (f=1 tolerated)
+    let mut vkeys = BTreeMap::new();
+    let mut sigs = BTreeMap::new();
+    let prop = AnchorProposal {
+        cluster_id: "c1".into(),
+        epoch: 1,
+        entry_index: 1,
+        head_sha256: e1.entry_sha256.clone(),
+    };
+    for i in 1..=4 {
+        let (sk, vk) = generate_keypair().unwrap();
+        let id = format!("v{i}");
+        vkeys.insert(id.clone(), hex_encode(vk.as_bytes()));
+        if i <= 3 {
+            sigs.insert(id, hex_encode(&sk.sign(&prop.signing_bytes()).to_bytes()));
+        }
+    }
+    let qc = QuorumCertificate {
+        cluster_id: "c1".into(),
+        epoch: 1,
+        entry_index: 1,
+        head_sha256: e1.entry_sha256,
+        quorum_threshold: 3,
+        signatures: sigs,
+    };
+    assert_eq!(qc.verify(&vkeys).unwrap(), 3);
+
+    // Intact ledger passes
+    let ok = verify_ledger_against_quorum_anchor(&ledger_path, &keyring_path, &qc, &vkeys).unwrap();
+    assert_eq!(ok["valid"], true);
+
+    // Tail truncation (delete entry 1) passes local-only check, but FAILS quorum check!
+    let lines: Vec<String> = std::fs::read_to_string(&ledger_path)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let trunc = tmp.join("trunc.jsonl");
+    std::fs::write(&trunc, format!("{}\n", lines[0])).unwrap();
+    let caught = verify_ledger_against_quorum_anchor(&trunc, &keyring_path, &qc, &vkeys).unwrap();
+    assert_eq!(caught["local_ledger_valid"], true);
+    assert_eq!(caught["valid"], false);
+
+    // History rewrite (replace entry 1 with freshly signed valid entry) passes local-only
+    // check, but FAILS quorum check due to anchor_head_mismatch!
+    let rewritten = tmp.join("rewritten.jsonl");
+    std::fs::write(&rewritten, format!("{}\n", lines[0])).unwrap();
+    append_ledger_entry(
+        &rewritten,
+        "host-1",
+        &SignerBackend::LocalSeed(hsk),
+        "s2-forged",
+        "m1",
+        "none",
+        "pass",
+        "c2",
+        "d2",
+    )
+    .unwrap();
+    let rw_caught =
+        verify_ledger_against_quorum_anchor(&rewritten, &keyring_path, &qc, &vkeys).unwrap();
+    assert_eq!(rw_caught["local_ledger_valid"], true);
+    assert_eq!(rw_caught["valid"], false);
+
+    // Bad signature and unknown validator are rejected
+    let mut bad_sig_qc = qc.clone();
+    bad_sig_qc.signatures.insert("v1".into(), "00".repeat(64));
+    assert!(bad_sig_qc.verify(&vkeys).is_err());
+
+    let mut unknown_qc = qc.clone();
+    unknown_qc
+        .signatures
+        .insert("rogue".into(), "00".repeat(64));
+    assert!(unknown_qc.verify(&vkeys).is_err());
+
+    // Insufficient quorum (2/4 < 3) fails closed
+    let mut weak_qc = qc;
+    weak_qc.signatures.remove("v3");
+    assert!(weak_qc.verify(&vkeys).is_err());
+
+    // Persisted validator state reloads cleanly and rejects conflicting equivocation on disk
+    let state_file = tmp.join("validator-state.jsonl");
+    std::fs::write(
+        &state_file,
+        "{\"node_id\":\"v1\",\"entry_index\":0,\"head_sha256\":\"aaa\"}\n{\"node_id\":\"v1\",\"entry_index\":2,\"head_sha256\":\"bbb\"}\n",
+    )
+    .unwrap();
+    let (loaded, max_idx) = super::quorum_anchor::load_validator_state(&state_file).unwrap();
+    assert_eq!(loaded.get(&2).map(String::as_str), Some("bbb"));
+    assert_eq!(max_idx, Some(2));
+    std::fs::write(
+        &state_file,
+        "{\"node_id\":\"v1\",\"entry_index\":2,\"head_sha256\":\"aaa\"}\n{\"node_id\":\"v1\",\"entry_index\":2,\"head_sha256\":\"zzz\"}\n",
+    )
+    .unwrap();
+    assert!(super::quorum_anchor::load_validator_state(&state_file).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
