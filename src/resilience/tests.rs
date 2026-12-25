@@ -1846,13 +1846,40 @@ apparmor="DENIED" name="/tmp/after/Makefile"
         self_bin: PathBuf::from("/nonexistent"),
     };
 
-    // 1. Clean corpus must pass 8/8 with 0 discrepancies
+    // 1. Clean corpus must pass 8/8 with 0 discrepancies and full manifest coverage
     let ok = execute_lv6_suite(&base_opts).unwrap();
     assert_eq!(ok["all_passed"], true);
     assert_eq!(ok["scenarios_passed"], 8);
     assert_eq!(ok["total_discrepancies"], 0);
     assert_eq!(ok["host_before_after_diff_zero"], true);
     assert_eq!(ok["python_hygiene"]["python_files_found"], 0);
+    let manifest_obj = ok["evidence_sha256_manifest"].as_object().unwrap();
+    for key in [
+        "m1_run_full_log",
+        "m1_bsisa_hp_json",
+        "m1_bsisa_pinode1_json",
+        "m1_hp_before_status",
+        "m1_hp_after_status",
+        "m1_pinode1_before_status",
+        "m1_pinode1_after_status",
+        "m1_pi5_arm64_log",
+        "m1_phase4c_clock_safety",
+        "m1_phase5_minority",
+        "m1_phase6_replay_rejection",
+        "m1_phase6_tampered_rejection",
+        "m2_kind_mazu_log",
+        "m2_kvm_tlslatch_log",
+        "m2_kvm_tlslatch_ekm_log",
+        "m2_udp_ebpf_log",
+        "m3_primary_json",
+        "m3_apparmor_log",
+        "m3_warden_dns_log",
+    ] {
+        assert!(
+            manifest_obj.contains_key(key),
+            "manifest missing consumed evidence key: {key}"
+        );
+    }
     assert!(base_opts.out_dir.join("lv6-summary.json").is_file());
     assert!(base_opts.out_dir.join("lv6-audit-report.md").is_file());
 
@@ -1884,7 +1911,7 @@ apparmor="DENIED" name="/tmp/after/Makefile"
     assert_eq!(res_diff["host_before_after_diff_zero"], false);
     std::fs::write(&aa_log, aa_text).unwrap();
 
-    // 4. Negative control: Python file in scanned repo must fail zero-Python gate
+    // 4. Negative control: Python source AND __pycache__/*.pyc must fail zero-Python gate
     std::fs::write(clean_repo.join("src/helper.py"), "print('nope')\n").unwrap();
     let mut opts_py = base_opts.clone();
     opts_py.out_dir = tmp.join("out-py");
@@ -1892,6 +1919,16 @@ apparmor="DENIED" name="/tmp/after/Makefile"
     assert_eq!(res_py["all_passed"], false);
     assert_eq!(res_py["python_hygiene"]["python_files_found"], 1);
     let _ = std::fs::remove_file(clean_repo.join("src/helper.py"));
+
+    let pycache = clean_repo.join("src/__pycache__");
+    std::fs::create_dir_all(&pycache).unwrap();
+    std::fs::write(pycache.join("helper.cpython-313.pyc"), b"pyc").unwrap();
+    let mut opts_pyc = base_opts.clone();
+    opts_pyc.out_dir = tmp.join("out-pyc");
+    let res_pyc = execute_lv6_suite(&opts_pyc).unwrap();
+    assert_eq!(res_pyc["all_passed"], false);
+    assert_eq!(res_pyc["python_hygiene"]["python_files_found"], 1);
+    let _ = std::fs::remove_dir_all(&pycache);
 
     // 5. Negative control: C-02 server oracle byte conservation mismatch must fail
     std::fs::write(
@@ -1909,17 +1946,35 @@ apparmor="DENIED" name="/tmp/after/Makefile"
     std::fs::write(&kind_log, kind_text).unwrap();
 
     // 6. Negative control: C-08 us-vs-ms rounding mismatch must fail
-    let mut bad_m3 = m3_val;
+    let mut bad_m3 = m3_val.clone();
     bad_m3["c08_perf_fp_and_anti_esr"]["resident_http_e2e_p50_ms"] = serde_json::json!(0.208);
     std::fs::write(
         &m3_json_path,
         serde_json::to_string_pretty(&bad_m3).unwrap(),
     )
     .unwrap();
-    let mut opts_c08 = base_opts;
+    let mut opts_c08 = base_opts.clone();
     opts_c08.out_dir = tmp.join("out-c08");
     let res_c08 = execute_lv6_suite(&opts_c08).unwrap();
     assert_eq!(res_c08["all_passed"], false);
+
+    // 7. Negative control: C-08 profile with malicious_n == 0 must NOT pass as 100% TPR
+    let mut zero_mal = m3_val;
+    zero_mal["c08_perf_fp_and_anti_esr"]["gateway_strict_profile"]["malicious_n"] =
+        serde_json::json!(0);
+    zero_mal["c08_perf_fp_and_anti_esr"]["gateway_strict_profile"]["true_positives"] =
+        serde_json::json!(0);
+    zero_mal["c08_perf_fp_and_anti_esr"]["gateway_strict_profile"]["tpr_pct"] =
+        serde_json::json!(100.0);
+    std::fs::write(
+        &m3_json_path,
+        serde_json::to_string_pretty(&zero_mal).unwrap(),
+    )
+    .unwrap();
+    let mut opts_zero_mal = base_opts;
+    opts_zero_mal.out_dir = tmp.join("out-zero-mal");
+    let res_zero_mal = execute_lv6_suite(&opts_zero_mal).unwrap();
+    assert_eq!(res_zero_mal["all_passed"], false);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -1523,6 +1523,21 @@ fn verify_fp_profile(disc: &mut Vec<String>, label: &str, prof: &Value) -> (u64,
             1e-6,
         );
     }
+    check_true(
+        disc,
+        &format!("{label}.malicious_n"),
+        mal_n > 0,
+        "malicious_n must be > 0",
+    );
+    if mal_n > 0 {
+        check_f64_near(
+            disc,
+            &format!("{label}.tpr_rate_arithmetic"),
+            tpr_pct,
+            (tps as f64 / mal_n as f64) * 100.0,
+            1e-6,
+        );
+    }
     check_eq(disc, &format!("{label}.true_positives"), tps, mal_n);
     check_f64_near(disc, &format!("{label}.tpr_pct"), tpr_pct, 100.0, 1e-6);
 
@@ -1726,7 +1741,7 @@ fn walk_no_python(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
         let name_s = name.to_string_lossy();
         if matches!(
             name_s.as_ref(),
-            ".git" | "target" | "artifacts" | "node_modules" | "__pycache__"
+            ".git" | "target" | "artifacts" | "node_modules"
         ) {
             continue;
         }
@@ -1903,9 +1918,9 @@ pub fn execute_lv6_suite(opts: &Lv6SuiteOptions) -> Result<Value, String> {
     let host_before_after_diff_zero =
         m1_cleanup_ok && m2_ebpf_detached && m3_ebpf_detached && aa_diff_zero;
 
-    // Input SHA-256 manifest
+    // Input SHA-256 manifest covering every consumed primary, comparison, and live evidence file
     let mut manifest = BTreeMap::new();
-    let evidence_files: Vec<(&str, PathBuf)> = vec![
+    let mut evidence_files: Vec<(&str, PathBuf)> = vec![
         ("m1_run_full_log", opts.m1_dir.join("run_m1_4host_full.log")),
         (
             "m1_bsisa_hp_json",
@@ -1915,7 +1930,39 @@ pub fn execute_lv6_suite(opts: &Lv6SuiteOptions) -> Result<Value, String> {
             "m1_bsisa_pinode1_json",
             opts.m1_dir.join("phase2_bsisa_mac_to_pinode1.json"),
         ),
+        (
+            "m1_hp_before_status",
+            opts.m1_dir.join("phase2_hp_before.txt"),
+        ),
+        (
+            "m1_hp_after_status",
+            opts.m1_dir.join("phase2_hp_after.txt"),
+        ),
+        (
+            "m1_pinode1_before_status",
+            opts.m1_dir.join("phase2_pinode1_before.txt"),
+        ),
+        (
+            "m1_pinode1_after_status",
+            opts.m1_dir.join("phase2_pinode1_after.txt"),
+        ),
         ("m1_pi5_arm64_log", opts.m1_dir.join("pi5_arm64_bsisa.txt")),
+        (
+            "m1_phase4c_clock_safety",
+            opts.m1_dir.join("phase4c_clock_safety_hp.txt"),
+        ),
+        (
+            "m1_phase5_minority",
+            opts.m1_dir.join("phase5_minority_hp.txt"),
+        ),
+        (
+            "m1_phase6_replay_rejection",
+            opts.m1_dir.join("phase6_replay_rejection.txt"),
+        ),
+        (
+            "m1_phase6_tampered_rejection",
+            opts.m1_dir.join("phase6_tampered_rejection.txt"),
+        ),
         ("m2_kind_mazu_log", opts.m2_kind_log.clone()),
         ("m2_kvm_tlslatch_log", opts.m2_kvm_log.clone()),
         ("m2_kvm_tlslatch_ekm_log", opts.m2_kvm_ekm_log.clone()),
@@ -1924,6 +1971,14 @@ pub fn execute_lv6_suite(opts: &Lv6SuiteOptions) -> Result<Value, String> {
         ("m3_apparmor_log", opts.m3_apparmor_log.clone()),
         ("m3_warden_dns_log", opts.m3_warden_dns_log.clone()),
     ];
+    if let Some(cmp_path) = &opts.m3_json_compare {
+        evidence_files.push(("m3_compare_json", cmp_path.clone()));
+    }
+    if opts.m3_json.is_some()
+        && let Some(live_path) = &live_m3_json_path
+    {
+        evidence_files.push(("m3_live_validation_json", live_path.clone()));
+    }
     for (k, p) in evidence_files {
         manifest.insert(k.to_owned(), sha256_file(&p)?);
     }
