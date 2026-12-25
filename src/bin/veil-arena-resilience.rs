@@ -5,6 +5,7 @@ use resilience::crypto::{generate_keypair, hex_decode, hex_encode, sha256_hex};
 use resilience::faults::RuntimeFault;
 use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
 use resilience::lv5_suite::{Lv5SuiteOptions, execute_lv5_suite, run_workspace_poison_worker};
+use resilience::lv6_suite::{Lv6SuiteOptions, execute_lv6_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
@@ -24,7 +25,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.7.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5 full-Veil suite)
+veil-arena-resilience (v0.7.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5 & Lv 6 suites)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
@@ -37,6 +38,12 @@ USAGE:
   veil-arena-resilience ledger-demo --out DIR
   veil-arena-resilience quorum-demo --out DIR
   veil-arena-resilience lv5-suite --out DIR --veil-bin PATH --decoy-bin PATH --lure-bin PATH [--iterations N]
+  veil-arena-resilience lv6-suite --out DIR --m1-dir PATH --m2-kind-log PATH --m2-kvm-log PATH
+                                  --m2-kvm-ekm-log PATH --m2-udp-ebpf-log PATH
+                                  --m3-apparmor-log PATH --m3-warden-dns-log PATH
+                                  [--m3-json PATH] [--m3-json-compare PATH]
+                                  [--veil-proxy-bin PATH] [--http-n N]
+                                  [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                              [--iterations N] [--s2-stops K]
@@ -1239,6 +1246,148 @@ fn cmd_lv5_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv6_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut m1_dir: Option<PathBuf> = None;
+    let mut m2_kind_log: Option<PathBuf> = None;
+    let mut m2_kvm_log: Option<PathBuf> = None;
+    let mut m2_kvm_ekm_log: Option<PathBuf> = None;
+    let mut m2_udp_ebpf_log: Option<PathBuf> = None;
+    let mut m3_json: Option<PathBuf> = None;
+    let mut m3_json_compare: Option<PathBuf> = None;
+    let mut m3_apparmor_log: Option<PathBuf> = None;
+    let mut m3_warden_dns_log: Option<PathBuf> = None;
+    let mut veil_proxy_bin: Option<PathBuf> = None;
+    let mut http_n: usize = 200;
+    let mut check_no_python_dirs: Vec<PathBuf> = Vec::new();
+    let mut skip_bft_anchor = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skip-bft-anchor" => {
+                skip_bft_anchor = true;
+                i += 1;
+                continue;
+            }
+            opt => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {opt}");
+                    return 2;
+                };
+                match opt {
+                    "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+                    "--m1-dir" if m1_dir.is_none() => m1_dir = Some(PathBuf::from(val)),
+                    "--m2-kind-log" if m2_kind_log.is_none() => {
+                        m2_kind_log = Some(PathBuf::from(val))
+                    }
+                    "--m2-kvm-log" if m2_kvm_log.is_none() => m2_kvm_log = Some(PathBuf::from(val)),
+                    "--m2-kvm-ekm-log" if m2_kvm_ekm_log.is_none() => {
+                        m2_kvm_ekm_log = Some(PathBuf::from(val))
+                    }
+                    "--m2-udp-ebpf-log" if m2_udp_ebpf_log.is_none() => {
+                        m2_udp_ebpf_log = Some(PathBuf::from(val))
+                    }
+                    "--m3-json" if m3_json.is_none() => m3_json = Some(PathBuf::from(val)),
+                    "--m3-json-compare" if m3_json_compare.is_none() => {
+                        m3_json_compare = Some(PathBuf::from(val))
+                    }
+                    "--m3-apparmor-log" if m3_apparmor_log.is_none() => {
+                        m3_apparmor_log = Some(PathBuf::from(val))
+                    }
+                    "--m3-warden-dns-log" if m3_warden_dns_log.is_none() => {
+                        m3_warden_dns_log = Some(PathBuf::from(val))
+                    }
+                    "--veil-proxy-bin" if veil_proxy_bin.is_none() => {
+                        veil_proxy_bin = Some(PathBuf::from(val))
+                    }
+                    "--http-n" => match val.parse::<usize>() {
+                        Ok(n) if (100..=10_000).contains(&n) => http_n = n,
+                        _ => {
+                            eprintln!("--http-n must be in 100..=10000");
+                            return 2;
+                        }
+                    },
+                    "--check-no-python-dir" => check_no_python_dirs.push(PathBuf::from(val)),
+                    other => {
+                        eprintln!("unknown or duplicate option: {other}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let (
+        Some(out_dir),
+        Some(m1_dir),
+        Some(m2_kind_log),
+        Some(m2_kvm_log),
+        Some(m2_kvm_ekm_log),
+        Some(m2_udp_ebpf_log),
+        Some(m3_apparmor_log),
+        Some(m3_warden_dns_log),
+    ) = (
+        out_dir,
+        m1_dir,
+        m2_kind_log,
+        m2_kvm_log,
+        m2_kvm_ekm_log,
+        m2_udp_ebpf_log,
+        m3_apparmor_log,
+        m3_warden_dns_log,
+    )
+    else {
+        eprintln!(
+            "--out, --m1-dir, --m2-kind-log, --m2-kvm-log, --m2-kvm-ekm-log, --m2-udp-ebpf-log, --m3-apparmor-log, and --m3-warden-dns-log are required"
+        );
+        return 2;
+    };
+    if m3_json.is_none() && veil_proxy_bin.is_none() {
+        eprintln!("either --m3-json or --veil-proxy-bin is required");
+        return 2;
+    }
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv6SuiteOptions {
+        out_dir,
+        m1_dir,
+        m2_kind_log,
+        m2_kvm_log,
+        m2_kvm_ekm_log,
+        m2_udp_ebpf_log,
+        m3_json,
+        m3_json_compare,
+        m3_apparmor_log,
+        m3_warden_dns_log,
+        veil_proxy_bin,
+        http_n,
+        check_no_python_dirs,
+        skip_bft_anchor,
+        self_bin,
+    };
+    match execute_lv6_suite(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv6-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -1257,6 +1406,7 @@ fn main() {
         Some("quorum-demo") => cmd_quorum_demo(&args[1..]),
         Some("lv5-ws-worker") => cmd_lv5_ws_worker(&args[1..]),
         Some("lv5-suite") => cmd_lv5_suite(&args[1..]),
+        Some("lv6-suite") => cmd_lv6_suite(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),

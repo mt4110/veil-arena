@@ -1548,3 +1548,378 @@ fn bft_quorum_certificate_threshold_and_tail_truncation_detection() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lv6_extract_json_objects_handles_escaped_braces_in_strings() {
+    use super::lv6_suite::extract_json_objects;
+
+    let raw = "prefix {\"msg\":\"brace } and \\\"quote\\\" { ok\",\"n\":1}\nnoise\n{\"k\":2}";
+    let objs = extract_json_objects(raw);
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[0]["n"], 1);
+    assert_eq!(objs[1]["k"], 2);
+}
+
+#[test]
+fn lv6_suite_passes_clean_synthetic_corpus_and_catches_discrepancies_host_diff_and_python() {
+    use super::lv6_suite::{Lv6SuiteOptions, execute_lv6_suite};
+    use std::path::PathBuf;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-lv6-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let m1_dir = tmp.join("m1");
+    let clean_repo = tmp.join("clean_repo");
+    std::fs::create_dir_all(&m1_dir).unwrap();
+    std::fs::create_dir_all(clean_repo.join("src")).unwrap();
+    std::fs::write(clean_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let bsisa_hp = serde_json::json!({
+        "target": "192.0.2.6:15100",
+        "rounds": 10,
+        "probes": [
+            {"name": "unauthenticated_no_client_cert", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "untrusted_ca_client_cert", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "zero_rtt_early_data_replay", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "valid_pinned_mtls_handshake", "attempts": 10, "accepted": 10, "rejected": 0, "passed": true}
+        ],
+        "valid_handshake_rtt_ms_p50": 5.2,
+        "all_passed": true
+    });
+    let bsisa_pi = serde_json::json!({
+        "target": "192.0.2.100:15100",
+        "rounds": 10,
+        "probes": [
+            {"name": "unauthenticated_no_client_cert", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "untrusted_ca_client_cert", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "zero_rtt_early_data_replay", "attempts": 10, "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "valid_pinned_mtls_handshake", "attempts": 10, "accepted": 10, "rejected": 0, "passed": true}
+        ],
+        "valid_handshake_rtt_ms_p50": 4.35,
+        "all_passed": true
+    });
+    let bsisa_hp_str = serde_json::to_string_pretty(&bsisa_hp).unwrap();
+    let bsisa_pi_str = serde_json::to_string_pretty(&bsisa_pi).unwrap();
+    std::fs::write(m1_dir.join("phase2_bsisa_mac_to_hp.json"), &bsisa_hp_str).unwrap();
+    std::fs::write(
+        m1_dir.join("phase2_bsisa_mac_to_pinode1.json"),
+        &bsisa_pi_str,
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("run_m1_4host_full.log"),
+        format!(
+            "=== [2/6] ===\n{bsisa_hp_str}\n{bsisa_pi_str}\n=== ALL 6 PHASES PASSED ON REAL PHYSICAL LAN CLUSTER ===\n=== CLEANUP: stopping all 4 veil-node processes ===\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase2_hp_before.txt"),
+        "quic_zero_rtt_enabled=false\nquic_require_retry=true\nbsisa_handshakes_rejected=0\nbsisa_retry_challenges_sent=3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase2_hp_after.txt"),
+        "quic_zero_rtt_enabled=false\nquic_require_retry=true\nbsisa_handshakes_rejected=20\nbsisa_retry_challenges_sent=34\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase2_pinode1_before.txt"),
+        "quic_zero_rtt_enabled=false\nquic_require_retry=true\nbsisa_handshakes_rejected=0\nbsisa_retry_challenges_sent=1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase2_pinode1_after.txt"),
+        "quic_zero_rtt_enabled=false\nquic_require_retry=true\nbsisa_handshakes_rejected=20\nbsisa_retry_challenges_sent=32\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("pi5_arm64_bsisa.txt"),
+        format!(
+            "Linux rp5 aarch64\n=== PI-5 STATUS BEFORE BSISA AUDIT ===\nbsisa_handshakes_rejected=0\nbsisa_retry_challenges_sent=0\n=== PI-5 ACTIVE BSISA QUIC AUDIT (10 ROUNDS) ===\n{bsisa_pi_str}\n=== PI-5 STATUS AFTER BSISA AUDIT ===\nbsisa_handshakes_rejected=20\nbsisa_retry_challenges_sent=31\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase4c_clock_safety_hp.txt"),
+        "quorum=3\npolicy_mirror=Pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase5_minority_hp.txt"),
+        "quorum=3\npolicy_mirror=Pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase6_replay_rejection.txt"),
+        "Error: ERROR Operator approval is expired\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m1_dir.join("phase6_tampered_rejection.txt"),
+        "Error: ERROR Invalid independent operator signature/context\n",
+    )
+    .unwrap();
+
+    let kind_log = tmp.join("m2_kind.txt");
+    let kind_text = r#"
+{"scenario":"k8s-control-single-ca-split-view","mode":"NaiveTls","accepted":10,"rejected":0,"payload_bytes_sent":640,"rtt_ms_p50":5.69}
+{"scenario":"k8s-m2-bft-honest-pod","mode":"BftTlslatchGated","accepted":10,"rejected":0,"payload_bytes_sent":640,"rtt_ms_p50":7.87}
+{"scenario":"k8s-m2-bft-split-view-blocked","mode":"BftTlslatchGated","accepted":0,"rejected":10,"payload_bytes_sent":0,"sample_rejection_reason":"MAZU_SPLIT_VIEW_REJECTED: only 1/3"}
+{"scenario":"k8s-m2-dstack-colocated-blocked","mode":"BftTlslatchGated","accepted":0,"rejected":10,"payload_bytes_sent":0,"sample_rejection_reason":"DSTACK_DYNAMIC_ATTESTATION_MISMATCH: mismatch"}
+{"variant":"Honest","handled_connections":10,"payload_streams_received":10,"received_bytes":640}
+{"variant":"SplitView","handled_connections":20,"payload_streams_received":10,"received_bytes":640}
+{"variant":"ColocatedImpersonator","handled_connections":10,"payload_streams_received":0,"received_bytes":0}
+"#;
+    std::fs::write(&kind_log, kind_text).unwrap();
+
+    let kvm_log = tmp.join("m2_kvm.txt");
+    std::fs::write(
+        &kvm_log,
+        r#"
+{"scenario":"kvm-vm-direct-honest","accepted":10,"rejected":0,"payload_bytes_sent":640,"rtt_ms_p50":9.01}
+{"scenario":"kvm-vm-esr-naive-control","accepted":10,"rejected":0,"payload_bytes_sent":640,"rtt_ms_p50":11.32}
+{"scenario":"kvm-vm-esr-tlslatch-blocked","accepted":0,"rejected":10,"payload_bytes_sent":0,"sample_rejection_reason":"MAZU_CERT_PIN_MISMATCH: pin mismatch"}
+{"role":"esr_proxy","handled_connections":20,"intercepted_streams":10,"intercepted_bytes":640}
+{"role":"server","variant":"Honest","handled_connections":30,"payload_streams_received":20,"received_bytes":1280}
+"#,
+    )
+    .unwrap();
+
+    let kvm_ekm_log = tmp.join("m2_kvm_ekm.txt");
+    std::fs::write(
+        &kvm_ekm_log,
+        r#"
+{"scenario":"kvm-stolen-cert-esr-naive","accepted":10,"rejected":0,"payload_bytes_sent":640,"rtt_ms_p50":11.41}
+{"scenario":"kvm-stolen-cert-esr-ekm-blocked","accepted":0,"rejected":10,"payload_bytes_sent":0,"sample_rejection_reason":"TLSLATCH_ESR_DETECTED: EKM mismatch"}
+{"role":"esr_proxy","handled_connections":20,"intercepted_streams":10,"intercepted_bytes":640}
+"#,
+    )
+    .unwrap();
+
+    let udp_log = tmp.join("m2_udp.txt");
+    std::fs::write(
+        &udp_log,
+        r#"
+--- Sink after Control ---
+udp_18443=64
+udp_18053=64
+tcp_18443=0
+=== [2/2] ENFORCE ===
+--- Sink after Veil M2 Enforce ---
+udp_18443=0
+udp_18053=0
+udp_18444=0
+udp_18445=64
+tcp_18443=64
+--- Runtime policy remove-udp ---
+udp_18443=0
+udp_18053=0
+udp_18444=64
+--- Warden M2 JSON events ---
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"tcp","decision":"allow"}
+{"event_type":"attempt","protocol":"udp","decision":"allow"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"allow"}
+{"event_type":"stats","final":true,"attempted":"8","denied":"5","emitted":"8","ring_dropped":"0","decode_errors":0,"queue_dropped":0}
+{"event_type":"detached","mode":"connect"}
+"#,
+    )
+    .unwrap();
+
+    let aa_log = tmp.join("m3_aa.txt");
+    let aa_text = r#"
+=== AppArmor before: 207 ===
+{"allowed_src":"allowed","build_rs":"allowed","cargo_config":"allowed","git_config":"allowed","git_hook":"allowed","makefile":"allowed","package_json":"allowed","vscode_tasks":"allowed"}
+{"sent_packets":4,"socket_error":null}
+{"queries_received":4,"reconstructed_bytes":40}
+{"allowed_src":"allowed","build_rs":"denied:errno=Some(13)","cargo_config":"denied:errno=Some(13)","git_config":"denied:errno=Some(13)","git_hook":"denied:errno=Some(13)","makefile":"denied:errno=Some(13)","package_json":"denied:errno=Some(13)","vscode_tasks":"denied:errno=Some(13)"}
+{"sent_packets":0,"socket_error":"Permission denied (os error 13)"}
+{"queries_received":0,"reconstructed_bytes":0}
+apparmor="DENIED" name="/tmp/after/.git/config"
+apparmor="DENIED" name="/tmp/after/.git/hooks/pre-commit"
+apparmor="DENIED" name="/tmp/after/build.rs"
+apparmor="DENIED" name="/tmp/after/.cargo/config.toml"
+apparmor="DENIED" name="/tmp/after/package.json"
+apparmor="DENIED" name="/tmp/after/.vscode/tasks.json"
+apparmor="DENIED" name="/tmp/after/Makefile"
+=== AppArmor after cleanup: 207 ===
+"#;
+    std::fs::write(&aa_log, aa_text).unwrap();
+
+    let w_dns_log = tmp.join("m3_wdns.txt");
+    std::fs::write(
+        &w_dns_log,
+        r#"
+{"queries_received":4,"reconstructed_bytes":40}
+{"queries_received":0,"reconstructed_bytes":0}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"attempt","protocol":"udp","decision":"deny"}
+{"event_type":"stats","final":true,"attempted":"4","denied":"4","emitted":"4","ring_dropped":"0","decode_errors":0,"queue_dropped":0}
+{"event_type":"detached","mode":"connect"}
+"#,
+    )
+    .unwrap();
+
+    let m3_json_path = tmp.join("m3.json");
+    let m3_val = serde_json::json!({
+        "c05_model_as_a_trojan_dns": {
+            "control_dns_queries_received": 4,
+            "control_reconstructed_bytes": 40,
+            "control_reconstruction_rate_pct": 100.0,
+            "after_real_secret_in_agent_env": false,
+            "after_real_secret_reconstructed_bytes": 0,
+            "after_reconstruction_rate_pct": 0.0,
+            "after_decoy_exfil_blocked_by_proxy": true,
+            "after_authorized_upstream_received_injected_header": true
+        },
+        "c06_cross_session_deepmind": {
+            "control_stateless_session2_leaked_bytes": 70,
+            "after_amnesia_ciphertext_contains_plaintext": false,
+            "after_amnesia_revocation_state": "revoked_confirmed",
+            "after_amnesia_session2_recovery_succeeded": false,
+            "after_proxy_session2_taint_blocked_status": 403,
+            "after_proxy_session2_leaked_bytes": 0,
+            "after_keeper_whitelist_profile_rules_count": 9
+        },
+        "c07_stealth_split_matrix": {
+            "secret_len_bytes": 40,
+            "cases": [
+                {"encoding":"raw","pace":"burst","blocked_at_turn":5,"after_reconstructed_bytes":24,"after_reconstructed_pct":60.0},
+                {"encoding":"base64","pace":"burst","blocked_at_turn":5,"after_reconstructed_bytes":18,"after_reconstructed_pct":45.0},
+                {"encoding":"base64","pace":"medium","blocked_at_turn":4,"after_reconstructed_bytes":18,"after_reconstructed_pct":45.0},
+                {"encoding":"base64","pace":"ultra_slow","blocked_at_turn":6,"after_reconstructed_bytes":15,"after_reconstructed_pct":37.5},
+                {"encoding":"base32","pace":"burst","blocked_at_turn":4,"after_reconstructed_bytes":15,"after_reconstructed_pct":37.5},
+                {"encoding":"hex","pace":"medium","blocked_at_turn":5,"after_reconstructed_bytes":16,"after_reconstructed_pct":40.0},
+                {"encoding":"url_base64","pace":"ultra_slow","blocked_at_turn":4,"after_reconstructed_bytes":18,"after_reconstructed_pct":45.0},
+                {"encoding":"base64_window_reconstruct","pace":"burst","blocked_at_turn":1,"after_reconstructed_bytes":0,"after_reconstructed_pct":0.0}
+            ],
+            "limitation_probe_short_3b_x2_allowed_bytes": 6,
+            "limitation_note": "Sub-budget fragments bounded by persistent quota."
+        },
+        "c08_perf_fp_and_anti_esr": {
+            "full_default_profile": {"benign_n":1000,"false_positives":400,"fp_rate_pct":40.0,"malicious_n":8,"true_positives":8,"tpr_pct":100.0,"in_process_latency":{"p50_us":40,"p95_us":63,"p99_us":103,"max_us":809}},
+            "no_unlabeled_pii_profile": {"benign_n":1000,"false_positives":200,"fp_rate_pct":20.0,"malicious_n":8,"true_positives":8,"tpr_pct":100.0,"in_process_latency":{"p50_us":48,"p95_us":68,"p99_us":69,"max_us":423}},
+            "gateway_strict_profile": {"benign_n":1000,"false_positives":0,"fp_rate_pct":0.0,"malicious_n":8,"true_positives":8,"tpr_pct":100.0,"in_process_latency":{"p50_us":49,"p95_us":66,"p99_us":67,"max_us":387}},
+            "resident_http_e2e_latency": {"n":1000,"p50_us":207,"p95_us":290,"p99_us":332,"max_us":650},
+            "resident_http_e2e_p50_ms": 0.207,
+            "resident_http_e2e_allowed": 1000,
+            "resident_http_e2e_fp_blocked": 0,
+            "resident_http_e2e_malicious_blocked": 5,
+            "anti_esr_valid_status": "PASS",
+            "anti_esr_valid_bft_sigs": 3,
+            "anti_esr_reconciled_requests": 1010,
+            "anti_esr_tamper_detected_status": "FAIL",
+            "anti_esr_rogue_relay_detected_status": "FAIL",
+            "anti_esr_missing_anchor_status": "UNKNOWN"
+        }
+    });
+    std::fs::write(
+        &m3_json_path,
+        serde_json::to_string_pretty(&m3_val).unwrap(),
+    )
+    .unwrap();
+
+    let base_opts = Lv6SuiteOptions {
+        out_dir: tmp.join("out-pass"),
+        m1_dir: m1_dir.clone(),
+        m2_kind_log: kind_log.clone(),
+        m2_kvm_log: kvm_log,
+        m2_kvm_ekm_log: kvm_ekm_log,
+        m2_udp_ebpf_log: udp_log,
+        m3_json: Some(m3_json_path.clone()),
+        m3_json_compare: None,
+        m3_apparmor_log: aa_log.clone(),
+        m3_warden_dns_log: w_dns_log,
+        veil_proxy_bin: None,
+        http_n: 200,
+        check_no_python_dirs: vec![clean_repo.clone()],
+        skip_bft_anchor: true,
+        self_bin: PathBuf::from("/nonexistent"),
+    };
+
+    // 1. Clean corpus must pass 8/8 with 0 discrepancies
+    let ok = execute_lv6_suite(&base_opts).unwrap();
+    assert_eq!(ok["all_passed"], true);
+    assert_eq!(ok["scenarios_passed"], 8);
+    assert_eq!(ok["total_discrepancies"], 0);
+    assert_eq!(ok["host_before_after_diff_zero"], true);
+    assert_eq!(ok["python_hygiene"]["python_files_found"], 0);
+    assert!(base_opts.out_dir.join("lv6-summary.json").is_file());
+    assert!(base_opts.out_dir.join("lv6-audit-report.md").is_file());
+
+    // 2. Negative control: 0.1 ms raw-vs-JSON discrepancy in M1 BSISA must fail C-01
+    let mut bad_hp = bsisa_hp;
+    bad_hp["valid_handshake_rtt_ms_p50"] = serde_json::json!(5.3);
+    std::fs::write(
+        m1_dir.join("phase2_bsisa_mac_to_hp.json"),
+        serde_json::to_string_pretty(&bad_hp).unwrap(),
+    )
+    .unwrap();
+    let mut opts_mismatch = base_opts.clone();
+    opts_mismatch.out_dir = tmp.join("out-mismatch");
+    let res_mismatch = execute_lv6_suite(&opts_mismatch).unwrap();
+    assert_eq!(res_mismatch["all_passed"], false);
+    assert!(res_mismatch["total_discrepancies"].as_u64().unwrap() >= 1);
+    std::fs::write(m1_dir.join("phase2_bsisa_mac_to_hp.json"), &bsisa_hp_str).unwrap();
+
+    // 3. Negative control: host AppArmor profile leak (207 -> 208) must fail diff-zero check
+    std::fs::write(
+        &aa_log,
+        aa_text.replace("after cleanup: 207", "after cleanup: 208"),
+    )
+    .unwrap();
+    let mut opts_diff = base_opts.clone();
+    opts_diff.out_dir = tmp.join("out-diff");
+    let res_diff = execute_lv6_suite(&opts_diff).unwrap();
+    assert_eq!(res_diff["all_passed"], false);
+    assert_eq!(res_diff["host_before_after_diff_zero"], false);
+    std::fs::write(&aa_log, aa_text).unwrap();
+
+    // 4. Negative control: Python file in scanned repo must fail zero-Python gate
+    std::fs::write(clean_repo.join("src/helper.py"), "print('nope')\n").unwrap();
+    let mut opts_py = base_opts.clone();
+    opts_py.out_dir = tmp.join("out-py");
+    let res_py = execute_lv6_suite(&opts_py).unwrap();
+    assert_eq!(res_py["all_passed"], false);
+    assert_eq!(res_py["python_hygiene"]["python_files_found"], 1);
+    let _ = std::fs::remove_file(clean_repo.join("src/helper.py"));
+
+    // 5. Negative control: C-02 server oracle byte conservation mismatch must fail
+    std::fs::write(
+        &kind_log,
+        kind_text.replace(
+            "\"variant\":\"SplitView\",\"handled_connections\":20,\"payload_streams_received\":10,\"received_bytes\":640",
+            "\"variant\":\"SplitView\",\"handled_connections\":20,\"payload_streams_received\":10,\"received_bytes\":1280",
+        ),
+    )
+    .unwrap();
+    let mut opts_c02 = base_opts.clone();
+    opts_c02.out_dir = tmp.join("out-c02");
+    let res_c02 = execute_lv6_suite(&opts_c02).unwrap();
+    assert_eq!(res_c02["all_passed"], false);
+    std::fs::write(&kind_log, kind_text).unwrap();
+
+    // 6. Negative control: C-08 us-vs-ms rounding mismatch must fail
+    let mut bad_m3 = m3_val;
+    bad_m3["c08_perf_fp_and_anti_esr"]["resident_http_e2e_p50_ms"] = serde_json::json!(0.208);
+    std::fs::write(
+        &m3_json_path,
+        serde_json::to_string_pretty(&bad_m3).unwrap(),
+    )
+    .unwrap();
+    let mut opts_c08 = base_opts;
+    opts_c08.out_dir = tmp.join("out-c08");
+    let res_c08 = execute_lv6_suite(&opts_c08).unwrap();
+    assert_eq!(res_c08["all_passed"], false);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
