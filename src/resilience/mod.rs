@@ -6,6 +6,7 @@ pub mod ledger;
 pub mod linux_layers;
 pub mod lv5_suite;
 pub mod lv6_suite;
+pub mod lv7_suite;
 pub mod matrix;
 pub mod oracle;
 pub mod oversight;

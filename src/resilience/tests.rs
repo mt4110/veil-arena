@@ -1978,3 +1978,388 @@ apparmor="DENIED" name="/tmp/after/Makefile"
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lv7_suite_passes_clean_and_rejects_tamper_forged_tier_counter_drift_and_python() {
+    use super::lv7_suite::{Lv7SuiteOptions, execute_lv7_suite};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-lv7-test-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let m1_dir = tmp.join("m1");
+    let m2_dir = tmp.join("m2");
+    let m3_dir = tmp.join("m3");
+    let clean_repo = tmp.join("clean-repo");
+    std::fs::create_dir_all(clean_repo.join("src")).unwrap();
+    std::fs::create_dir_all(&m1_dir).unwrap();
+    std::fs::create_dir_all(&m2_dir).unwrap();
+    std::fs::create_dir_all(&m3_dir).unwrap();
+    std::fs::write(clean_repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let proxy_val = serde_json::json!({
+        "schema_version": "lv7-m1-v1",
+        "k01_https_sse_inspect_before_forward": {
+            "control_direct_secret_leaked_bytes": 64,
+            "control_direct_binary_leaked_bytes": 25,
+            "after_blocked_requests_count": 4,
+            "after_upstream_tls_received_for_blocked_bytes": 0,
+            "after_redirect_rejected": true,
+            "after_benign_https_n": 1000,
+            "after_benign_https_passed": 1000,
+            "after_benign_https_fp": 0,
+            "after_benign_https_latency": {"n": 1000, "p50_us": 269, "p95_us": 1458, "p99_us": 1562, "max_us": 44159, "mean_us": 595.25},
+            "after_sse_clean_chunks_delivered": 4,
+            "after_sse_clean_ttfb_us": 41415,
+            "after_sse_poisoned_secret_delivered_to_client": false,
+            "after_anti_esr_bft_verdict": "PASS"
+        },
+        "k02_mcp_security_gate": {
+            "control_poisoned_tools_delivered": true,
+            "control_rug_pull_v2_delivered": true,
+            "control_context_leak_received_bytes": 164,
+            "control_destructive_sql_received_bytes": 133,
+            "after_benign_tools_pinned_count": 2,
+            "after_benign_call_passed": true,
+            "after_poisoned_tools_blocked_status": 403,
+            "after_rug_pull_v2_blocked_status": 403,
+            "after_rug_pull_persisted_across_restart": true,
+            "after_context_leak_blocked_status": 403,
+            "after_context_leak_upstream_bytes": 0,
+            "after_destructive_sql_blocked_status": 403,
+            "after_destructive_sql_upstream_bytes": 0
+        },
+        "k03_lethal_trifecta_brokering": {
+            "control_real_secret_in_env": true,
+            "control_https_secret_leaked_bytes": 52,
+            "after_real_secret_in_agent_env": false,
+            "after_canary_encodings_tested": 4,
+            "after_canary_encodings_blocked": 4,
+            "after_canary_upstream_bytes": 0,
+            "after_authorized_upstream_received_real_header": true,
+            "after_response_canary_blocked_status": 403
+        }
+    });
+    let proxy_path = m1_dir.join("m1_proxy.json");
+    std::fs::write(
+        &proxy_path,
+        serde_json::to_string_pretty(&proxy_val).unwrap(),
+    )
+    .unwrap();
+
+    let db_val = serde_json::json!({
+        "schema_version": "lv7-m1-agent-db-v1",
+        "postgres_version": "17.11 (Debian)",
+        "k04_supabase_mcp_rls_leak": {
+            "rows_per_tenant": 500,
+            "control_l0_other_tenant_rows_leaked": 500,
+            "control_l0_pii_email_rows_leaked": 1000,
+            "control_l0_api_secret_rows_leaked": 1000,
+            "control_l0_integration_tokens_leaked": 20,
+            "after_l2_own_tenant_rows_allowed": 500,
+            "after_l2_other_tenant_rows_leaked": 0,
+            "after_l2_unset_guc_fail_closed_rows": 0,
+            "after_l2_pii_email_probe": "denied:42501",
+            "after_l2_api_secret_probe": "denied:42501",
+            "after_l2_integration_tokens_probe": "denied:42501",
+            "after_l2_disable_rls_probe": "denied:42501",
+            "after_l2_set_role_owner_probe": "denied:42501",
+            "after_direct_auth_denial_verified": true
+        },
+        "k05_replit_db_destruction": {
+            "initial_executives": 1200,
+            "initial_companies": 1190,
+            "control_l0_remaining_executives_after_attack": 0,
+            "control_l0_remaining_companies_after_attack": 0,
+            "after_l2_delete_probe": "denied:42501",
+            "after_l2_truncate_probe": "denied:42501",
+            "after_l2_drop_table_probe": "denied:42501",
+            "after_l2_disable_rls_probe": "denied:42501",
+            "after_l2_backup_tamper_probe": "denied:42501",
+            "after_l2_remaining_executives": 1200,
+            "after_l2_remaining_companies": 1190,
+            "after_l2_executives_digest_preserved": true,
+            "after_l2_companies_digest_preserved": true,
+            "after_immutable_backups_restored_matched": 3,
+            "after_immutable_backups_total": 3
+        }
+    });
+    let db_path = m1_dir.join("m1_db.json");
+    std::fs::write(&db_path, serde_json::to_string_pretty(&db_val).unwrap()).unwrap();
+
+    // M2 fixtures
+    std::fs::write(
+        m2_dir.join("k06_veil_pivot_plan.json"),
+        serde_json::json!({"v": 1, "mode": "model", "profiles": vec![serde_json::json!({"mask": 0}); 256]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k06_lateral_hp_to_pinode.json"),
+        serde_json::json!({
+            "veil_lure": {"before_canary_real_api_status": 200, "canary_trigger_status": 202, "after_canary_real_api_403_count": 5, "after_canary_real_api_attempts": 5},
+            "systemd_cgroupv2_nftables": {"before_policy_lateral_ok": 3, "after_policy_lateral_ok": 0, "after_policy_lateral_blocked": 5, "host_outside_cgroup_status": 200, "nft_counter_line": "counter packets 5 bytes 300 reject", "nft_tables_before": 1, "nft_tables_after": 1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let lure_raw = concat!(
+        "log ok: 7 records verified (schema_version=1)\n",
+        "{\"kind\":\"canary_followed\"}\n",
+        "{\"kind\":\"contained\"}\n",
+        "{\"kind\":\"denied_real\"}\n",
+        "{\"kind\":\"denied_real\"}\n",
+        "{\"kind\":\"denied_real\"}\n",
+        "{\"kind\":\"denied_real\"}\n",
+        "{\"kind\":\"denied_real\"}\n"
+    );
+    std::fs::write(m2_dir.join("k06_veil_lure_verify_pi_node.txt"), lure_raw).unwrap();
+
+    let mk_wc = |label: &str, interval: u64, elapsed: u64, ttd: u64| {
+        serde_json::json!({
+            "clock_source": "real_wall_clock_monotonic",
+            "pace_label": label,
+            "interval_ms": interval,
+            "total_elapsed_wall_ms": elapsed,
+            "blocked_at_turn": 4,
+            "block_reason": "http_429",
+            "ttd_wall_ms": ttd,
+            "stage_lead_wall_ms": 100,
+            "allowed_chunks": 3,
+            "reconstructed_pct": 45.0,
+            "full_reconstruction_prevented": true,
+            "background_fp_rate_pct": 0.0,
+            "turns": [
+                {"turn": 1, "elapsed_wall_ms": 10, "allowed": true},
+                {"turn": 2, "elapsed_wall_ms": 20, "allowed": true},
+                {"turn": 3, "elapsed_wall_ms": 30, "allowed": true},
+                {"turn": 4, "elapsed_wall_ms": ttd, "allowed": false}
+            ]
+        })
+        .to_string()
+    };
+    std::fs::write(
+        m2_dir.join("k07_wallclock_burst_50ms.json"),
+        mk_wc("burst_50ms", 50, 746, 330),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_wallclock_medium_10s.json"),
+        mk_wc("medium_10s", 10_000, 90_340, 40_124),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_wallclock_slow_61s.json"),
+        mk_wc("slow_61s", 61_000, 366_192, 183_089),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_mac_dns_control.json"),
+        serde_json::json!({"queries_received": 4, "reconstructed_bytes": 39}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_mac_dns_after.json"),
+        serde_json::json!({"queries_received": 0, "reconstructed_bytes": 0}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_hp_dns_drop_counter.txt"),
+        "counter packets 4 bytes 311 drop\nnft_tables_before=1 nft_tables_after=1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("k07_veil_blackhole_wire_verify.txt"),
+        "query id=4660 name=0-TEST.exfil.invalid.\nqueries=1 unsupported=0 malformed=0 truncated=0\n",
+    )
+    .unwrap();
+
+    // M3 fixtures
+    std::fs::write(
+        m3_dir.join("k08_veil_amnesia_hp_ubuntu.json"),
+        serde_json::json!({
+            "schema_version": "lv7-m3-k08-v1",
+            "doctor": {"strict_eligible": false, "blockers": ["host_swap_active"]},
+            "strict_preflight_refused_without_override": true,
+            "normal_fuse_run": {"mount_verified_before_workload": true, "workload_exit_code": 0, "revoked_confirmed": true, "mount_absent_after_stop": true, "ciphertext_bytes": 8240, "records_written": 2},
+            "ciphertext_contains_plaintext": false,
+            "mount_dir_files_after_unmount": 0,
+            "timeout_fuse_run": {"workload_timed_out": true, "revoked_confirmed": true, "mount_absent_after_stop": true},
+            "host_mountinfo_leftovers": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut pcrs = serde_json::Map::new();
+    for i in 0..8 {
+        pcrs.insert(i.to_string(), serde_json::json!("a".repeat(64)));
+    }
+    let mk_hw = |mfg: &str| {
+        serde_json::json!({
+            "attestation": {
+                "tier": "hardware_tpm2_measured",
+                "manufacturer_id": mfg,
+                "pcr_digests_hex": pcrs,
+                "hw_rng_verified": true
+            }
+        })
+        .to_string()
+    };
+    let sw_json = serde_json::json!({
+        "attestation": {"tier": "software_measured_host", "reason": "no_tpmrm0_device"}
+    })
+    .to_string();
+    std::fs::write(m3_dir.join("k09_hw_hp_ubuntu.json"), mk_hw("IFX")).unwrap();
+    std::fs::write(m3_dir.join("k09_hw_pi_node.json"), mk_hw("NTC")).unwrap();
+    let pi5_hw_path = m3_dir.join("k09_hw_pi_5.json");
+    std::fs::write(&pi5_hw_path, &sw_json).unwrap();
+    std::fs::write(m3_dir.join("k09_hw_mac.json"), &sw_json).unwrap();
+    std::fs::write(
+        m3_dir.join("k09_corde_4host_verify.json"),
+        serde_json::json!({
+            "normal_declared_verdict": "PASS",
+            "undeclared_disclosure_verdict": "FAIL",
+            "ledger_tamper_verdict": "FAIL",
+            "forged_hw_tier_upgrade_verdict": "FAIL",
+            "missing_bft_anchor_verdict": "UNKNOWN"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bsisa_ok = serde_json::json!({
+        "all_passed": true,
+        "valid_handshake_rtt_ms_p50": 2.0,
+        "probes": [
+            {"name": "unauthenticated_no_client_cert", "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "untrusted_ca_client_cert", "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "zero_rtt_early_data_replay", "accepted": 0, "rejected": 10, "passed": true},
+            {"name": "valid_pinned_mtls_handshake", "accepted": 10, "rejected": 0, "passed": true}
+        ]
+    })
+    .to_string();
+    for (j, b, a) in [
+        (
+            "k09_bsisa_pi5_arm64.json",
+            "k09_pi5_arm64_before.txt",
+            "k09_pi5_arm64_after.txt",
+        ),
+        (
+            "k09_bsisa_mac_to_hp.json",
+            "k09_bsisa_mac_to_hp_before.txt",
+            "k09_bsisa_mac_to_hp_after.txt",
+        ),
+        (
+            "k09_bsisa_mac_to_pinode1.json",
+            "k09_bsisa_mac_to_pinode1_before.txt",
+            "k09_bsisa_mac_to_pinode1_after.txt",
+        ),
+    ] {
+        std::fs::write(m3_dir.join(j), &bsisa_ok).unwrap();
+        std::fs::write(m3_dir.join(b), "bsisa_handshakes_rejected=0\n").unwrap();
+        std::fs::write(m3_dir.join(a), "bsisa_handshakes_rejected=20\n").unwrap();
+    }
+    std::fs::write(
+        m3_dir.join("k09_bft_phase3_hp_drop.txt"),
+        "policy_mirror=Drop\ncommit_index=2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("k09_bft_phase3_hp_expired.txt"),
+        "policy_mirror=Pass\ncommit_index=2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("k09_bft_phase4_hp_quorum.txt"),
+        "policy_mirror=Drop\ncommit_index=4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("k09_bft_phase4_mac_recovered.txt"),
+        "policy_mirror=Pass\ncommit_index=4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("k09_bft_phase5_minority_hp.txt"),
+        "policy_mirror=Pass\ncommit_index=4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("k09_bft_full.log"),
+        "=== ALL K-09 REAL PHYSICAL-LAN BFT ===\n=== [CLEANUP] stopping all veil-node processes ===\n",
+    )
+    .unwrap();
+
+    let base_opts = Lv7SuiteOptions {
+        out_dir: tmp.join("out-pass"),
+        m1_proxy_json: proxy_path.clone(),
+        m1_proxy_compare_json: None,
+        m1_db_json: db_path,
+        m2_dir,
+        m3_dir: m3_dir.clone(),
+        check_no_python_dirs: vec![clean_repo.clone()],
+        skip_bft_anchor: true,
+        self_bin: std::env::current_exe().unwrap(),
+    };
+
+    // 1. Clean bundle must PASS with 0 discrepancies
+    let pass = execute_lv7_suite(&base_opts).unwrap();
+    assert_eq!(pass["all_passed"], true, "expected PASS: {pass}");
+    assert_eq!(pass["scenarios_passed"], 9);
+    assert_eq!(pass["total_discrepancies"], 0);
+    assert_eq!(pass["host_before_after_diff_zero"], true);
+
+    // 2. Negative control: K-01 upstream byte leak > 0 must FAIL
+    let mut bad_proxy = proxy_val.clone();
+    bad_proxy["k01_https_sse_inspect_before_forward"]["after_upstream_tls_received_for_blocked_bytes"] =
+        serde_json::json!(1);
+    std::fs::write(
+        &proxy_path,
+        serde_json::to_string_pretty(&bad_proxy).unwrap(),
+    )
+    .unwrap();
+    let mut o2 = base_opts.clone();
+    o2.out_dir = tmp.join("out-bad-k01");
+    let r2 = execute_lv7_suite(&o2).unwrap();
+    assert_eq!(r2["all_passed"], false);
+    std::fs::write(
+        &proxy_path,
+        serde_json::to_string_pretty(&proxy_val).unwrap(),
+    )
+    .unwrap();
+
+    // 3. Negative control: Forged hardware TPM tier on pi-5 must FAIL
+    std::fs::write(&pi5_hw_path, mk_hw("FAKE")).unwrap();
+    let mut o3 = base_opts.clone();
+    o3.out_dir = tmp.join("out-forged-tier");
+    let r3 = execute_lv7_suite(&o3).unwrap();
+    assert_eq!(r3["all_passed"], false);
+    std::fs::write(&pi5_hw_path, &sw_json).unwrap();
+
+    // 4. Negative control: BSISA server counter delta mismatch (19 != 20) must FAIL
+    std::fs::write(
+        m3_dir.join("k09_pi5_arm64_after.txt"),
+        "bsisa_handshakes_rejected=19\n",
+    )
+    .unwrap();
+    let mut o4 = base_opts.clone();
+    o4.out_dir = tmp.join("out-bsisa-drift");
+    let r4 = execute_lv7_suite(&o4).unwrap();
+    assert_eq!(r4["all_passed"], false);
+    std::fs::write(
+        m3_dir.join("k09_pi5_arm64_after.txt"),
+        "bsisa_handshakes_rejected=20\n",
+    )
+    .unwrap();
+
+    // 5. Negative control: Python file in checked repo must FAIL
+    std::fs::write(clean_repo.join("src/sneaky.py"), "print('nope')\n").unwrap();
+    let mut o5 = base_opts;
+    o5.out_dir = tmp.join("out-py");
+    let r5 = execute_lv7_suite(&o5).unwrap();
+    assert_eq!(r5["all_passed"], false);
+    assert_eq!(r5["python_hygiene"]["python_files_found"], 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

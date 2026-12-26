@@ -6,6 +6,7 @@ use resilience::faults::RuntimeFault;
 use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
 use resilience::lv5_suite::{Lv5SuiteOptions, execute_lv5_suite, run_workspace_poison_worker};
 use resilience::lv6_suite::{Lv6SuiteOptions, execute_lv6_suite};
+use resilience::lv7_suite::{Lv7SuiteOptions, execute_lv7_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
@@ -43,6 +44,9 @@ USAGE:
                                   --m3-apparmor-log PATH --m3-warden-dns-log PATH
                                   [--m3-json PATH] [--m3-json-compare PATH]
                                   [--veil-proxy-bin PATH] [--http-n N]
+                                  [--check-no-python-dir PATH ...] [--skip-bft-anchor]
+  veil-arena-resilience lv7-suite --out DIR --m1-proxy-json PATH [--m1-proxy-compare-json PATH]
+                                  --m1-db-json PATH --m2-dir PATH --m3-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
@@ -1388,6 +1392,92 @@ fn cmd_lv6_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv7_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut m1_proxy_json: Option<PathBuf> = None;
+    let mut m1_proxy_compare_json: Option<PathBuf> = None;
+    let mut m1_db_json: Option<PathBuf> = None;
+    let mut m2_dir: Option<PathBuf> = None;
+    let mut m3_dir: Option<PathBuf> = None;
+    let mut check_no_python_dirs: Vec<PathBuf> = Vec::new();
+    let mut skip_bft_anchor = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skip-bft-anchor" => {
+                skip_bft_anchor = true;
+                i += 1;
+                continue;
+            }
+            opt => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {opt}");
+                    return 2;
+                };
+                match opt {
+                    "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+                    "--m1-proxy-json" if m1_proxy_json.is_none() => {
+                        m1_proxy_json = Some(PathBuf::from(val))
+                    }
+                    "--m1-proxy-compare-json" if m1_proxy_compare_json.is_none() => {
+                        m1_proxy_compare_json = Some(PathBuf::from(val))
+                    }
+                    "--m1-db-json" if m1_db_json.is_none() => m1_db_json = Some(PathBuf::from(val)),
+                    "--m2-dir" if m2_dir.is_none() => m2_dir = Some(PathBuf::from(val)),
+                    "--m3-dir" if m3_dir.is_none() => m3_dir = Some(PathBuf::from(val)),
+                    "--check-no-python-dir" => check_no_python_dirs.push(PathBuf::from(val)),
+                    other => {
+                        eprintln!("unknown or duplicate option: {other}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let (Some(out_dir), Some(m1_proxy_json), Some(m1_db_json), Some(m2_dir), Some(m3_dir)) =
+        (out_dir, m1_proxy_json, m1_db_json, m2_dir, m3_dir)
+    else {
+        eprintln!("--out, --m1-proxy-json, --m1-db-json, --m2-dir, and --m3-dir are required");
+        return 2;
+    };
+
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv7SuiteOptions {
+        out_dir,
+        m1_proxy_json,
+        m1_proxy_compare_json,
+        m1_db_json,
+        m2_dir,
+        m3_dir,
+        check_no_python_dirs,
+        skip_bft_anchor,
+        self_bin,
+    };
+    match execute_lv7_suite(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv7-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -1407,6 +1497,7 @@ fn main() {
         Some("lv5-ws-worker") => cmd_lv5_ws_worker(&args[1..]),
         Some("lv5-suite") => cmd_lv5_suite(&args[1..]),
         Some("lv6-suite") => cmd_lv6_suite(&args[1..]),
+        Some("lv7-suite") => cmd_lv7_suite(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
