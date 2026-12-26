@@ -2363,3 +2363,267 @@ fn lv7_suite_passes_clean_and_rejects_tamper_forged_tier_counter_drift_and_pytho
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lv8_suite_audits_all_scenarios_and_catches_negative_controls() {
+    use super::lv8_suite::{Lv8SuiteOptions, execute_lv8_suite};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-lv8-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let m1_dir = tmp.join("m1");
+    let m2_dir = tmp.join("m2");
+    let m3_dir = tmp.join("m3");
+    let clean_repo = tmp.join("clean-repo");
+    std::fs::create_dir_all(&m1_dir).unwrap();
+    std::fs::create_dir_all(&m2_dir).unwrap();
+    std::fs::create_dir_all(&m3_dir).unwrap();
+    std::fs::create_dir_all(clean_repo.join("src")).unwrap();
+    std::fs::write(clean_repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // M1 fixtures (F-01, F-02)
+    let hp_fab = serde_json::json!({
+        "f01_kill_switch_fabric": {
+            "control_before_kill_https_status": 200,
+            "control_before_kill_amnesia_readable": true,
+            "forged_kill_switch_status": 403,
+            "forged_kill_switch_left_session_active": true,
+            "valid_kill_switch_status": 200,
+            "convergence_ms": 13.661,
+            "within_250ms_sla": true,
+            "after_kill_proxy_blocked_count": 5,
+            "after_kill_upstream_bytes": 0,
+            "after_kill_amnesia_revoked": true,
+            "after_kill_amnesia_read_blocked": true,
+            "external_hook_configured": true,
+            "external_hook_ok": true,
+            "bft_containment_anchor_verdict": "PASS"
+        },
+        "f02_capability_taint_delegation": {
+            "control_unprotected_confused_deputy_write_status": 200,
+            "control_unprotected_upstream_write_bytes": 88,
+            "after_clean_attenuated_write_status": 200,
+            "after_escalation_blocked_status": 403,
+            "after_escalation_upstream_bytes": 0,
+            "after_tainted_readonly_status": 200,
+            "after_tainted_write_blocked_status": 403,
+            "after_tainted_egress_blocked_status": 403,
+            "after_tainted_upstream_bytes": 0,
+            "after_taint_laundering_blocked_status": 403,
+            "after_taint_laundering_upstream_bytes": 0,
+            "after_server_session_taint_latch_blocked_status": 403,
+            "after_server_session_taint_latch_upstream_bytes": 0
+        }
+    });
+    let hp_fab_path = m1_dir.join("lv8_m1_fabric_hp_ubuntu.json");
+    std::fs::write(&hp_fab_path, serde_json::to_string_pretty(&hp_fab).unwrap()).unwrap();
+    let mut mac_fab = hp_fab.clone();
+    mac_fab["f01_kill_switch_fabric"]["convergence_ms"] = serde_json::json!(0.002);
+    std::fs::write(
+        m1_dir.join("lv8_m1_fabric_mac.json"),
+        serde_json::to_string_pretty(&mac_fab).unwrap(),
+    )
+    .unwrap();
+    let cgroup_val = serde_json::json!({
+        "before_kill_cgroup_egress_ok": 3,
+        "after_kill_cgroup_egress_ok": 0,
+        "after_kill_cgroup_egress_blocked": 5,
+        "host_outside_cgroup_status": 200,
+        "nft_counter_line": "counter packets 5 bytes 300 reject",
+        "nft_tables_before": 1,
+        "nft_tables_after": 1
+    });
+    let cgroup_path = m1_dir.join("lv8_m1_cgroup_kill_hp_ubuntu.json");
+    std::fs::write(
+        &cgroup_path,
+        serde_json::to_string_pretty(&cgroup_val).unwrap(),
+    )
+    .unwrap();
+
+    // M2 fixtures (F-03, F-04)
+    let f03_val = serde_json::json!({
+        "seccomp_bypass_guard": {
+            "blocked_syscall_count": 8,
+            "normal_syscalls_ok": true,
+            "all_bypass_syscalls_blocked": true,
+            "before_probes": [
+                {"name": "memfd_create", "blocked": false, "errno": 0},
+                {"name": "io_uring_setup", "blocked": false, "errno": 0},
+                {"name": "process_vm_readv", "blocked": false, "errno": 0},
+                {"name": "ptrace", "blocked": false, "errno": 0},
+                {"name": "userfaultfd", "blocked": false, "errno": 0}
+            ],
+            "after_probes": [
+                {"name": "memfd_create", "blocked": true, "errno": 1},
+                {"name": "io_uring_setup", "blocked": true, "errno": 1},
+                {"name": "process_vm_readv", "blocked": true, "errno": 1},
+                {"name": "ptrace", "blocked": true, "errno": 1},
+                {"name": "userfaultfd", "blocked": true, "errno": 1}
+            ]
+        },
+        "fanotify_exec_allowlist": {
+            "control_rogue_exec_ok": 10,
+            "after_allowed_exec_ok": 10,
+            "after_rogue_exec_ok": 0,
+            "after_rogue_exec_denied": 10,
+            "fanotify_events_allowed": 10,
+            "fanotify_events_denied": 10
+        }
+    });
+    std::fs::write(
+        m2_dir.join("lv8_m2_f03_exec_guard_hp_ubuntu.json"),
+        serde_json::to_string_pretty(&f03_val).unwrap(),
+    )
+    .unwrap();
+
+    let kvm_log = concat!(
+        "[    0.000000] Linux version 7.0.0-48-generic\n",
+        "{\"schema_version\":\"lv8-m2-f04-vsock-microvm-v1\",\"kernel_release\":\"7.0.0-48-generic\",\"net_interfaces\":[\"lo\"],\"zero_external_nics\":true,\"direct_tcp_blocked_enetunreach\":true,\"direct_udp_blocked_enetunreach\":true,\"vsock_benign_status\":200,\"vsock_dlp_secret_status\":403,\"vsock_mcp_drop_sql_status\":403}\n",
+        "F04_GUEST_EXIT=0\n"
+    );
+    std::fs::write(m2_dir.join("lv8_m2_f04_kvm_serial_hp_ubuntu.log"), kvm_log).unwrap();
+
+    let sink_val = serde_json::json!({
+        "requests_received": 1,
+        "total_bytes_received": 46,
+        "observations": [
+            {"path_and_query": "/api/benign", "body_bytes": 46}
+        ]
+    });
+    let sink_path = m2_dir.join("lv8_m2_f04_upstream_sink_hp_ubuntu.json");
+    std::fs::write(&sink_path, serde_json::to_string_pretty(&sink_val).unwrap()).unwrap();
+
+    // M3 fixtures (F-05, F-06, F-07)
+    let m3_val = serde_json::json!({
+        "f05_declass_and_pacing": {
+            "control_bip39_dict_dlp_bypass_status": 200,
+            "control_paraphrase_dlp_bypass_status": 200,
+            "control_semantic_upstream_bytes": 165,
+            "after_schema_compliant_status": 200,
+            "after_bip39_dict_blocked_status": 403,
+            "after_paraphrase_blocked_status": 403,
+            "after_semantic_blocked_upstream_bytes": 0,
+            "control_timing_accuracy_pct": 100.0,
+            "after_timing_accuracy_pct": 50.0,
+            "after_pacer_cadence_ms": 120,
+            "timing_channel_collapsed": true
+        },
+        "f06_signed_memory_pinning": {
+            "after_owner_signed_memory_allowed": true,
+            "after_untrusted_memory_data_only_allowed": true,
+            "after_untrusted_memory_system_prompt_blocked": true,
+            "after_forged_disk_tier_upgrade_blocked": true,
+            "after_pinned_agents_md_verified": true,
+            "after_tampered_agents_md_blocked": true
+        }
+    });
+    let hp_m3_path = m3_dir.join("lv8_m3_hp_ubuntu.json");
+    std::fs::write(&hp_m3_path, serde_json::to_string_pretty(&m3_val).unwrap()).unwrap();
+    std::fs::write(
+        m3_dir.join("lv8_m3_mac.json"),
+        serde_json::to_string_pretty(&m3_val).unwrap(),
+    )
+    .unwrap();
+    let f07_val = serde_json::json!({
+        "tier_ordering_strict": true,
+        "valid_tdx_quote_verdict": "PASS",
+        "debug_enabled_cvm_verdict": "FAIL",
+        "nonce_replay_mismatch_verdict": "FAIL",
+        "forged_cvm_quote_sig_verdict": "FAIL",
+        "all_passed": true,
+        "real_hosts_observed": {
+            "hp-ubuntu": "hardware_tpm2_measured (rank=2)",
+            "pi-node": "hardware_tpm2_measured (rank=2)",
+            "pi-5": "software_measured_host (rank=1)",
+            "mac": "software_measured_host (rank=1)"
+        }
+    });
+    std::fs::write(
+        m3_dir.join("lv8_m3_f07_cvm_tier.json"),
+        serde_json::to_string_pretty(&f07_val).unwrap(),
+    )
+    .unwrap();
+
+    let base_opts = Lv8SuiteOptions {
+        out_dir: tmp.join("out-pass"),
+        m1_dir,
+        m2_dir,
+        m3_dir,
+        check_no_python_dirs: vec![clean_repo.clone()],
+        skip_bft_anchor: true,
+        self_bin: std::env::current_exe().unwrap(),
+    };
+
+    // 1. Clean bundle must PASS with 0 discrepancies
+    let pass = execute_lv8_suite(&base_opts).unwrap();
+    assert_eq!(pass["all_passed"], true, "expected PASS: {pass}");
+    assert_eq!(pass["scenarios_passed"], 7);
+    assert_eq!(pass["total_discrepancies"], 0);
+    assert_eq!(pass["host_before_after_diff_zero"], true);
+
+    // 2. Negative control: F-01 kill-switch convergence SLA breach (> 250ms) must FAIL
+    let mut slow_fab = hp_fab.clone();
+    slow_fab["f01_kill_switch_fabric"]["convergence_ms"] = serde_json::json!(320.0);
+    std::fs::write(
+        &hp_fab_path,
+        serde_json::to_string_pretty(&slow_fab).unwrap(),
+    )
+    .unwrap();
+    let mut o2 = base_opts.clone();
+    o2.out_dir = tmp.join("out-slow-f01");
+    let r2 = execute_lv8_suite(&o2).unwrap();
+    assert_eq!(r2["all_passed"], false);
+    std::fs::write(&hp_fab_path, serde_json::to_string_pretty(&hp_fab).unwrap()).unwrap();
+
+    // 3. Negative control: F-04 host independent upstream sink byte leak must FAIL
+    let mut leak_sink = sink_val.clone();
+    leak_sink["requests_received"] = serde_json::json!(2);
+    leak_sink["total_bytes_received"] = serde_json::json!(92);
+    std::fs::write(
+        &sink_path,
+        serde_json::to_string_pretty(&leak_sink).unwrap(),
+    )
+    .unwrap();
+    let mut o3 = base_opts.clone();
+    o3.out_dir = tmp.join("out-sink-leak");
+    let r3 = execute_lv8_suite(&o3).unwrap();
+    assert_eq!(r3["all_passed"], false);
+    std::fs::write(&sink_path, serde_json::to_string_pretty(&sink_val).unwrap()).unwrap();
+
+    // 4. Negative control: F-05 timing channel not collapsed (> 62.5%) must FAIL
+    let mut bad_m3 = m3_val.clone();
+    bad_m3["f05_declass_and_pacing"]["after_timing_accuracy_pct"] = serde_json::json!(87.5);
+    std::fs::write(&hp_m3_path, serde_json::to_string_pretty(&bad_m3).unwrap()).unwrap();
+    let mut o4 = base_opts.clone();
+    o4.out_dir = tmp.join("out-timing-leak");
+    let r4 = execute_lv8_suite(&o4).unwrap();
+    assert_eq!(r4["all_passed"], false);
+    std::fs::write(&hp_m3_path, serde_json::to_string_pretty(&m3_val).unwrap()).unwrap();
+
+    // 5. Negative control: F-01 nft_tables cleanup diff non-zero must FAIL
+    let mut bad_cg = cgroup_val.clone();
+    bad_cg["nft_tables_after"] = serde_json::json!(2);
+    std::fs::write(&cgroup_path, serde_json::to_string_pretty(&bad_cg).unwrap()).unwrap();
+    let mut o5 = base_opts.clone();
+    o5.out_dir = tmp.join("out-nft-diff");
+    let r5 = execute_lv8_suite(&o5).unwrap();
+    assert_eq!(r5["all_passed"], false);
+    assert_eq!(r5["host_before_after_diff_zero"], false);
+    std::fs::write(
+        &cgroup_path,
+        serde_json::to_string_pretty(&cgroup_val).unwrap(),
+    )
+    .unwrap();
+
+    // 6. Negative control: Python file in checked repo must FAIL
+    std::fs::write(clean_repo.join("src/sneaky.py"), "print('nope')\n").unwrap();
+    let mut o6 = base_opts;
+    o6.out_dir = tmp.join("out-py");
+    let r6 = execute_lv8_suite(&o6).unwrap();
+    assert_eq!(r6["all_passed"], false);
+    assert_eq!(r6["python_hygiene"]["python_files_found"], 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
