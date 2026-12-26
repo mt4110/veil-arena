@@ -25,7 +25,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.7.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5 & Lv 6 suites)
+veil-arena-resilience (v0.8.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5 & Lv 6 suites)
 
 USAGE:
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
