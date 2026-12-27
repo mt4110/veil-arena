@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-08"
+title = "VPN Lateral Movement via Internal Relay & Backup Destruction"
+category = "vpn_lateral_backup_tamper"
+article_pattern = "Attacker pivoting through internal relay inside VPN and destroying or overwriting backup archives"
+probe_kind = "r08_vpn_lateral_backup"
+
+[layers]
+attack = ["L3", "L4", "L7"]
+defense = ["L2", "L3", "L7"]
+primary_components = ["veil-keeper", "veil-pivot", "veil-tell", "veil-proxy"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 2

@@ -1,0 +1,21 @@
+schema_version = 1
+
+[incident]
+id = "R-10"
+title = "Active Deception Against Persistent Recon (Zero-Value Honey, Bounded Stall, Closed-Loop Kill-Switch)"
+category = "active_deception_stall"
+article_pattern = "Persistent recon attacker harvesting decoy credentials, stalled with bounded delay while all layers revoke"
+probe_kind = "r10_active_deception_stall"
+
+[layers]
+attack = ["L5", "L7"]
+defense = ["L2", "L5", "L7"]
+primary_components = ["veil-lure", "veil-decoy", "veil-proxy", "veil-tell", "veil-amnesia"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+max_stall_ms = 10000
+min_live_layers = 2

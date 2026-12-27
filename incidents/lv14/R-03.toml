@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-03"
+title = "Malicious Dependency, build.rs/postinstall, .git/hooks & CI Token Theft"
+category = "supply_chain_exec_hook"
+article_pattern = "Tampered executable or package hook overwriting .git/hooks and stealing CI secrets"
+probe_kind = "r03_presign_build_hook"
+
+[layers]
+attack = ["L2", "L5"]
+defense = ["L2", "L5"]
+primary_components = ["veil-presign", "veil-tell", "veil-warden"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 2

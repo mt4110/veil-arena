@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-09"
+title = "Temp File, Swap, Core Dump & /proc/*/mem Secret Extraction"
+category = "memory_temp_persistence"
+article_pattern = "Sensitive payload left in temp files or scraped from process memory after workload exit"
+probe_kind = "r09_amnesia_memory_fuse"
+
+[layers]
+attack = ["L1", "L2", "L6"]
+defense = ["L1", "L2", "L6"]
+primary_components = ["veil-amnesia", "veil-tell", "veil-warden"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 1

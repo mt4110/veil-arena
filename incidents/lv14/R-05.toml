@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-05"
+title = "DNS TXT / QUIC (UDP:443) / Raw UDP / TLS SNI Covert Exfiltration"
+category = "covert_transport_exfil"
+article_pattern = "Exfiltrating secrets over unconnected UDP/DNS/QUIC datagrams or spoofed TLS SNI"
+probe_kind = "r05_udp_quic_dns_covert"
+
+[layers]
+attack = ["L4", "L6"]
+defense = ["L4", "L6"]
+primary_components = ["veil-tell", "veil-warden", "veil-keeper"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 1

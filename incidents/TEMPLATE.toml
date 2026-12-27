@@ -1,0 +1,36 @@
+# Copy this template to incidents/custom/<slug>.toml to reproduce a new
+# real-world information-leak article or CVE in under 15 minutes.
+#
+# Run with:
+#   veil-arena-resilience lv14-run \
+#     --incident incidents/custom/<slug>.toml \
+#     --out /tmp/lv14-custom-run \
+#     --workspace-root /path/to/veil-workspace
+
+schema_version = 1
+
+[incident]
+id = "INC-2026-001"
+title = "Short Descriptive Incident Title"
+category = "custom_incident"
+article_pattern = "1-line summary of the leak vector from the article or CVE"
+# Choose a built-in L1-L7 probe (r01_env_key_broker .. r10_active_deception_stall)
+# or "custom_command" with [custom] below (Pure Rust / non-Python executables only).
+probe_kind = "r01_env_key_broker"
+
+[layers]
+attack = ["L2", "L5", "L7"]
+defense = ["L2", "L5", "L7"]
+primary_components = ["veil-tell", "veil-proxy", "veil-presign"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 1
+
+# Required only when probe_kind = "custom_command":
+# [custom]
+# before_cmd = ["/path/to/before-probe"]
+# after_cmd = ["/path/to/after-probe"]

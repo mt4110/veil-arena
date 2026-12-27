@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-04"
+title = "Cloud Metadata SSRF (169.254.169.254 / fd00:ec2::254) & Direct-IP Bypass"
+category = "imds_ssrf_direct_ip"
+article_pattern = "Workload bypassing egress proxy via direct IP connection or cloud IMDS SSRF endpoint"
+probe_kind = "r04_imds_zero_ip"
+
+[layers]
+attack = ["L3"]
+defense = ["L3", "L7"]
+primary_components = ["veil-tell", "veil-proxy", "veil-keeper"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 2

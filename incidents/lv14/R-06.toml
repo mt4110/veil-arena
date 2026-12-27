@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-06"
+title = "Compromised MCP Server, Tool Poisoning & Config Tampering"
+category = "mcp_tool_hijack"
+article_pattern = "Tampered MCP manifest or poisoned tool description invoking destructive SQL or exfiltrating context"
+probe_kind = "r06_mcp_tool_tamper"
+
+[layers]
+attack = ["L5", "L7"]
+defense = ["L5", "L7"]
+primary_components = ["veil-presign", "veil-proxy"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 2
