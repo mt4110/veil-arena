@@ -6,7 +6,7 @@ use super::crypto::sha256_hex;
 use super::quorum_anchor::{LedgerAnchorSpec, run_quorum_anchor_suite};
 use super::workload::now_ms;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -160,25 +160,41 @@ fn is_40_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const EXPECTED_CORE_REPOS: [&str; 6] = [
+    "veil-proxy",
+    "veil-tell",
+    "veil-warden",
+    "veil-amnesia",
+    "veil-mesh-consensus",
+    "veil-arena",
+];
+
 fn audit_n03_supply_chain(dir: &Path, repos: &[PathBuf]) -> Result<ScenarioAudit, String> {
     let osv = read_strict_json(&dir.join("lv12_m2_osv_summary.json"))?;
     let mut d = Vec::new();
     let mut floating_tags = Vec::new();
-    let mut checked_repos = 0usize;
+    let mut seen_canonical = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
 
     if osv["osv_vulns_total"].as_u64() != Some(0) || osv["all_passed"].as_bool() != Some(true) {
         d.push("N-03 OSV scanner summary reports non-zero vulnerabilities".into());
     }
-    if repos.is_empty() {
-        d.push("N-03 no supply-chain repositories provided for inspection".into());
-    }
 
     for repo in repos {
-        checked_repos += 1;
+        let canon = fs::canonicalize(repo)
+            .map_err(|e| format!("canonicalize supply-chain repo {}: {e}", repo.display()))?;
+        if !seen_canonical.insert(canon.clone()) {
+            d.push(format!(
+                "N-03 duplicate repository path: {}",
+                canon.display()
+            ));
+            continue;
+        }
         let name = repo
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
+        seen_names.insert(name.to_string());
         if !repo.join("deny.toml").is_file() {
             d.push(format!("N-03 ({name}): missing deny.toml"));
         }
@@ -263,6 +279,19 @@ fn audit_n03_supply_chain(dir: &Path, repos: &[PathBuf]) -> Result<ScenarioAudit
         }
     }
 
+    for expected in EXPECTED_CORE_REPOS {
+        if !seen_names.contains(expected) {
+            d.push(format!("N-03 missing required core repository: {expected}"));
+        }
+    }
+    if seen_canonical.len() < EXPECTED_CORE_REPOS.len() {
+        d.push(format!(
+            "N-03 expected {} distinct repositories, got {}",
+            EXPECTED_CORE_REPOS.len(),
+            seen_canonical.len()
+        ));
+    }
+
     if !floating_tags.is_empty() {
         d.push(format!(
             "N-03 floating GitHub Action tags detected: {}",
@@ -276,7 +305,7 @@ fn audit_n03_supply_chain(dir: &Path, repos: &[PathBuf]) -> Result<ScenarioAudit
         passed: d.is_empty(),
         discrepancies: d,
         metrics: json!({
-            "repos_checked": checked_repos,
+            "repos_checked": seen_canonical.len(),
             "floating_tags_count": floating_tags.len(),
             "osv_vulns_total": osv["osv_vulns_total"],
         }),
@@ -297,6 +326,13 @@ fn audit_n04_soak_chaos(dir: &Path) -> Result<ScenarioAudit, String> {
             "N-04 insufficient soak volume: cycles={cycles}, total_requests={total_req}"
         ));
     }
+    let fuse_zero_drift = match (
+        sk["mountinfo_user_fuse_before"].as_u64(),
+        sk["mountinfo_user_fuse_after"].as_u64(),
+    ) {
+        (Some(before), Some(after)) => before == after,
+        _ => false,
+    };
     if sk["bypass_count"].as_u64() != Some(0)
         || sk["false_positive_count"].as_u64() != Some(0)
         || sk["upstream_secret_bytes"].as_u64() != Some(0)
@@ -311,7 +347,7 @@ fn audit_n04_soak_chaos(dir: &Path) -> Result<ScenarioAudit, String> {
         || sk["live_amnesia_zero_plaintext"].as_bool() != Some(true)
         || sk["wal_chaos_recovery_ok"].as_bool() != Some(true)
         || sk["wal_tamper_detected"].as_bool() != Some(true)
-        || sk["mountinfo_user_fuse_before"] != sk["mountinfo_user_fuse_after"]
+        || !fuse_zero_drift
         || sk["staging_residuals"].as_u64() != Some(0)
         || sk["all_passed"].as_bool() != Some(true)
     {
@@ -715,19 +751,34 @@ mod tests {
         let base = std::env::temp_dir().join(format!("veil-arena-lv12-test-{}", now_ms()));
         let ev = base.join("ev");
         seed_valid_evidence(&ev);
-        let r1 = mk_synthetic_repo(&base, "repo-a", false);
+        let all_six: Vec<PathBuf> = EXPECTED_CORE_REPOS
+            .iter()
+            .map(|name| mk_synthetic_repo(&base, name, false))
+            .collect();
 
-        // 1. Clean PASS
+        // 1. Clean PASS with all 6 distinct core repositories
         let clean = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-clean"),
             evidence_dir: ev.clone(),
-            supply_chain_repos: vec![r1.clone()],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: all_six.clone(),
+            check_no_python_dirs: all_six.clone(),
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })
         .unwrap();
         assert_eq!(clean["all_passed"].as_bool(), Some(true), "{clean:#}");
+
+        // 1b. Incomplete repo set (only 1 repo) or duplicate paths MUST FAIL
+        let res_incomplete = execute_lv12_suite(&Lv12SuiteOptions {
+            out_dir: base.join("out-incomplete"),
+            evidence_dir: ev.clone(),
+            supply_chain_repos: vec![all_six[0].clone()],
+            check_no_python_dirs: all_six.clone(),
+            skip_bft_anchor: true,
+            self_bin: PathBuf::from("/bin/true"),
+        })
+        .unwrap();
+        assert_eq!(res_incomplete["all_passed"].as_bool(), Some(false));
 
         // 2. Negative Control 1: N-01 missed tampered policy
         let ev_n1 = base.join("ev-n1");
@@ -738,8 +789,8 @@ mod tests {
         let res_n1 = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-n1"),
             evidence_dir: ev_n1,
-            supply_chain_repos: vec![r1.clone()],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: all_six.clone(),
+            check_no_python_dirs: all_six.clone(),
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })
@@ -755,8 +806,8 @@ mod tests {
         let res_n2 = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-n2"),
             evidence_dir: ev_n2,
-            supply_chain_repos: vec![r1.clone()],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: all_six.clone(),
+            check_no_python_dirs: all_six.clone(),
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })
@@ -764,29 +815,40 @@ mod tests {
         assert_eq!(res_n2["all_passed"].as_bool(), Some(false));
 
         // 4. Negative Control 3: N-03 floating GitHub Action tag
-        let r_float = mk_synthetic_repo(&base, "repo-floating", true);
+        let float_dir = base.join("floating-set");
+        let mut float_six: Vec<PathBuf> = EXPECTED_CORE_REPOS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| mk_synthetic_repo(&float_dir, name, i == 0))
+            .collect();
+        let _ = &mut float_six;
         let res_n3 = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-n3"),
             evidence_dir: ev.clone(),
-            supply_chain_repos: vec![r_float],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: float_six,
+            check_no_python_dirs: all_six.clone(),
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })
         .unwrap();
         assert_eq!(res_n3["all_passed"].as_bool(), Some(false));
 
-        // 5. Negative Control 4: N-04 Soak bypass > 0
+        // 5. Negative Control 4: N-04 missing FUSE mount counts (null == null must FAIL!)
         let ev_n4 = base.join("ev-n4");
         seed_valid_evidence(&ev_n4);
         let mut sk = read_strict_json(&ev_n4.join("lv12_m3_soak_hp_ubuntu.json")).unwrap();
-        sk["bypass_count"] = json!(1);
+        sk.as_object_mut()
+            .unwrap()
+            .remove("mountinfo_user_fuse_before");
+        sk.as_object_mut()
+            .unwrap()
+            .remove("mountinfo_user_fuse_after");
         fs::write(ev_n4.join("lv12_m3_soak_hp_ubuntu.json"), sk.to_string()).unwrap();
         let res_n4 = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-n4"),
             evidence_dir: ev_n4,
-            supply_chain_repos: vec![r1.clone()],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: all_six.clone(),
+            check_no_python_dirs: all_six.clone(),
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })
@@ -804,8 +866,8 @@ mod tests {
         let res_n5 = execute_lv12_suite(&Lv12SuiteOptions {
             out_dir: base.join("out-n5"),
             evidence_dir: ev_n5,
-            supply_chain_repos: vec![r1.clone()],
-            check_no_python_dirs: vec![r1.clone()],
+            supply_chain_repos: all_six.clone(),
+            check_no_python_dirs: all_six,
             skip_bft_anchor: true,
             self_bin: PathBuf::from("/bin/true"),
         })

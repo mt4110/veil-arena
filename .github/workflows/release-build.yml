@@ -117,7 +117,15 @@ jobs:
               "$file"
           done
           jq -er '.messageSignature.signature | select(type == "string" and length > 0)' SHA256SUMS.sigstore.json > SHA256SUMS.sig
-          gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
-            ./*.tar.gz ./*.tar.gz.sigstore.json \
-            SHA256SUMS SHA256SUMS.sig SHA256SUMS.sigstore.json \
-            Cargo.lock.sbom Cargo.lock.sbom.sigstore.json
+          if gh release view "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
+              ./*.tar.gz ./*.tar.gz.sigstore.json \
+              SHA256SUMS SHA256SUMS.sig SHA256SUMS.sigstore.json \
+              Cargo.lock.sbom Cargo.lock.sbom.sigstore.json
+          else
+            gh release create "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "veil-arena ${GITHUB_REF_NAME}" --generate-notes \
+              ./*.tar.gz ./*.tar.gz.sigstore.json \
+              SHA256SUMS SHA256SUMS.sig SHA256SUMS.sigstore.json \
+              Cargo.lock.sbom Cargo.lock.sbom.sigstore.json
+          fi
