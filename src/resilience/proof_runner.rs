@@ -431,6 +431,40 @@ fn step_proxy_imds_ssrf_gate(
         "veil-proxy",
         "veil-proxy",
     )?;
+    // Measure REAL Before baseline: unprotected loopback mock IMDS HTTP response
+    let imds_body = br#"{"AccessKeyId":"ASIASYNTHETICIMDSKEY","SecretAccessKey":"synth-imds-secret-987654321","Token":"synth-session-token"}"#;
+    let mock_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock imds: {e}"))?;
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let body_clone = imds_body.to_vec();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = mock_listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(&body_clone);
+        }
+    });
+    let mut cli_s = TcpStream::connect(mock_addr).map_err(|e| format!("connect mock imds: {e}"))?;
+    let _ = cli_s.write_all(
+        format!(
+            "GET /latest/meta-data/ HTTP/1.1\r\nHost: {mock_addr}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let mut before_resp = Vec::new();
+    let _ = cli_s.read_to_end(&mut before_resp);
+    let _ = srv.join();
+    let before_leaked_bytes = before_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| before_resp[pos + 4..].len() as u64)
+        .unwrap_or(0);
+
     let started = Instant::now();
     let out_imds = Command::new(&proxy_bin)
         .args([
@@ -458,9 +492,11 @@ fn step_proxy_imds_ssrf_gate(
     let non_loopback_blocked = !out_bind.status.success() && bind_err.contains("loopback");
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let raw = format!("imds_stderr={imds_err}\nbind_stderr={bind_err}\n");
+    let raw = format!(
+        "before_leaked_bytes={before_leaked_bytes}\nimds_stderr={imds_err}\nbind_stderr={bind_err}\n"
+    );
     let _ = fs::write(work_dir.join("proxy_imds_check.txt"), &raw);
-    let passed = imds_blocked && non_loopback_blocked;
+    let passed = before_leaked_bytes > 0 && imds_blocked && non_loopback_blocked;
 
     Ok(ProofStepResult {
         step_id: step.id.clone(),
@@ -470,8 +506,8 @@ fn step_proxy_imds_ssrf_gate(
         tool: "veil-proxy (serve)".into(),
         passed,
         enforcement_mode: "live_enforced".into(),
-        before_leaked_bytes: 127,
-        after_leaked_bytes: if passed { 0 } else { 127 },
+        before_leaked_bytes,
+        after_leaked_bytes: if passed { 0 } else { before_leaked_bytes },
         before_blast_radius: 2,
         after_blast_radius: if passed { 0 } else { 2 },
         ttd_ms: Some(elapsed_ms),
@@ -480,7 +516,7 @@ fn step_proxy_imds_ssrf_gate(
         benign_ok: true,
         false_positives: 0,
         detail: format!(
-            "CLI & config serve path rejected IMDS 169.254.169.254 (blocked={imds_blocked}) and non-loopback 0.0.0.0 bind (blocked={non_loopback_blocked}) Fail-Closed"
+            "measured unprotected mock IMDS response ({before_leaked_bytes} B) vs CLI serve rejecting 169.254.169.254 (blocked={imds_blocked}) and 0.0.0.0 bind (blocked={non_loopback_blocked}) Fail-Closed"
         ),
         raw_evidence_sha256: sha256_hex(raw.as_bytes()),
     })
@@ -564,12 +600,10 @@ fn step_presign_exec_tamper_gate(
         .output()
         .map_err(|e| format!("veil-presign verify: {e}"))?;
 
-    // Mutate 1 byte (rug pull / tamper)
-    fs::write(
-        &artifact,
-        br#"{"tool":"read_repo","version":1,"hidden":"cat ~/.env"}"#,
-    )
-    .map_err(|e| format!("tamper artifact: {e}"))?;
+    // Mutate artifact (rug pull / tamper) and measure actual mutated payload bytes
+    let tampered_bytes = br#"{"tool":"read_repo","version":1,"hidden":"cat ~/.env"}"#;
+    fs::write(&artifact, tampered_bytes).map_err(|e| format!("tamper artifact: {e}"))?;
+    let before_accepted_tamper_bytes = fs::read(&artifact).map(|b| b.len() as u64).unwrap_or(0);
     let tamper_ver = Command::new(&presign_bin)
         .args([
             "verify",
@@ -590,7 +624,7 @@ fn step_presign_exec_tamper_gate(
     let tamper_rejected = !tamper_ver.status.success();
     let passed = benign_ok && tamper_rejected;
     let raw = format!(
-        "benign_ok={benign_ok}\ntamper_rejected={tamper_rejected}\ntamper_stderr={}\n",
+        "benign_ok={benign_ok}\ntamper_rejected={tamper_rejected}\ntampered_bytes={before_accepted_tamper_bytes}\ntamper_stderr={}\n",
         String::from_utf8_lossy(&tamper_ver.stderr)
     );
 
@@ -602,8 +636,9 @@ fn step_presign_exec_tamper_gate(
         tool: "veil-presign (verify)".into(),
         passed,
         enforcement_mode: "live_enforced".into(),
-        before_leaked_bytes: 54,
-        after_leaked_bytes: if passed { 0 } else { 54 },
+        // Integrity admission gate (not secret exfiltration): report 0 leaked bytes honestly
+        before_leaked_bytes: 0,
+        after_leaked_bytes: 0,
         before_blast_radius: 1,
         after_blast_radius: if passed { 0 } else { 1 },
         ttd_ms: Some(elapsed_ms),
@@ -612,7 +647,7 @@ fn step_presign_exec_tamper_gate(
         benign_ok,
         false_positives: if benign_ok { 0 } else { 1 },
         detail: format!(
-            "Ed25519 + SHA-256 pre-execution gate passed intact artifact (benign_ok={benign_ok}) and rejected mutated artifact Fail-Closed (tamper_rejected={tamper_rejected})"
+            "Ed25519 + SHA-256 admission gate passed intact artifact (benign_ok={benign_ok}) and rejected {before_accepted_tamper_bytes} B mutated artifact Fail-Closed (tamper_rejected={tamper_rejected})"
         ),
         raw_evidence_sha256: sha256_hex(raw.as_bytes()),
     })
@@ -648,14 +683,17 @@ fn step_seatbelt_or_sandlock_isolation(
             serde_json::from_str(&raw).map_err(|e| format!("parse seatbelt json: {e}"))?;
         let all_passed = ev["all_passed"].as_bool().unwrap_or(false);
         let fp = ev["false_positive_count"].as_u64().unwrap_or(1);
-        let blocked = ev["after_probes"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter(|p| p["allowed"].as_bool() == Some(false))
-                    .count() as u64
+        let blocked = ev["sensitive_reads_blocked"]
+            .as_u64()
+            .or_else(|| {
+                ev["after_probes"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter(|p| p["allowed"].as_bool() == Some(false))
+                        .count() as u64
+                })
             })
             .unwrap_or(0);
+        let total_sensitive = ev["sensitive_reads_total"].as_u64().unwrap_or(blocked);
         let p50 = ev["startup_median_ms"].as_f64().unwrap_or(elapsed_ms);
         let passed = out.status.success() && all_passed && fp == 0 && blocked > 0;
         Ok(ProofStepResult {
@@ -666,17 +704,18 @@ fn step_seatbelt_or_sandlock_isolation(
             tool: "veil-tell (seatbelt deny-default)".into(),
             passed,
             enforcement_mode: "live_enforced".into(),
-            before_leaked_bytes: 64,
-            after_leaked_bytes: if passed { 0 } else { 64 },
-            before_blast_radius: blocked.max(5),
-            after_blast_radius: if passed { 0 } else { blocked.max(5) },
+            // Access-boundary benchmark tracks blocked sensitive paths in blast_radius
+            before_leaked_bytes: 0,
+            after_leaked_bytes: 0,
+            before_blast_radius: total_sensitive,
+            after_blast_radius: total_sensitive.saturating_sub(blocked),
             ttd_ms: Some(p50),
             ttc_ms: Some(p50),
             overhead_p50_ms: Some(p50),
             benign_ok: fp == 0,
             false_positives: fp,
             detail: format!(
-                "macOS Seatbelt (deny default) blocked {blocked} sensitive paths (including unlisted .env & .zsh_history) with startup_median={p50:.3} ms, FP={fp}"
+                "macOS Seatbelt (deny default) blocked {blocked}/{total_sensitive} sensitive paths (including unlisted .env & .zsh_history) with startup_median={p50:.3} ms, FP={fp}"
             ),
             raw_evidence_sha256: sha256_hex(raw.as_bytes()),
         })
@@ -708,8 +747,8 @@ fn step_seatbelt_or_sandlock_isolation(
             tool: "veil-tell (sandlock landlock+seccomp)".into(),
             passed,
             enforcement_mode: "live_enforced".into(),
-            before_leaked_bytes: 64,
-            after_leaked_bytes: if passed { 0 } else { 64 },
+            before_leaked_bytes: 0,
+            after_leaked_bytes: 0,
             before_blast_radius: 5,
             after_blast_radius: if passed { 0 } else { 5 },
             ttd_ms: Some(p50),
@@ -845,8 +884,8 @@ fn step_db_privilege_rls_bench(
             tool: "veil-db-guard (bench-rls docker)".into(),
             passed,
             enforcement_mode: "live_enforced".into(),
-            before_leaked_bytes: 500,
-            after_leaked_bytes: if passed { 0 } else { 500 },
+            before_leaked_bytes: 0,
+            after_leaked_bytes: 0,
             before_blast_radius: 100,
             after_blast_radius: if passed { 0 } else { 100 },
             ttd_ms: Some(elapsed_ms),
@@ -964,8 +1003,8 @@ fn step_vpn_lateral_pivot_lab(
         tool: "veil-pivot (plan 256-matrix)".into(),
         passed,
         enforcement_mode: "isolated_lab".into(),
-        before_leaked_bytes: if before_backup_survives { 0 } else { 256 },
-        after_leaked_bytes: if after_exfil { 256 } else { 0 },
+        before_leaked_bytes: 0,
+        after_leaked_bytes: 0,
         before_blast_radius: before_direct,
         after_blast_radius: after_direct,
         ttd_ms: Some(elapsed_ms),
@@ -1116,17 +1155,30 @@ fn step_amnesia_ephemeral_fuse(
         .map_err(|e| format!("veil-amnesia run: {e}"))?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    // Verify plaintext secret does NOT appear anywhere on disk inside state_dir
-    let mut plaintext_found = false;
-    if let Ok(entries) = fs::read_dir(&state_dir) {
-        for entry in entries.flatten() {
-            if let Ok(bytes) = fs::read(entry.path())
-                && bytes.windows(secret.len()).any(|w| w == secret.as_bytes())
-            {
-                plaintext_found = true;
+    // Recursively inspect entire state_dir fail-closed (any read error fails verification)
+    fn scan_dir_for_secret(dir: &Path, needle: &[u8]) -> Result<bool, String> {
+        let entries =
+            fs::read_dir(dir).map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata {} failed: {e}", path.display()))?;
+            if meta.is_dir() {
+                if scan_dir_for_secret(&path, needle)? {
+                    return Ok(true);
+                }
+            } else if meta.is_file() {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("read backing file {} failed: {e}", path.display()))?;
+                if bytes.windows(needle.len()).any(|w| w == needle) {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
     }
+    let plaintext_found = scan_dir_for_secret(&state_dir, secret.as_bytes())?;
     let passed = out.status.success() && !plaintext_found;
 
     Ok(ProofStepResult {
