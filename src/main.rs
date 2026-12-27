@@ -45,6 +45,14 @@ struct Options {
     timeout: Duration,
 }
 
+fn version_string() -> String {
+    format!(
+        "veil-arena {} (commit {})",
+        env!("CARGO_PKG_VERSION"),
+        env!("VEIL_BUILD_GIT_SHA")
+    )
+}
+
 fn parse(args: &[String]) -> Result<Option<Options>, String> {
     if args.is_empty()
         || args == ["--help"]
@@ -709,6 +717,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if args == ["--version"] || args == ["-V"] {
+        println!("{}", version_string());
+        return;
+    }
     let options = match parse(&args) {
         Ok(Some(options)) => options,
         Ok(None) => {

@@ -8,8 +8,12 @@
 
 use super::crypto::sha256_hex;
 use super::proof_v1::{
-    ArticleCaseSpec, ArticleStepSpec, ProofHostInfo, ProofStepResult, VeilProofV1,
-    load_article_case_file, load_article_cases_dir, render_proof_card, seal_proof,
+    ArticleCaseSpec, ArticleStepSpec, ProofHostInfo, ProofStepResult, RunnerProvenance,
+    VeilProofV1, load_article_case_file, load_article_cases_dir, render_proof_card,
+    seal_proof_with_provenance,
+};
+use super::provenance::{
+    BinaryProvenance, ReleaseSumsManifest, probe_binary_provenance, probe_current_runner_provenance,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -24,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct ProofRunOptions {
     pub out_dir: PathBuf,
     pub workspace_root: PathBuf,
+    pub verify_release_sums: Option<PathBuf>,
     pub tell_bin: Option<PathBuf>,
     pub proxy_bin: Option<PathBuf>,
     pub presign_bin: Option<PathBuf>,
@@ -104,16 +109,30 @@ fn find_newest_bin(
     ))
 }
 
+fn resolve_and_probe_bin(
+    explicit: &Option<PathBuf>,
+    workspace_root: &Path,
+    repo: &str,
+    bin: &str,
+    sums: Option<&ReleaseSumsManifest>,
+) -> Result<(PathBuf, BinaryProvenance), String> {
+    let path = find_newest_bin(explicit, workspace_root, repo, bin)?;
+    let prov = probe_binary_provenance(&path, sums)?;
+    Ok((path, prov))
+}
+
 fn step_zero_dotenv_env_run(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let tell_bin = find_newest_bin(
+    let (tell_bin, prov) = resolve_and_probe_bin(
         &opts.tell_bin,
         &opts.workspace_root,
         "veil-tell",
         "veil-tell",
+        sums,
     )?;
     let secret = "ghp_VeilProofZeroDotEnvSecret9876543210";
     let env_file = work_dir.join("transient.env");
@@ -173,6 +192,9 @@ fn step_zero_dotenv_env_run(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-tell (env-run)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes: before_b,
@@ -195,12 +217,14 @@ fn step_api_idor_quota_guard(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let lf_bin = find_newest_bin(
+    let (lf_bin, prov) = resolve_and_probe_bin(
         &opts.leak_fence_bin,
         &opts.workspace_root,
         "leak-fence",
         "leak-fence",
+        sums,
     )?;
     let ev_file = work_dir.join("leak_fence_demo_http.json");
     let started = Instant::now();
@@ -229,6 +253,9 @@ fn step_api_idor_quota_guard(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "leak-fence (http-guard)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes: before_b,
@@ -251,12 +278,14 @@ fn step_honeytoken_exfil_trap(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let decoy_bin = find_newest_bin(
+    let (decoy_bin, prov) = resolve_and_probe_bin(
         &opts.decoy_bin,
         &opts.workspace_root,
         "veil-decoy",
         "veil-decoy",
+        sums,
     )?;
     let ready_file = work_dir.join("decoy_ready.json");
     let ev_file = work_dir.join("decoy_evidence.json");
@@ -336,6 +365,9 @@ fn step_honeytoken_exfil_trap(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-decoy (listen)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes: api_key.len() as u64,
@@ -359,8 +391,15 @@ fn step_secret_pii_scan_gate(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let veil_bin = find_newest_bin(&opts.veil_rs_bin, &opts.workspace_root, "veil-rs", "veil")?;
+    let (veil_bin, prov) = resolve_and_probe_bin(
+        &opts.veil_rs_bin,
+        &opts.workspace_root,
+        "veil-rs",
+        "veil",
+        sums,
+    )?;
     let synth_aws = "AKIAIOSFODNN7EXAMPLE";
     let synth_gh = "ghp_1234567890abcdef1234567890abcdef1234";
     let payload = format!("deploy_log aws={synth_aws} github={synth_gh} status=ok\n");
@@ -402,6 +441,9 @@ fn step_secret_pii_scan_gate(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-rs (filter)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes: before_b,
@@ -424,12 +466,14 @@ fn step_proxy_imds_ssrf_gate(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let proxy_bin = find_newest_bin(
+    let (proxy_bin, prov) = resolve_and_probe_bin(
         &opts.proxy_bin,
         &opts.workspace_root,
         "veil-proxy",
         "veil-proxy",
+        sums,
     )?;
     // Measure REAL Before baseline: unprotected loopback mock IMDS HTTP response
     let imds_body = br#"{"AccessKeyId":"ASIASYNTHETICIMDSKEY","SecretAccessKey":"synth-imds-secret-987654321","Token":"synth-session-token"}"#;
@@ -504,6 +548,9 @@ fn step_proxy_imds_ssrf_gate(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-proxy (serve)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes,
@@ -526,12 +573,14 @@ fn step_presign_exec_tamper_gate(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let presign_bin = find_newest_bin(
+    let (presign_bin, prov) = resolve_and_probe_bin(
         &opts.presign_bin,
         &opts.workspace_root,
         "veil-presign",
         "veil-presign",
+        sums,
     )?;
     let sec_key = work_dir.join("owner.sec.json");
     let pub_key = work_dir.join("owner.pub.json");
@@ -634,6 +683,9 @@ fn step_presign_exec_tamper_gate(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-presign (verify)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         // Integrity admission gate (not secret exfiltration): report 0 leaked bytes honestly
@@ -657,12 +709,14 @@ fn step_seatbelt_or_sandlock_isolation(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let tell_bin = find_newest_bin(
+    let (tell_bin, prov) = resolve_and_probe_bin(
         &opts.tell_bin,
         &opts.workspace_root,
         "veil-tell",
         "veil-tell",
+        sums,
     )?;
     let started = Instant::now();
     if cfg!(target_os = "macos") {
@@ -702,6 +756,9 @@ fn step_seatbelt_or_sandlock_isolation(
             barrier: step.barrier.clone(),
             osi_layer: step.osi_layer.clone(),
             tool: "veil-tell (seatbelt deny-default)".into(),
+            tool_binary_path: prov.tool_binary_path,
+            tool_version: prov.tool_version,
+            tool_binary_sha256: prov.tool_binary_sha256,
             passed,
             enforcement_mode: "live_enforced".into(),
             // Access-boundary benchmark tracks blocked sensitive paths in blast_radius
@@ -771,6 +828,9 @@ fn step_seatbelt_or_sandlock_isolation(
             barrier: step.barrier.clone(),
             osi_layer: step.osi_layer.clone(),
             tool: "veil-tell (sandlock landlock+seccomp)".into(),
+            tool_binary_path: prov.tool_binary_path,
+            tool_version: prov.tool_version,
+            tool_binary_sha256: prov.tool_binary_sha256,
             passed,
             enforcement_mode: "live_enforced".into(),
             before_leaked_bytes: 0,
@@ -794,18 +854,21 @@ fn step_ai_deception_lure_stall(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let proxy_bin = find_newest_bin(
+    let (proxy_bin, prov) = resolve_and_probe_bin(
         &opts.proxy_bin,
         &opts.workspace_root,
         "veil-proxy",
         "veil-proxy",
+        sums,
     )?;
-    let lure_bin = find_newest_bin(
+    let (lure_bin, lure_prov) = resolve_and_probe_bin(
         &opts.lure_bin,
         &opts.workspace_root,
         "veil-lure",
         "veil-lure",
+        sums,
     )?;
     let out_json = work_dir.join("lure_deception.json");
     let sub_work = work_dir.join("lure-work");
@@ -845,6 +908,9 @@ fn step_ai_deception_lure_stall(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-lure + veil-proxy (kill-switch)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "live_enforced".into(),
         before_leaked_bytes: before_b,
@@ -857,7 +923,9 @@ fn step_ai_deception_lure_stall(
         benign_ok: fp == 0,
         false_positives: fp,
         detail: format!(
-            "closed-loop veil-lure canary -> veil-proxy Kill-Switch stalled attacker {stall_ms} ms, reduced real secret leak {before_b} B -> {after_b} B (FP={fp})"
+            "closed-loop veil-lure canary ({}, sha256={}) -> veil-proxy Kill-Switch stalled attacker {stall_ms} ms, reduced real secret leak {before_b} B -> {after_b} B (FP={fp})",
+            lure_prov.tool_version,
+            &lure_prov.tool_binary_sha256[..16.min(lure_prov.tool_binary_sha256.len())]
         ),
         raw_evidence_sha256: sha256_hex(raw.as_bytes()),
     })
@@ -867,12 +935,14 @@ fn step_db_privilege_rls_bench(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let db_bin = find_newest_bin(
+    let (db_bin, prov) = resolve_and_probe_bin(
         &opts.db_guard_bin,
         &opts.workspace_root,
         "veil-db-guard",
         "veil-db-guard",
+        sums,
     )?;
     let docker_ok = Command::new("docker")
         .arg("info")
@@ -908,6 +978,9 @@ fn step_db_privilege_rls_bench(
             barrier: step.barrier.clone(),
             osi_layer: step.osi_layer.clone(),
             tool: "veil-db-guard (bench-rls docker)".into(),
+            tool_binary_path: prov.tool_binary_path,
+            tool_version: prov.tool_version,
+            tool_binary_sha256: prov.tool_binary_sha256,
             passed,
             enforcement_mode: "live_enforced".into(),
             before_leaked_bytes: 0,
@@ -960,6 +1033,9 @@ fn step_db_privilege_rls_bench(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-db-guard (guard plan)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "policy_verified".into(),
         before_leaked_bytes: 0,
@@ -980,12 +1056,14 @@ fn step_vpn_lateral_pivot_lab(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let pivot_bin = find_newest_bin(
+    let (pivot_bin, prov) = resolve_and_probe_bin(
         &opts.pivot_bin,
         &opts.workspace_root,
         "veil-pivot",
         "veil-pivot",
+        sums,
     )?;
     let started = Instant::now();
     let out = Command::new(&pivot_bin)
@@ -1027,6 +1105,9 @@ fn step_vpn_lateral_pivot_lab(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-pivot (plan 256-matrix)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "isolated_lab".into(),
         before_leaked_bytes: 0,
@@ -1050,12 +1131,14 @@ fn step_ai_speed_detection_pace(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
-    let pace_bin = find_newest_bin(
+    let (pace_bin, prov) = resolve_and_probe_bin(
         &opts.pace_bin,
         &opts.workspace_root,
         "veil-pace",
         "veil-pace",
+        sums,
     )?;
     let started = Instant::now();
     let out = Command::new(&pace_bin)
@@ -1105,6 +1188,9 @@ fn step_ai_speed_detection_pace(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-pace (dry-run)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: "isolated_lab".into(),
         before_leaked_bytes: 0,
@@ -1128,15 +1214,20 @@ fn step_amnesia_ephemeral_fuse(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
     if !cfg!(target_os = "linux") {
         let note = "veil-amnesia requires Linux /dev/fuse; honestly reported as os_not_applicable on non-Linux hosts";
+        let na = BinaryProvenance::not_applicable();
         return Ok(ProofStepResult {
             step_id: step.id.clone(),
             name: step.name.clone(),
             barrier: step.barrier.clone(),
             osi_layer: step.osi_layer.clone(),
             tool: "veil-amnesia (/dev/fuse)".into(),
+            tool_binary_path: na.tool_binary_path,
+            tool_version: na.tool_version,
+            tool_binary_sha256: na.tool_binary_sha256,
             passed: true,
             enforcement_mode: "os_not_applicable".into(),
             before_leaked_bytes: 0,
@@ -1153,11 +1244,12 @@ fn step_amnesia_ephemeral_fuse(
         });
     }
 
-    let amnesia_bin = find_newest_bin(
+    let (amnesia_bin, prov) = resolve_and_probe_bin(
         &opts.amnesia_bin,
         &opts.workspace_root,
         "veil-amnesia",
         "veil-amnesia",
+        sums,
     )?;
     let state_dir = work_dir.join("amnesia-state");
     fs::create_dir_all(&state_dir).map_err(|e| format!("mkdir amnesia-state: {e}"))?;
@@ -1269,6 +1361,9 @@ fn step_amnesia_ephemeral_fuse(
         barrier: step.barrier.clone(),
         osi_layer: step.osi_layer.clone(),
         tool: "veil-amnesia (/dev/fuse)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
         passed,
         enforcement_mode: enforcement_mode.into(),
         before_leaked_bytes: secret.len() as u64,
@@ -1295,23 +1390,24 @@ fn execute_step(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
     work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
 ) -> Result<ProofStepResult, String> {
     fs::create_dir_all(work_dir).map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
     match step.barrier.as_str() {
-        "zero_dotenv_env_run" => step_zero_dotenv_env_run(step, opts, work_dir),
-        "api_idor_quota_guard" => step_api_idor_quota_guard(step, opts, work_dir),
-        "honeytoken_exfil_trap" => step_honeytoken_exfil_trap(step, opts, work_dir),
-        "secret_pii_scan_gate" => step_secret_pii_scan_gate(step, opts, work_dir),
-        "proxy_imds_ssrf_gate" => step_proxy_imds_ssrf_gate(step, opts, work_dir),
-        "presign_exec_tamper_gate" => step_presign_exec_tamper_gate(step, opts, work_dir),
+        "zero_dotenv_env_run" => step_zero_dotenv_env_run(step, opts, work_dir, sums),
+        "api_idor_quota_guard" => step_api_idor_quota_guard(step, opts, work_dir, sums),
+        "honeytoken_exfil_trap" => step_honeytoken_exfil_trap(step, opts, work_dir, sums),
+        "secret_pii_scan_gate" => step_secret_pii_scan_gate(step, opts, work_dir, sums),
+        "proxy_imds_ssrf_gate" => step_proxy_imds_ssrf_gate(step, opts, work_dir, sums),
+        "presign_exec_tamper_gate" => step_presign_exec_tamper_gate(step, opts, work_dir, sums),
         "seatbelt_or_sandlock_isolation" => {
-            step_seatbelt_or_sandlock_isolation(step, opts, work_dir)
+            step_seatbelt_or_sandlock_isolation(step, opts, work_dir, sums)
         }
-        "ai_deception_lure_stall" => step_ai_deception_lure_stall(step, opts, work_dir),
-        "db_privilege_rls_bench" => step_db_privilege_rls_bench(step, opts, work_dir),
-        "vpn_lateral_pivot_lab" => step_vpn_lateral_pivot_lab(step, opts, work_dir),
-        "ai_speed_detection_pace" => step_ai_speed_detection_pace(step, opts, work_dir),
-        "amnesia_ephemeral_fuse" => step_amnesia_ephemeral_fuse(step, opts, work_dir),
+        "ai_deception_lure_stall" => step_ai_deception_lure_stall(step, opts, work_dir, sums),
+        "db_privilege_rls_bench" => step_db_privilege_rls_bench(step, opts, work_dir, sums),
+        "vpn_lateral_pivot_lab" => step_vpn_lateral_pivot_lab(step, opts, work_dir, sums),
+        "ai_speed_detection_pace" => step_ai_speed_detection_pace(step, opts, work_dir, sums),
+        "amnesia_ephemeral_fuse" => step_amnesia_ephemeral_fuse(step, opts, work_dir, sums),
         other => Err(format!("unsupported barrier primitive: `{other}`")),
     }
 }
@@ -1325,16 +1421,33 @@ pub fn execute_proof_case(
     // Invalidate any prior proof artifacts before running so a failed rerun cannot leave stale PASS files.
     let _ = fs::remove_file(opts.out_dir.join("veil-proof.v1.json"));
     let _ = fs::remove_file(opts.out_dir.join("proof-card.md"));
+    let sums = opts
+        .verify_release_sums
+        .as_ref()
+        .map(|p| ReleaseSumsManifest::load(p))
+        .transpose()?;
+    let (runner_version, runner_binary_sha256) =
+        probe_current_runner_provenance("veil-arena-resilience", sums.as_ref())?;
     let host = collect_host_info();
     let mut results = Vec::with_capacity(spec.steps.len());
     for step in &spec.steps {
         let step_dir = opts
             .out_dir
             .join(format!("work-{}", step.id.to_lowercase()));
-        let res = execute_step(step, opts, &step_dir)?;
+        let res = execute_step(step, opts, &step_dir, sums.as_ref())?;
         results.push(res);
     }
-    let proof = seal_proof(now_unix_ms(), host, spec, results)?;
+    let proof = seal_proof_with_provenance(
+        now_unix_ms(),
+        host,
+        RunnerProvenance {
+            runner_version,
+            runner_binary_sha256,
+            release_tag_verified: sums.is_some(),
+        },
+        spec,
+        results,
+    )?;
     let proof_json_path = opts.out_dir.join("veil-proof.v1.json");
     let card_md_path = opts.out_dir.join("proof-card.md");
     fs::write(

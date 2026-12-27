@@ -16,9 +16,11 @@ use resilience::lv13_suite::{Lv13SuiteOptions, execute_lv13_suite};
 use resilience::lv14_probes::{Lv14RunOptions, execute_lv14_run, run_lv14_probe_child};
 use resilience::lv14_spec::{load_incident_dir, load_incident_file};
 use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
+use resilience::lv15_suite::{Lv15SuiteOptions, execute_lv15_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_proof_file};
 use resilience::proof_v1::{VeilProofV1, render_proof_card, verify_proof_signature};
+use resilience::provenance::version_string;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
@@ -37,9 +39,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
-veil-arena-resilience (v0.9.0 resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5, Lv 6 & Lv 7 suites)
+veil-arena-resilience (resilience lab, hybrid oversight, WORM+BFT ledger, Lv 5-Lv 15 suites & VeilProof v1.1)
 
 USAGE:
+  veil-arena-resilience --version | -V
   veil-arena-resilience keygen --seed-out PATH --pub-out PATH
   veil-arena-resilience sign-stdin --seed PATH
   veil-arena-resilience verify --bundle PATH [--trusted-keys PATH]
@@ -78,8 +81,11 @@ USAGE:
                                  [--lure-bin PATH] [--amnesia-bin PATH] [--pivot-bin PATH]
   veil-arena-resilience lv14-suite --out DIR --incident-dir DIR --evidence-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
-  veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR [BIN_OVERRIDES...]
-  veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR [BIN_OVERRIDES...]
+  veil-arena-resilience lv15-suite --out DIR [--workspace-root DIR] [--repos r1,r2,...]
+  veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR
+                                  [--verify-release-sums PATH] [BIN_OVERRIDES...]
+  veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR
+                                    [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-card --proof FILE [--out FILE] [--verify]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
@@ -2129,6 +2135,61 @@ fn cmd_lv14_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv15_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut audit_repos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(val)),
+            "--workspace-root" => workspace_root = Some(PathBuf::from(val)),
+            "--repos" => {
+                audit_repos.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            other => {
+                eprintln!("unknown lv15-suite option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+
+    let Some(out_dir) = out_dir else {
+        eprintln!("--out DIR is required for lv15-suite");
+        return 2;
+    };
+
+    match execute_lv15_suite(&Lv15SuiteOptions {
+        out_dir,
+        workspace_root,
+        audit_repos,
+    }) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv15-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn parse_proof_common_args(
     args: &[String],
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, ProofRunOptions), String> {
@@ -2136,6 +2197,7 @@ fn parse_proof_common_args(
     let mut cases_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut workspace_root: Option<PathBuf> = None;
+    let mut verify_release_sums: Option<PathBuf> = None;
     let mut tell_bin = None;
     let mut proxy_bin = None;
     let mut presign_bin = None;
@@ -2158,6 +2220,7 @@ fn parse_proof_common_args(
             "--cases-dir" => cases_dir = Some(PathBuf::from(val)),
             "--out" => out_dir = Some(PathBuf::from(val)),
             "--workspace-root" => workspace_root = Some(PathBuf::from(val)),
+            "--verify-release-sums" => verify_release_sums = Some(PathBuf::from(val)),
             "--tell-bin" => tell_bin = Some(PathBuf::from(val)),
             "--proxy-bin" => proxy_bin = Some(PathBuf::from(val)),
             "--presign-bin" => presign_bin = Some(PathBuf::from(val)),
@@ -2182,6 +2245,7 @@ fn parse_proof_common_args(
         ProofRunOptions {
             out_dir,
             workspace_root,
+            verify_release_sums,
             tell_bin,
             proxy_bin,
             presign_bin,
@@ -2329,6 +2393,10 @@ fn main() {
             print!("{HELP}");
             0
         }
+        Some("-V") | Some("--version") => {
+            println!("{}", version_string("veil-arena-resilience"));
+            0
+        }
         Some("keygen") => cmd_keygen(&args[1..]),
         Some("sign-stdin") => cmd_sign_stdin(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
@@ -2350,6 +2418,7 @@ fn main() {
         Some("lv13-suite") => cmd_lv13_suite(&args[1..]),
         Some("lv14-run") => cmd_lv14_run(&args[1..]),
         Some("lv14-suite") => cmd_lv14_suite(&args[1..]),
+        Some("lv15-suite") => cmd_lv15_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
         Some("proof-batch") => cmd_proof_batch(&args[1..]),
