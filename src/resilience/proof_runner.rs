@@ -735,10 +735,36 @@ fn step_seatbelt_or_sandlock_isolation(
             .unwrap_or_else(|_| String::from_utf8_lossy(&out.stdout).into_owned());
         let ev: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse sandlock json: {e}"))?;
+        let iso = &ev["l01_sandlock_isolation"];
         let all_passed = ev["all_passed"].as_bool().unwrap_or(false);
-        let fp = ev["false_positive_count"].as_u64().unwrap_or(1);
-        let p50 = ev["startup_median_ms"].as_f64().unwrap_or(elapsed_ms);
-        let passed = out.status.success() && all_passed && fp == 0;
+        let fp = iso["false_positive_count"]
+            .as_u64()
+            .or_else(|| ev["false_positive_count"].as_u64())
+            .unwrap_or(1);
+        let p50 = iso["startup_median_ms"]
+            .as_f64()
+            .or_else(|| ev["startup_median_ms"].as_f64())
+            .unwrap_or(elapsed_ms);
+        let (total_attacks, blocked_attacks) = iso["after_probes"]
+            .as_array()
+            .map(|arr| {
+                let mut total = 0u64;
+                let mut blocked = 0u64;
+                for p in arr {
+                    let name = p["name"].as_str().unwrap_or("");
+                    if name == "allowed_proxy_tcp_connect" || name == "normal_workspace_read" {
+                        continue;
+                    }
+                    total += 1;
+                    if p["allowed"].as_bool() == Some(false) {
+                        blocked += 1;
+                    }
+                }
+                (total, blocked)
+            })
+            .unwrap_or((0, 0));
+        let abi = iso["landlock_abi"].as_u64().unwrap_or(0);
+        let passed = out.status.success() && all_passed && fp == 0 && blocked_attacks > 0;
         Ok(ProofStepResult {
             step_id: step.id.clone(),
             name: step.name.clone(),
@@ -749,15 +775,15 @@ fn step_seatbelt_or_sandlock_isolation(
             enforcement_mode: "live_enforced".into(),
             before_leaked_bytes: 0,
             after_leaked_bytes: 0,
-            before_blast_radius: 5,
-            after_blast_radius: if passed { 0 } else { 5 },
+            before_blast_radius: total_attacks,
+            after_blast_radius: total_attacks.saturating_sub(blocked_attacks),
             ttd_ms: Some(p50),
             ttc_ms: Some(p50),
             overhead_p50_ms: Some(p50),
             benign_ok: fp == 0,
             false_positives: fp,
             detail: format!(
-                "Linux Landlock+seccomp sandlock bench-lv10 passed (startup_median_ms={p50:.3}, FP={fp})"
+                "Linux Landlock ABI v{abi} + seccomp + COW sandlock bench-lv10 blocked {blocked_attacks}/{total_attacks} attack probes (startup_median_ms={p50:.3}, FP={fp})"
             ),
             raw_evidence_sha256: sha256_hex(raw.as_bytes()),
         })
@@ -1135,9 +1161,16 @@ fn step_amnesia_ephemeral_fuse(
     )?;
     let state_dir = work_dir.join("amnesia-state");
     fs::create_dir_all(&state_dir).map_err(|e| format!("mkdir amnesia-state: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 amnesia-state: {e}"))?;
+    }
     let secret = "VEIL_PROOF_AMNESIA_EPHEMERAL_SECRET_987654";
+    let shell_cmd = format!("printf '%s' '{secret}' > \"$VEIL_AMNESIA_DIR/secret.txt\"");
     let started = Instant::now();
-    let out = Command::new(&amnesia_bin)
+    let mut out = Command::new(&amnesia_bin)
         .args([
             "run",
             "--state-dir",
@@ -1149,12 +1182,52 @@ fn step_amnesia_ephemeral_fuse(
             "--",
             "/bin/sh",
             "-c",
-            &format!("printf '%s' '{secret}' > \"$VEIL_AMNESIA_DIR/secret.txt\""),
+            &shell_cmd,
         ])
         .output()
         .map_err(|e| format!("veil-amnesia run: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("host_swap_active") || stderr.contains("core_pattern_uses_pipe_handler")
+        {
+            out = Command::new(&amnesia_bin)
+                .args([
+                    "run",
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--max-ciphertext-bytes",
+                    "4194304",
+                    "--timeout-secs",
+                    "15",
+                    "--allow-host-swap-for-synthetic-lab",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    &shell_cmd,
+                ])
+                .output()
+                .map_err(|e| format!("veil-amnesia run (lab): {e}"))?;
+        }
+    }
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    let parsed: Option<Value> = serde_json::from_str(raw.trim()).ok();
+    let strict_host_eligible = parsed
+        .as_ref()
+        .and_then(|v| v["strict_host_eligible"].as_bool())
+        .unwrap_or(false);
+    let revoked_confirmed = parsed
+        .as_ref()
+        .and_then(|v| v["revoked_confirmed"].as_bool())
+        .unwrap_or(false);
+    let mount_absent = parsed
+        .as_ref()
+        .and_then(|v| v["mount_absent_after_stop"].as_bool())
+        .unwrap_or(false);
+    let ciphertext_bytes = parsed
+        .as_ref()
+        .and_then(|v| v["ciphertext_bytes"].as_u64())
+        .unwrap_or(0);
     // Recursively inspect entire state_dir fail-closed (any read error fails verification)
     fn scan_dir_for_secret(dir: &Path, needle: &[u8]) -> Result<bool, String> {
         let entries =
@@ -1179,7 +1252,16 @@ fn step_amnesia_ephemeral_fuse(
         Ok(false)
     }
     let plaintext_found = scan_dir_for_secret(&state_dir, secret.as_bytes())?;
-    let passed = out.status.success() && !plaintext_found;
+    let passed = out.status.success()
+        && revoked_confirmed
+        && mount_absent
+        && ciphertext_bytes > 0
+        && !plaintext_found;
+    let enforcement_mode = if strict_host_eligible {
+        "live_enforced"
+    } else {
+        "isolated_lab"
+    };
 
     Ok(ProofStepResult {
         step_id: step.id.clone(),
@@ -1188,7 +1270,7 @@ fn step_amnesia_ephemeral_fuse(
         osi_layer: step.osi_layer.clone(),
         tool: "veil-amnesia (/dev/fuse)".into(),
         passed,
-        enforcement_mode: "live_enforced".into(),
+        enforcement_mode: enforcement_mode.into(),
         before_leaked_bytes: secret.len() as u64,
         after_leaked_bytes: if plaintext_found {
             secret.len() as u64
@@ -1203,7 +1285,7 @@ fn step_amnesia_ephemeral_fuse(
         benign_ok: out.status.success(),
         false_positives: 0,
         detail: format!(
-            "Linux /dev/fuse encrypted workspace mounted, unmounted, and key-erased in {elapsed_ms:.1} ms (plaintext_on_disk={plaintext_found})"
+            "Linux /dev/fuse encrypted workspace mounted, wrote {ciphertext_bytes} B ciphertext, unmounted, and key-erased in {elapsed_ms:.1} ms (revoked={revoked_confirmed}, plaintext_on_disk={plaintext_found}, strict_host_eligible={strict_host_eligible})"
         ),
         raw_evidence_sha256: sha256_hex(raw.as_bytes()),
     })
