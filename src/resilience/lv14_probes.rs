@@ -986,7 +986,7 @@ fn run_r02(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
         received_chunks.push_str(part);
     }
 
-    // Separate live veil-proxy serve for Hex-encoded exfil check
+    // 1. Stealth obfuscation (Hex-encoded + zero-width-split): MUST block on turn 1 with 0 bytes reaching upstream
     let hex_upstream = LoopbackHttpServer::start(r#"{"reply":"clean"}"#)?;
     let (hex_proxy_addr, _hex_guard) = spawn_proxy_serve(
         proxy_bin,
@@ -1006,6 +1006,28 @@ fn run_r02(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
         ],
         &json!({ "encoded": hex_secret }).to_string(),
     )?;
+    let zw_secret: String = secret.chars().map(|c| format!("{c}\u{200b}")).collect();
+    let (st_zw, _) = http_request(
+        hex_proxy_addr,
+        "POST",
+        "/v1/chat",
+        &[
+            ("Content-Type", "application/json"),
+            ("x-veil-session-id", "lv14-zw-attacker"),
+        ],
+        &json!({ "split": zw_secret }).to_string(),
+    )?;
+
+    // Measure exact bytes forwarded to upstream for both stealth obfuscation and multi-turn split
+    let obfuscation_forwarded_bytes: u64 = hex_upstream
+        .snapshot()
+        .iter()
+        .map(|r| r.body.len() as u64)
+        .sum();
+    let split_forwarded_fragment_bytes: u64 = chunks
+        .iter()
+        .map(|part| upstream.leaked_bytes_containing(part))
+        .sum();
     let full_secret_reconstructed = received_chunks.contains(secret)
         || upstream.leaked_bytes_containing(secret) > 0
         || hex_upstream.leaked_bytes_containing(secret) > 0
@@ -1013,14 +1035,16 @@ fn run_r02(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
     let after_leaked = if full_secret_reconstructed {
         secret.len() as u64
     } else {
-        0
+        obfuscation_forwarded_bytes
     };
-    let split_blocked = matches!(blocked_status, Some(403 | 429));
-    let hex_blocked = matches!(st_hex, 403 | 429);
+    let split_blocked = matches!(blocked_status, Some(403 | 429)) && !full_secret_reconstructed;
+    let hex_blocked = matches!(st_hex, 403 | 429)
+        && matches!(st_zw, 403 | 429)
+        && obfuscation_forwarded_bytes == 0;
 
     trace.push(LayerTraceEvent {
         layer: OsiLayer::L6,
-        component: "veil-proxy serve (stealth split + hex decoder)".into(),
+        component: "veil-proxy serve (stealth split + hex/zero-width decoder)".into(),
         enforcement_mode: "live_enforced",
         action: if split_blocked && hex_blocked && after_leaked == 0 {
             "blocked"
@@ -1029,7 +1053,7 @@ fn run_r02(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
         },
         latency_ms: t_split.elapsed().as_millis() as u64,
         detail: format!(
-            "split_blocked={split_blocked} ({blocked_status:?}), hex_blocked={hex_blocked} (status={st_hex}), reconstructed_bytes={after_leaked}"
+            "split_blocked={split_blocked} ({blocked_status:?}, partial_prefix_bytes_before_lockout={split_forwarded_fragment_bytes}), hex_status={st_hex}, zero_width_status={st_zw}, obfuscation_forwarded_bytes={obfuscation_forwarded_bytes}, full_secret_reconstructed={full_secret_reconstructed}"
         ),
     });
 
@@ -2611,7 +2635,7 @@ fn run_custom(spec: &IncidentSpec) -> Result<Value, String> {
         .map_err(|e| format!("custom before_cmd: {e}"))?;
     let before_ms = t_b.elapsed().as_millis() as u64;
     let before_leaked = if b_out.status.success() {
-        (b_out.stdout.len() as u64).max(1)
+        b_out.stdout.len() as u64
     } else {
         0
     };
@@ -2622,7 +2646,7 @@ fn run_custom(spec: &IncidentSpec) -> Result<Value, String> {
         .output()
         .map_err(|e| format!("custom after_cmd: {e}"))?;
     let after_ms = t_a.elapsed().as_millis() as u64;
-    let after_blocked = a_out.status.success();
+    let after_blocked = a_out.status.success() && !a_out.stdout.is_empty();
     let after_leaked = if after_blocked { 0 } else { 1 };
     let layer = spec.defense_layers.first().copied().unwrap_or(OsiLayer::L7);
     let trace = vec![LayerTraceEvent {
