@@ -82,27 +82,43 @@ fn check_deception_common(label: &str, v: &Value, require_linux_live: bool, d: &
             "Lv13 ({label}): zero-value honey / header+body zero real-secret exfiltration violated"
         ));
     }
-    if v["proxy_containment_mode"].as_str() != Some("live_enforced") {
+    let modes = [
+        v["proxy_containment_mode"].as_str(),
+        v["tell_containment_mode"].as_str(),
+        v["amnesia_containment_mode"].as_str(),
+        v["warden_containment_mode"].as_str(),
+    ];
+    if modes.iter().any(|m| m.map(str::is_empty).unwrap_or(true)) {
+        d.push(format!(
+            "Lv13 ({label}): all 4 individual containment modes must be non-empty"
+        ));
+    }
+    if modes[0] != Some("live_enforced") {
         d.push(format!(
             "Lv13 ({label}): proxy_containment_mode != live_enforced"
         ));
     }
-    let live_layers = v["live_enforced_layer_count"].as_u64().unwrap_or(0);
-    let sim_layers = v["simulated_layer_count"].as_u64().unwrap_or(0);
-    if live_layers + sim_layers != 4 {
+    let derived_live_layers = modes
+        .iter()
+        .filter(|m| **m == Some("live_enforced"))
+        .count() as u64;
+    let derived_sim_layers = 4 - derived_live_layers;
+    let live_layers = v["live_enforced_layer_count"].as_u64();
+    let sim_layers = v["simulated_layer_count"].as_u64();
+    if live_layers != Some(derived_live_layers) || sim_layers != Some(derived_sim_layers) {
         d.push(format!(
-            "Lv13 ({label}): live_enforced_layer_count + simulated_layer_count != 4"
+            "Lv13 ({label}): layer counts ({live_layers:?}/{sim_layers:?}) contradict individual containment modes ({derived_live_layers}/{derived_sim_layers})"
         ));
     }
-    if v["four_layer_live_enforced"].as_bool() != Some(live_layers == 4) {
+    if v["four_layer_live_enforced"].as_bool() != Some(derived_live_layers == 4) {
         d.push(format!(
-            "Lv13 ({label}): four_layer_live_enforced inconsistent with live_enforced_layer_count"
+            "Lv13 ({label}): four_layer_live_enforced inconsistent with derived live layers"
         ));
     }
     if require_linux_live
-        && (v["tell_containment_mode"].as_str() != Some("live_enforced")
-            || v["amnesia_containment_mode"].as_str() != Some("live_enforced")
-            || live_layers < 3)
+        && (modes[1] != Some("live_enforced")
+            || modes[2] != Some("live_enforced")
+            || derived_live_layers < 3)
     {
         d.push(format!(
             "Lv13 ({label}): Linux live run must hook-enforce proxy + tell + amnesia (>=3 live layers)"
@@ -622,6 +638,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!(r6["all_passed"].as_bool(), Some(false));
+
+        // Neg 7: contradictory layer counts (claiming 4 live while warden is simulated) must fail
+        let ev7 = base.join("ev7");
+        seed_valid(&ev7);
+        let mut m7 = valid_deception_json("linux", true);
+        m7["live_enforced_layer_count"] = json!(4);
+        m7["simulated_layer_count"] = json!(0);
+        m7["four_layer_live_enforced"] = json!(true);
+        fs::write(ev7.join("lv13_deception_hp_ubuntu.json"), m7.to_string()).unwrap();
+        let r7 = execute_lv13_suite(&Lv13SuiteOptions {
+            out_dir: base.join("out7"),
+            evidence_dir: ev7,
+            check_no_python_dirs: vec![],
+            skip_bft_anchor: true,
+            self_bin: PathBuf::from("/bin/true"),
+        })
+        .unwrap();
+        assert_eq!(r7["all_passed"].as_bool(), Some(false));
 
         let _ = fs::remove_dir_all(&base);
     }
