@@ -108,8 +108,26 @@ fn check_deception_common(label: &str, v: &Value, require_linux_live: bool, d: &
             "Lv13 ({label}): Linux live run must hook-enforce proxy + tell + amnesia (>=3 live layers)"
         ));
     }
-    if v["configured_max_stall_ms"].as_u64().unwrap_or(0) == 0
-        || v["attacker_stall_bounded"].as_bool() != Some(true)
+    const HARD_MAX_STALL_MS: u64 = 10_000;
+    let stall_independently_bounded = match (
+        v["attacker_stall_ms"].as_u64(),
+        v["configured_max_stall_ms"].as_u64(),
+        v["stall_scheduling_tolerance_ms"].as_u64(),
+    ) {
+        (Some(measured), Some(cfg_max), Some(tol))
+            if cfg_max > 0 && cfg_max <= HARD_MAX_STALL_MS && tol <= 2_000 =>
+        {
+            let upper = cfg_max.saturating_add(tol).min(HARD_MAX_STALL_MS);
+            measured <= upper
+        }
+        _ => false,
+    };
+    if !stall_independently_bounded {
+        d.push(format!(
+            "Lv13 ({label}): measured attacker_stall_ms missing or exceeds configured_max_stall_ms + tolerance"
+        ));
+    }
+    if v["attacker_stall_bounded"].as_bool() != Some(true)
         || v["benign_and_mismatch_false_triggers"].as_u64() != Some(0)
         || v["mismatch_rejected_count"].as_u64().unwrap_or(0) < 1
         || v["canary_followed_detected"].as_bool() != Some(true)
@@ -587,6 +605,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(r5["all_passed"].as_bool(), Some(false));
+
+        // Neg 6: out-of-bound measured attacker_stall_ms must fail even if boolean claims true
+        let ev6 = base.join("ev6");
+        seed_valid(&ev6);
+        let mut m6 = valid_deception_json("macos", false);
+        m6["attacker_stall_ms"] = json!(60_000);
+        m6["attacker_stall_bounded"] = json!(true);
+        fs::write(ev6.join("lv13_deception_macos.json"), m6.to_string()).unwrap();
+        let r6 = execute_lv13_suite(&Lv13SuiteOptions {
+            out_dir: base.join("out6"),
+            evidence_dir: ev6,
+            check_no_python_dirs: vec![],
+            skip_bft_anchor: true,
+            self_bin: PathBuf::from("/bin/true"),
+        })
+        .unwrap();
+        assert_eq!(r6["all_passed"].as_bool(), Some(false));
 
         let _ = fs::remove_dir_all(&base);
     }
