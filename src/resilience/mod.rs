@@ -6,6 +6,7 @@ pub mod ledger;
 pub mod linux_layers;
 pub mod lv10_suite;
 pub mod lv11_suite;
+pub mod lv12_suite;
 pub mod lv5_suite;
 pub mod lv6_suite;
 pub mod lv7_suite;
