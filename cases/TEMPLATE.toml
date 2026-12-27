@@ -1,0 +1,43 @@
+# Veil Defense Proof Card — Generic Article Case Template
+#
+# Copy this file to `cases/articles/A-XX-<slug>.toml`, map the published
+# article's attack kill-chain into composable `[[step]]` barriers, and run:
+#   cargo run --locked --bin veil-arena-resilience -- proof-run \
+#     --case cases/articles/A-XX-<slug>.toml --workspace-root .. --out /tmp/proof-out
+#
+# Available barrier primitives:
+#   - zero_dotenv_env_run            (veil-tell env-run: in-memory injection + unlink + output redaction)
+#   - seatbelt_or_sandlock_isolation (veil-tell seatbelt bench-lv11 / sandlock bench-lv10)
+#   - presign_exec_tamper_gate       (veil-presign keygen/sign/verify/tamper/Linux O_PATH exec-gate)
+#   - proxy_imds_ssrf_gate           (veil-proxy serve: CLI/config IMDS SSRF & non-loopback rejection)
+#   - ai_deception_lure_stall        (veil-lure live decoy + hidden canary trigger)
+#   - api_idor_quota_guard           (leak-fence demo-http: live HTTP IDOR + extra field + quota scrape)
+#   - honeytoken_exfil_trap          (veil-decoy listen: loopback HTTP trap + sub-ms TTD)
+#   - secret_pii_scan_gate           (veil-rs CLI scan: secret/PII detection gate)
+#   - db_privilege_rls_bench         (veil-db-guard bench-rls --docker or offline guard plan)
+#   - vpn_lateral_pivot_lab          (veil-pivot plan: flat VPN vs per-app Zero-Trust reach & backup)
+#   - ai_speed_detection_pace        (veil-pace dry-run: Human vs AI burst/sustained TTD & lead time)
+#   - amnesia_ephemeral_fuse         (veil-amnesia: Linux /dev/fuse ciphertext-only + key erasure)
+
+[article]
+id = "A-00-template"
+title = "Example Security Incident Title"
+source_url = "https://example.invalid/security-postmortem"
+published = "2026-01-01"
+category = "supply-chain"
+cve_or_class = "CWE-200"
+mitre_tactics = ["TA0006", "TA0010"]
+summary = "One-paragraph summary of how the published incident unfolded and which kill-chain barriers are evaluated."
+
+[limits]
+out_of_scope = [
+  "Compromise of the host OS kernel or physical hardware root of trust is outside scope.",
+  "Synthetic loopback fixtures replicate the published attack mechanics without contacting third-party infrastructure."
+]
+
+[[step]]
+id = "S1"
+name = "Attack step 1 description"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]

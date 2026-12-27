@@ -1,0 +1,36 @@
+[article]
+id = "A-03-api-idor-mass-scraping"
+title = "API Broken Object-Level Authorization (IDOR), Over-Exposure & Bulk Scraping"
+source_url = "https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/"
+published = "2023-06-01"
+category = "api-data-leak"
+cve_or_class = "OWASP-API1:2023 / CWE-639 / CWE-770"
+mitre_tactics = ["TA0009", "TA0010"]
+summary = "A flawed API handler leaks cross-tenant records (IDOR), returns unapproved sensitive fields, and allows high-volume enumeration scraping. LeakFence enforces response contracts and daily disclosure quotas Fail-Closed on live HTTP traffic, backed by veil-rs secret scanning and veil-decoy honeytokens."
+
+[limits]
+out_of_scope = [
+  "LeakFence relies on trusted upstream authentication and authorization context; forged identity tokens must be rejected before the response guard.",
+  "Nested arbitrary binary payloads require separate schema/CDR inspection (e.g. zt-gateway)."
+]
+
+[[step]]
+id = "S1"
+name = "Live HTTP API returns foreign-tenant row, unapproved PII field, and exceeds daily scrape quota"
+barrier = "api_idor_quota_guard"
+osi_layer = "L7"
+expected_tools = ["leak-fence"]
+
+[[step]]
+id = "S2"
+name = "Sensitive tokens or PII accidentally embedded inside API payload or diagnostic dump"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S3"
+name = "Scraped honeytoken record exercised by attacker outside authorized perimeter"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]

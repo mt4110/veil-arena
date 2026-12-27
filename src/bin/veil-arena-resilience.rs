@@ -17,6 +17,8 @@ use resilience::lv14_probes::{Lv14RunOptions, execute_lv14_run, run_lv14_probe_c
 use resilience::lv14_spec::{load_incident_dir, load_incident_file};
 use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
+use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_proof_file};
+use resilience::proof_v1::{VeilProofV1, render_proof_card, verify_proof_signature};
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
@@ -76,6 +78,9 @@ USAGE:
                                  [--lure-bin PATH] [--amnesia-bin PATH] [--pivot-bin PATH]
   veil-arena-resilience lv14-suite --out DIR --incident-dir DIR --evidence-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
+  veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR [BIN_OVERRIDES...]
+  veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR [BIN_OVERRIDES...]
+  veil-arena-resilience proof-card --proof FILE [--out FILE] [--verify]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                              [--iterations N] [--s2-stops K]
@@ -2124,6 +2129,199 @@ fn cmd_lv14_suite(args: &[String]) -> i32 {
     }
 }
 
+fn parse_proof_common_args(
+    args: &[String],
+) -> Result<(Option<PathBuf>, Option<PathBuf>, ProofRunOptions), String> {
+    let mut case_path: Option<PathBuf> = None;
+    let mut cases_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut tell_bin = None;
+    let mut proxy_bin = None;
+    let mut presign_bin = None;
+    let mut lure_bin = None;
+    let mut leak_fence_bin = None;
+    let mut decoy_bin = None;
+    let mut db_guard_bin = None;
+    let mut pivot_bin = None;
+    let mut pace_bin = None;
+    let mut veil_rs_bin = None;
+    let mut amnesia_bin = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            return Err(format!("missing value for {}", args[i]));
+        };
+        match args[i].as_str() {
+            "--case" => case_path = Some(PathBuf::from(val)),
+            "--cases-dir" => cases_dir = Some(PathBuf::from(val)),
+            "--out" => out_dir = Some(PathBuf::from(val)),
+            "--workspace-root" => workspace_root = Some(PathBuf::from(val)),
+            "--tell-bin" => tell_bin = Some(PathBuf::from(val)),
+            "--proxy-bin" => proxy_bin = Some(PathBuf::from(val)),
+            "--presign-bin" => presign_bin = Some(PathBuf::from(val)),
+            "--lure-bin" => lure_bin = Some(PathBuf::from(val)),
+            "--leak-fence-bin" => leak_fence_bin = Some(PathBuf::from(val)),
+            "--decoy-bin" => decoy_bin = Some(PathBuf::from(val)),
+            "--db-guard-bin" => db_guard_bin = Some(PathBuf::from(val)),
+            "--pivot-bin" => pivot_bin = Some(PathBuf::from(val)),
+            "--pace-bin" => pace_bin = Some(PathBuf::from(val)),
+            "--veil-rs-bin" => veil_rs_bin = Some(PathBuf::from(val)),
+            "--amnesia-bin" => amnesia_bin = Some(PathBuf::from(val)),
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 2;
+    }
+
+    let out_dir = out_dir.ok_or("--out is required")?;
+    let workspace_root = workspace_root.ok_or("--workspace-root is required")?;
+    Ok((
+        case_path,
+        cases_dir,
+        ProofRunOptions {
+            out_dir,
+            workspace_root,
+            tell_bin,
+            proxy_bin,
+            presign_bin,
+            lure_bin,
+            leak_fence_bin,
+            decoy_bin,
+            db_guard_bin,
+            pivot_bin,
+            pace_bin,
+            veil_rs_bin,
+            amnesia_bin,
+        },
+    ))
+}
+
+fn cmd_proof_run(args: &[String]) -> i32 {
+    let (case_path, _, opts) = match parse_proof_common_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("proof-run usage error: {e}");
+            return 2;
+        }
+    };
+    let Some(case_path) = case_path else {
+        eprintln!("--case FILE is required");
+        return 2;
+    };
+    match execute_proof_file(&case_path, &opts) {
+        Ok(proof) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&proof.to_json()).unwrap()
+            );
+            if proof.summary.all_passed { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("proof-run error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_proof_batch(args: &[String]) -> i32 {
+    let (_, cases_dir, opts) = match parse_proof_common_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("proof-batch usage error: {e}");
+            return 2;
+        }
+    };
+    let Some(cases_dir) = cases_dir else {
+        eprintln!("--cases-dir DIR is required");
+        return 2;
+    };
+    match execute_proof_batch(&cases_dir, &opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("proof-batch error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_proof_card(args: &[String]) -> i32 {
+    let mut proof_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut verify = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--verify" => {
+                verify = true;
+                i += 1;
+            }
+            "--proof" | "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {}", args[i]);
+                    return 2;
+                };
+                if args[i] == "--proof" {
+                    proof_path = Some(PathBuf::from(val));
+                } else {
+                    out_path = Some(PathBuf::from(val));
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+    }
+    let Some(proof_path) = proof_path else {
+        eprintln!("--proof FILE is required");
+        return 2;
+    };
+    let raw = match fs::read_to_string(&proof_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read {}: {e}", proof_path.display());
+            return 3;
+        }
+    };
+    let raw_val: Value = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse {}: {e}", proof_path.display());
+            return 3;
+        }
+    };
+    let proof = match VeilProofV1::from_json(&raw_val) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("schema {}: {e}", proof_path.display());
+            return 3;
+        }
+    };
+    if verify && let Err(e) = verify_proof_signature(&proof) {
+        eprintln!("signature verification failed: {e}");
+        return 1;
+    }
+    let md = render_proof_card(&proof);
+    if let Some(out) = out_path {
+        if let Err(e) = fs::write(&out, &md) {
+            eprintln!("write {}: {e}", out.display());
+            return 3;
+        }
+    } else {
+        print!("{md}");
+    }
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -2153,6 +2351,9 @@ fn main() {
         Some("lv14-run") => cmd_lv14_run(&args[1..]),
         Some("lv14-suite") => cmd_lv14_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
+        Some("proof-run") => cmd_proof_run(&args[1..]),
+        Some("proof-batch") => cmd_proof_batch(&args[1..]),
+        Some("proof-card") => cmd_proof_card(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
