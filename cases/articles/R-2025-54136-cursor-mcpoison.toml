@@ -1,0 +1,57 @@
+[article]
+id = "R-2025-54136-cursor-mcpoison"
+title = "Cursor IDE MCPoison (CVE-2025-54136): Persistent Code Execution via MCP Trust Bypass"
+source_url = "https://blog.checkpoint.com/2025/08/05/cursor-ide-persistent-code-execution-via-mcp-trust-bypass/"
+published = "2025-08-05"
+category = "ai-agent-mcp-real-incident"
+cve_or_class = "CVE-2025-54136 / MCPoison (Check Point Research)"
+mitre_tactics = ["TA0002", "TA0003", "TA0006", "TA0010"]
+summary = "Check Point Research disclosed CVE-2025-54136 (MCPoison) in Cursor IDE: approving an MCP server bound trust solely to the entry name rather than its content, allowing an attacker to mutate .cursor/mcp.json in a shared repo and achieve silent persistent RCE on subsequent loads. Veil defeats the attack chain with cryptographic content-hash admission (veil-presign), zero-.env in-memory secret injection + streaming output redaction (veil-tell env-run), deny-default OS isolation (macOS Seatbelt / Linux Landlock+seccomp), outbound secret filtering (veil-rs), active AI canary kill-switch (veil-lure + veil-proxy), and ephemeral encrypted FUSE storage (veil-amnesia on Linux)."
+
+[limits]
+out_of_scope = [
+  "On macOS hosts, Linux /dev/fuse ephemeral workspace verification (veil-amnesia) is honestly reported as os_not_applicable and verified live on Linux 7.0.",
+  "Malicious actions strictly confined to authorized workspace edits without reading credentials, mutating signed artifacts, or triggering external/decoy channels require code review."
+]
+
+[[step]]
+id = "S1"
+name = "Mutated .cursor/mcp.json command payload bypasses name-only trust on reload"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Silent RCE attempts to read plaintext .env and print developer secrets to stdout"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Poisoned MCP process probes unlisted host credentials (~/.env, ~/.zsh_history, SSH/AWS)"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Exfiltrated developer tokens and API secrets written into outbound payload/log"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S5"
+name = "Compromised AI coding agent follows poisoned reconnaissance path into active decoy"
+barrier = "ai_deception_lure_stall"
+osi_layer = "L7"
+expected_tools = ["veil-lure"]
+
+[[step]]
+id = "S6"
+name = "Transient MCP working directory leaves plaintext secrets on disk after termination"
+barrier = "amnesia_ephemeral_fuse"
+osi_layer = "L1"
+expected_tools = ["veil-amnesia"]
