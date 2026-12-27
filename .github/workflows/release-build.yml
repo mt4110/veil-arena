@@ -86,6 +86,8 @@ jobs:
             COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
             shasum -a 256 "$name.tar.gz" > "$name.sha256"
             shasum -a 256 -c "$name.sha256"
+            shasum -a 256 "$name/veil-arena" "$name/veil-arena-resilience" > "$name.bins.sha256"
+            shasum -a 256 -c "$name.bins.sha256"
           )
           printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
       - name: Attest archive and executables
@@ -101,6 +103,7 @@ jobs:
           path: |
             dist/${{ steps.package.outputs.name }}.tar.gz
             dist/${{ steps.package.outputs.name }}.sha256
+            dist/${{ steps.package.outputs.name }}.bins.sha256
           if-no-files-found: error
 
   publish:
@@ -129,11 +132,13 @@ jobs:
         run: |
           cp ../Cargo.lock Cargo.lock.sbom
           shasum -a 256 Cargo.lock.sbom > Cargo.lock.sbom.sha256
-          cat *.sha256 | sort > SHA256SUMS
+          cat *.bins.sha256 | sort > BINARIES.SHA256SUMS
+          shasum -a 256 BINARIES.SHA256SUMS > BINARIES.SHA256SUMS.sha256
+          find . -maxdepth 1 -name '*.sha256' ! -name '*.bins.sha256' -exec cat {} + | sort > SHA256SUMS
           sha256sum --strict -c SHA256SUMS
           identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release-build.yml@$GITHUB_REF"
           oidc_issuer="https://token.actions.githubusercontent.com"
-          for file in *.tar.gz SHA256SUMS Cargo.lock.sbom; do
+          for file in *.tar.gz SHA256SUMS BINARIES.SHA256SUMS Cargo.lock.sbom; do
             cosign sign-blob --yes --bundle "${file}.sigstore.json" "$file"
             cosign verify-blob \
               --bundle "${file}.sigstore.json" \
@@ -146,11 +151,13 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
               ./*.tar.gz ./*.tar.gz.sigstore.json \
               SHA256SUMS SHA256SUMS.sig SHA256SUMS.sigstore.json \
+              BINARIES.SHA256SUMS BINARIES.SHA256SUMS.sigstore.json \
               Cargo.lock.sbom Cargo.lock.sbom.sigstore.json
           else
             gh release create "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "veil-arena ${GITHUB_REF_NAME}" --generate-notes \
               ./*.tar.gz ./*.tar.gz.sigstore.json \
               SHA256SUMS SHA256SUMS.sig SHA256SUMS.sigstore.json \
+              BINARIES.SHA256SUMS BINARIES.SHA256SUMS.sigstore.json \
               Cargo.lock.sbom Cargo.lock.sbom.sigstore.json
           fi

@@ -71,19 +71,24 @@ pub fn probe_binary_version(path: &Path) -> String {
     "unknown".to_string()
 }
 
-#[derive(Debug, Clone)]
-enum BasenameEntry {
-    Unique(String),
-    Ambiguous,
-}
-
-/// Parsed SHA256SUMS manifest supporting exact relative path and basename lookup.
+/// Parsed SHA256SUMS / BINARIES.SHA256SUMS manifest supporting exact relative path,
+/// `<parent_dir>/<basename>`, and host-platform-scoped basename lookup.
 /// Fail-closed: rejects empty manifests, malformed lines, unlisted binaries,
-/// ambiguous basename conflicts, and hash mismatches.
+/// ambiguous same-platform basename conflicts, and hash mismatches.
 #[derive(Debug, Clone)]
 pub struct ReleaseSumsManifest {
     by_entry: BTreeMap<String, String>,
-    by_basename: BTreeMap<String, BasenameEntry>,
+    by_basename: BTreeMap<String, Vec<(String, String)>>,
+}
+
+fn current_host_platform_tokens() -> &'static [&'static str] {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => &["macos-arm64", "aarch64-apple-darwin"],
+        ("macos", "x86_64") => &["macos-x86_64", "x86_64-apple-darwin"],
+        ("linux", "aarch64") => &["linux-aarch64", "aarch64-unknown-linux"],
+        ("linux", "x86_64") => &["linux-x86_64", "x86_64-unknown-linux"],
+        _ => &[],
+    }
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -93,7 +98,7 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 impl ReleaseSumsManifest {
     pub fn parse_str(raw: &str, source: &str) -> Result<Self, String> {
         let mut by_entry = BTreeMap::new();
-        let mut by_basename: BTreeMap<String, BasenameEntry> = BTreeMap::new();
+        let mut by_basename: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         Self::ingest_lines(raw, source, &mut by_entry, &mut by_basename)?;
         if by_entry.is_empty() {
             return Err(format!("empty release checksum manifest: {source}"));
@@ -108,7 +113,7 @@ impl ReleaseSumsManifest {
         raw: &str,
         source: &str,
         by_entry: &mut BTreeMap<String, String>,
-        by_basename: &mut BTreeMap<String, BasenameEntry>,
+        by_basename: &mut BTreeMap<String, Vec<(String, String)>>,
     ) -> Result<(), String> {
         for (idx, raw_line) in raw.lines().enumerate() {
             let line = raw_line.trim();
@@ -136,14 +141,10 @@ impl ReleaseSumsManifest {
             by_entry.insert(name_norm.to_string(), hash_lower.clone());
 
             if let Some(base) = Path::new(name_norm).file_name().and_then(|s| s.to_str()) {
-                match by_basename.get(base) {
-                    None => {
-                        by_basename.insert(base.to_string(), BasenameEntry::Unique(hash_lower));
-                    }
-                    Some(BasenameEntry::Unique(prev)) if prev == &hash_lower => {}
-                    Some(_) => {
-                        by_basename.insert(base.to_string(), BasenameEntry::Ambiguous);
-                    }
+                let entries = by_basename.entry(base.to_string()).or_default();
+                let item = (name_norm.to_string(), hash_lower);
+                if !entries.contains(&item) {
+                    entries.push(item);
                 }
             }
         }
@@ -157,11 +158,13 @@ impl ReleaseSumsManifest {
             return Self::parse_str(&raw, &path.display().to_string());
         }
         if path.is_dir() {
-            let direct = path.join("SHA256SUMS");
-            if direct.is_file() {
-                let raw = fs::read_to_string(&direct)
-                    .map_err(|e| format!("read {}: {e}", direct.display()))?;
-                return Self::parse_str(&raw, &direct.display().to_string());
+            for preferred in ["BINARIES.SHA256SUMS", "SHA256SUMS"] {
+                let candidate = path.join(preferred);
+                if candidate.is_file() {
+                    let raw = fs::read_to_string(&candidate)
+                        .map_err(|e| format!("read {}: {e}", candidate.display()))?;
+                    return Self::parse_str(&raw, &candidate.display().to_string());
+                }
             }
             let mut sum_files: Vec<PathBuf> = fs::read_dir(path)
                 .map_err(|e| format!("read_dir {}: {e}", path.display()))?
@@ -171,7 +174,7 @@ impl ReleaseSumsManifest {
             sum_files.sort();
             if sum_files.is_empty() {
                 return Err(format!(
-                    "no SHA256SUMS or *.sha256 files found in {}",
+                    "no BINARIES.SHA256SUMS, SHA256SUMS, or *.sha256 files found in {}",
                     path.display()
                 ));
             }
@@ -218,23 +221,42 @@ impl ReleaseSumsManifest {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(norm);
-        match self.by_basename.get(base) {
-            Some(BasenameEntry::Unique(expected)) => {
-                if expected == &actual_lower {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "SHA-256 mismatch for `{base}`: expected {expected}, got {actual_lower}"
-                    ))
-                }
-            }
-            Some(BasenameEntry::Ambiguous) => Err(format!(
-                "ambiguous SHA256SUMS entries for basename `{base}`; cannot verify fail-closed"
-            )),
-            None => Err(format!(
+        let Some(entries) = self.by_basename.get(base) else {
+            return Err(format!(
                 "binary `{base}` is not listed in release SHA256SUMS manifest"
-            )),
+            ));
+        };
+        let unique_hashes: std::collections::BTreeSet<&str> =
+            entries.iter().map(|(_, h)| h.as_str()).collect();
+        if unique_hashes.len() == 1 {
+            let expected = *unique_hashes.iter().next().unwrap();
+            if expected == actual_lower {
+                return Ok(());
+            }
+            return Err(format!(
+                "SHA-256 mismatch for `{base}`: expected {expected}, got {actual_lower}"
+            ));
         }
+        let tokens = current_host_platform_tokens();
+        let host_matches: Vec<&str> = entries
+            .iter()
+            .filter(|(entry_name, _)| tokens.iter().any(|tok| entry_name.contains(tok)))
+            .map(|(_, h)| h.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if host_matches.len() == 1 {
+            let expected = host_matches[0];
+            if expected == actual_lower {
+                return Ok(());
+            }
+            return Err(format!(
+                "SHA-256 mismatch for `{base}` (host platform): expected {expected}, got {actual_lower}"
+            ));
+        }
+        Err(format!(
+            "ambiguous SHA256SUMS entries for basename `{base}`; cannot verify fail-closed"
+        ))
     }
 
     pub fn verify_file(&self, path: &Path, actual_sha256: &str) -> Result<(), String> {
@@ -242,6 +264,16 @@ impl ReleaseSumsManifest {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("binary path has no filename: {}", path.display()))?;
+        if let Some(parent_name) = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+        {
+            let parent_rel = format!("{parent_name}/{base}");
+            if self.by_entry.contains_key(&parent_rel) {
+                return self.verify_hash(&parent_rel, actual_sha256);
+            }
+        }
         self.verify_hash(base, actual_sha256)
     }
 }
@@ -279,9 +311,9 @@ pub fn probe_current_runner_provenance(
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
     let sha = sha256_file_hex(&exe)?;
     if let Some(manifest) = sums
-        && manifest.verify_hash(bin_name, &sha).is_err()
+        && manifest.verify_file(&exe, &sha).is_err()
     {
-        manifest.verify_file(&exe, &sha)?;
+        manifest.verify_hash(bin_name, &sha)?;
     }
     Ok((version_string(bin_name), sha))
 }
@@ -303,7 +335,8 @@ pub fn verify_tag_cargo_parity(tag: &str, cargo_version: &str) -> Result<(), Str
 }
 
 /// Audits a repository or directory for any `.py` files (fail-closed).
-/// Uses `git ls-files '*.py'` when `.git` is present; otherwise walks directory excluding `.git` and `target`.
+/// Uses `git ls-files --cached --others --exclude-standard -- '*.py'` when `.git` is present
+/// so both tracked and untracked non-ignored `.py` files are caught; otherwise walks directory.
 pub fn audit_zero_python_files(repo_root: &Path) -> Result<(), String> {
     if !repo_root.is_dir() {
         return Err(format!(
@@ -315,7 +348,14 @@ pub fn audit_zero_python_files(repo_root: &Path) -> Result<(), String> {
         let out = Command::new("git")
             .arg("-C")
             .arg(repo_root)
-            .args(["ls-files", "*.py"])
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.py",
+            ])
             .output()
             .map_err(|e| format!("git ls-files in {}: {e}", repo_root.display()))?;
         if !out.status.success() {
@@ -398,4 +438,85 @@ pub fn extract_cargo_toml_version(raw: &str) -> Result<String, String> {
         }
     }
     Err("could not find literal package/workspace.package version in Cargo.toml".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_platform_binaries_manifest_verifies_host_and_rejects_mismatch() {
+        let mac_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+        let x86_hash = "2222222222222222222222222222222222222222222222222222222222222222";
+        let arm_hash = "3333333333333333333333333333333333333333333333333333333333333333";
+        let raw = format!(
+            "{mac_hash}  veil-arena-0.17.0-macos-arm64/veil-arena-resilience\n\
+             {x86_hash}  veil-arena-0.17.0-linux-x86_64-gnu/veil-arena-resilience\n\
+             {arm_hash}  veil-arena-0.17.0-linux-aarch64-gnu/veil-arena-resilience\n"
+        );
+        let manifest = ReleaseSumsManifest::parse_str(&raw, "BINARIES.SHA256SUMS").unwrap();
+
+        // Exact <parent_dir>/<basename> match works for any platform archive layout
+        manifest
+            .verify_file(
+                Path::new("/tmp/veil-arena-0.17.0-linux-aarch64-gnu/veil-arena-resilience"),
+                arm_hash,
+            )
+            .unwrap();
+        assert!(
+            manifest
+                .verify_file(
+                    Path::new("/tmp/veil-arena-0.17.0-linux-aarch64-gnu/veil-arena-resilience"),
+                    x86_hash,
+                )
+                .is_err()
+        );
+
+        // Basename-only lookup disambiguates strictly to the current host platform
+        let expected_host_hash = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => Some(mac_hash),
+            ("linux", "x86_64") => Some(x86_hash),
+            ("linux", "aarch64") => Some(arm_hash),
+            _ => None,
+        };
+        if let Some(expected) = expected_host_hash {
+            manifest
+                .verify_hash("veil-arena-resilience", expected)
+                .unwrap();
+            assert!(
+                manifest
+                    .verify_hash(
+                        "veil-arena-resilience",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn zero_python_audit_rejects_untracked_python_in_git_repo() {
+        let tmp =
+            std::env::temp_dir().join(format!("veil-arena-git-py-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("scripts")).unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .arg("init")
+            .arg("--quiet")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Clean repo passes
+        audit_zero_python_files(&tmp).unwrap();
+
+        // Untracked .py file must fail closed
+        fs::write(tmp.join("scripts/untracked.py"), "print('hi')\n").unwrap();
+        let err = audit_zero_python_files(&tmp).unwrap_err();
+        assert!(err.contains("scripts/untracked.py"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
