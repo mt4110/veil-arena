@@ -12,6 +12,7 @@ use resilience::lv9_suite::{Lv9SuiteOptions, execute_lv9_suite};
 use resilience::lv10_suite::{Lv10SuiteOptions, execute_lv10_suite};
 use resilience::lv11_suite::{Lv11SuiteOptions, execute_lv11_suite};
 use resilience::lv12_suite::{Lv12SuiteOptions, execute_lv12_suite};
+use resilience::lv13_suite::{Lv13SuiteOptions, execute_lv13_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
@@ -63,6 +64,8 @@ USAGE:
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience lv12-suite --out DIR --evidence-dir PATH
                                   [--supply-chain-repo PATH ...]
+                                  [--check-no-python-dir PATH ...] [--skip-bft-anchor]
+  veil-arena-resilience lv13-suite --out DIR --evidence-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
@@ -1862,6 +1865,75 @@ fn cmd_lv12_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv13_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut evidence_dir: Option<PathBuf> = None;
+    let mut check_no_python_dirs = Vec::new();
+    let mut skip_bft_anchor = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skip-bft-anchor" => {
+                skip_bft_anchor = true;
+                i += 1;
+            }
+            opt => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {opt}");
+                    return 2;
+                };
+                match opt {
+                    "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+                    "--evidence-dir" if evidence_dir.is_none() => {
+                        evidence_dir = Some(PathBuf::from(val))
+                    }
+                    "--check-no-python-dir" => check_no_python_dirs.push(PathBuf::from(val)),
+                    other => {
+                        eprintln!("unknown or duplicate option: {other}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let (Some(out_dir), Some(evidence_dir)) = (out_dir, evidence_dir) else {
+        eprintln!("--out and --evidence-dir are required");
+        return 2;
+    };
+
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv13SuiteOptions {
+        out_dir,
+        evidence_dir,
+        check_no_python_dirs,
+        skip_bft_anchor,
+        self_bin,
+    };
+    match execute_lv13_suite(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv13-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -1887,6 +1959,7 @@ fn main() {
         Some("lv10-suite") => cmd_lv10_suite(&args[1..]),
         Some("lv11-suite") => cmd_lv11_suite(&args[1..]),
         Some("lv12-suite") => cmd_lv12_suite(&args[1..]),
+        Some("lv13-suite") => cmd_lv13_suite(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),
