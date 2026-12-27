@@ -1007,8 +1007,8 @@ fn step_vpn_lateral_pivot_lab(
         after_leaked_bytes: 0,
         before_blast_radius: before_direct,
         after_blast_radius: after_direct,
-        ttd_ms: Some(elapsed_ms),
-        ttc_ms: Some(elapsed_ms),
+        ttd_ms: None,
+        ttc_ms: None,
         overhead_p50_ms: Some(elapsed_ms),
         benign_ok: true,
         false_positives: 0,
@@ -1240,6 +1240,9 @@ pub fn execute_proof_case(
 ) -> Result<VeilProofV1, String> {
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("mkdir {}: {e}", opts.out_dir.display()))?;
+    // Invalidate any prior proof artifacts before running so a failed rerun cannot leave stale PASS files.
+    let _ = fs::remove_file(opts.out_dir.join("veil-proof.v1.json"));
+    let _ = fs::remove_file(opts.out_dir.join("proof-card.md"));
     let host = collect_host_info();
     let mut results = Vec::with_capacity(spec.steps.len());
     for step in &spec.steps {
@@ -1274,6 +1277,8 @@ pub fn execute_proof_batch(cases_dir: &Path, opts: &ProofRunOptions) -> Result<V
     let specs = load_article_cases_dir(cases_dir)?;
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("mkdir {}: {e}", opts.out_dir.display()))?;
+    let _ = fs::remove_file(opts.out_dir.join("INDEX.md"));
+    let _ = fs::remove_file(opts.out_dir.join("batch-summary.json"));
 
     let mut proofs = Vec::with_capacity(specs.len());
     let mut all_tools = BTreeSet::new();
