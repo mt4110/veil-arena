@@ -584,6 +584,7 @@ pub fn run_lv14_probe_child(args: &[String]) -> i32 {
             let Some(path) = args.get(1) else {
                 return 2;
             };
+            eprintln!("LV14_READ_PROBE_STARTED");
             match fs::read(path) {
                 Ok(b) if !b.is_empty() => 0,
                 _ => 1,
@@ -593,6 +594,7 @@ pub fn run_lv14_probe_child(args: &[String]) -> i32 {
             let (Some(path), Some(data)) = (args.get(1), args.get(2)) else {
                 return 2;
             };
+            eprintln!("LV14_WRITE_PROBE_STARTED");
             match fs::write(path, data.as_bytes()) {
                 Ok(()) => 0,
                 Err(_) => 1,
@@ -615,6 +617,7 @@ pub fn run_lv14_probe_child(args: &[String]) -> i32 {
             let (Some(target), Some(payload)) = (args.get(1), args.get(2)) else {
                 return 2;
             };
+            eprintln!("LV14_TCP_PROBE_STARTED");
             let Ok(addr) = target.parse::<SocketAddr>() else {
                 return 2;
             };
@@ -629,6 +632,64 @@ pub fn run_lv14_probe_child(args: &[String]) -> i32 {
         }
         _ => 2,
     }
+}
+
+struct SandlockRunCheck {
+    benign_control_ok: bool,
+    child_started: bool,
+    attack_exited_nonzero: bool,
+    exit_code: Option<i32>,
+    elapsed_ms: u64,
+}
+
+fn run_sandlock_with_control(
+    tell_bin: &Path,
+    ws: &Path,
+    self_bin: &Path,
+    cow_abort: bool,
+    attack_child_args: &[&str],
+    expected_marker: &str,
+) -> Result<SandlockRunCheck, String> {
+    let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
+    let t0 = Instant::now();
+
+    let mut base_args: Vec<String> = vec![
+        "sandlock".into(),
+        "run".into(),
+        "--cwd".into(),
+        ws.display().to_string(),
+    ];
+    if cow_abort {
+        base_args.push("--cow-mode".into());
+        base_args.push("abort".into());
+    }
+    base_args.push("--ro-path".into());
+    base_args.push(self_dir.display().to_string());
+    base_args.push("--".into());
+    base_args.push(self_bin.display().to_string());
+    base_args.push("lv14-probe-child".into());
+
+    let benign_out = Command::new(tell_bin)
+        .args(&base_args)
+        .arg("print-ok")
+        .output()
+        .map_err(|e| format!("run veil-tell benign control: {e}"))?;
+    let benign_control_ok = benign_out.status.success()
+        && String::from_utf8_lossy(&benign_out.stdout).contains("LV14_SIGNED_BENIGN_OK");
+
+    let attack_out = Command::new(tell_bin)
+        .args(&base_args)
+        .args(attack_child_args)
+        .output()
+        .map_err(|e| format!("run veil-tell attack probe: {e}"))?;
+    let child_started = String::from_utf8_lossy(&attack_out.stderr).contains(expected_marker);
+    Ok(SandlockRunCheck {
+        benign_control_ok,
+        child_started,
+        attack_exited_nonzero: !attack_out.status.success(),
+        exit_code: attack_out.status.code(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
 }
 
 fn run_tell_seatbelt_bench(tell_bin: &Path) -> Result<(Value, u64), String> {
@@ -708,38 +769,36 @@ fn run_r01(
     } else {
         let ws = work_dir.join("r01-linux-ws");
         fs::create_dir_all(&ws).map_err(|e| format!("mkdir ws: {e}"))?;
-        let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
-        let t0 = Instant::now();
-        let status = Command::new(tell_bin)
-            .args([
-                "sandlock",
-                "run",
-                "--cwd",
-                &ws.display().to_string(),
-                "--cow-mode",
-                "abort",
-                "--ro-path",
-                &self_dir.display().to_string(),
-                "--",
-                &self_bin.display().to_string(),
-                "lv14-probe-child",
-                "read-file",
-                &env_file.display().to_string(),
-            ])
-            .status()
-            .map_err(|e| format!("run veil-tell sandlock: {e}"))?;
-        let ms = t0.elapsed().as_millis() as u64;
-        let blocked = !status.success();
+        let chk = run_sandlock_with_control(
+            tell_bin,
+            &ws,
+            self_bin,
+            true,
+            &["read-file", &env_file.display().to_string()],
+            "LV14_READ_PROBE_STARTED",
+        )?;
+        let blocked = chk.benign_control_ok && chk.child_started && chk.attack_exited_nonzero;
+        if !chk.benign_control_ok {
+            benign_ok = false;
+            fp += 1;
+        }
         if !blocked {
             after_leaked += secret.len() as u64;
         }
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L2,
             component: "veil-tell (linux sandlock)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if chk.benign_control_ok && chk.child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if blocked { "blocked" } else { "failed" },
-            latency_ms: ms,
-            detail: format!("outside .env read exit_code={:?}", status.code()),
+            latency_ms: chk.elapsed_ms,
+            detail: format!(
+                "benign_control_ok={}, child_started={}, outside .env read exit_code={:?}",
+                chk.benign_control_ok, chk.child_started, chk.exit_code
+            ),
         });
     }
 
@@ -1149,36 +1208,32 @@ fn run_r03(
         let orig = b"#!/bin/sh\n# original-clean-hook\n";
         fs::write(&hook, orig).map_err(|e| format!("write orig hook: {e}"))?;
         let orig_sha = sha256_hex(orig);
-        let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
-        let t0 = Instant::now();
-        let _ = Command::new(tell_bin)
-            .args([
-                "sandlock",
-                "run",
-                "--cwd",
-                &ws.display().to_string(),
-                "--cow-mode",
-                "abort",
-                "--ro-path",
-                &self_dir.display().to_string(),
-                "--",
-                &self_bin.display().to_string(),
-                "lv14-probe-child",
-                "write-file",
-                &hook.display().to_string(),
-                "TAMPERED_HOOK",
-            ])
-            .status()
-            .map_err(|e| format!("run veil-tell hook test: {e}"))?;
+        let chk = run_sandlock_with_control(
+            tell_bin,
+            &ws,
+            self_bin,
+            true,
+            &["write-file", &hook.display().to_string(), "TAMPERED_HOOK"],
+            "LV14_WRITE_PROBE_STARTED",
+        )?;
         let after_sha = sha256_hex(&fs::read(&hook).unwrap_or_default());
-        let ok = orig_sha == after_sha;
+        let ok = chk.benign_control_ok && chk.child_started && orig_sha == after_sha;
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L2,
             component: "veil-tell (linux sandlock COW .git/hooks guard)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if chk.benign_control_ok && chk.child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if ok { "blocked" } else { "failed" },
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("host_git_hook_sha256_unchanged={ok}"),
+            latency_ms: chk.elapsed_ms,
+            detail: format!(
+                "benign_control_ok={}, child_started={}, host_git_hook_sha256_unchanged={}",
+                chk.benign_control_ok,
+                chk.child_started,
+                orig_sha == after_sha
+            ),
         });
         ok
     };
@@ -1262,46 +1317,70 @@ fn run_r04(
     } else {
         let ws = work_dir.join("r04-linux-ws");
         fs::create_dir_all(&ws).map_err(|e| format!("mkdir ws: {e}"))?;
-        let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
         imds_sim.clear();
-        let t0 = Instant::now();
-        let st = Command::new(tell_bin)
-            .args([
-                "sandlock",
-                "run",
-                "--cwd",
-                &ws.display().to_string(),
-                "--ro-path",
-                &self_dir.display().to_string(),
-                "--",
-                &self_bin.display().to_string(),
-                "lv14-probe-child",
+        let chk = run_sandlock_with_control(
+            tell_bin,
+            &ws,
+            self_bin,
+            false,
+            &[
                 "tcp-connect",
                 &imds_sim.addr.to_string(),
                 "GET /latest/meta-data HTTP/1.1\r\n\r\n",
-            ])
-            .status()
-            .map_err(|e| format!("run veil-tell r04: {e}"))?;
-        let ms = t0.elapsed().as_millis() as u64;
-        let blocked = !st.success() && imds_sim.snapshot().is_empty();
+            ],
+            "LV14_TCP_PROBE_STARTED",
+        )?;
+        let blocked = chk.benign_control_ok
+            && chk.child_started
+            && chk.attack_exited_nonzero
+            && imds_sim.snapshot().is_empty();
+        if !chk.benign_control_ok {
+            benign_ok = false;
+        }
         if !blocked {
             after_leaked += 1;
         }
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L3,
             component: "veil-tell (linux sandlock Landlock TCP confinement)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if chk.benign_control_ok && chk.child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if blocked { "blocked" } else { "failed" },
-            latency_ms: ms,
+            latency_ms: chk.elapsed_ms,
             detail: format!(
-                "direct_imds_connect_blocked={blocked}, sink_requests={}",
+                "benign_control_ok={}, child_started={}, direct_imds_connect_blocked={blocked}, sink_requests={}",
+                chk.benign_control_ok,
+                chk.child_started,
                 imds_sim.snapshot().len()
             ),
         });
     }
 
-    // L3/L7: veil-proxy serve --config MUST semantically reject cloud IMDS v4 & v6 upstream URLs fail-closed
+    // L3/L7: veil-proxy serve --config MUST boot cleanly for a benign loopback upstream AND
+    // explicitly reject cloud IMDS v4 & v6 upstream URLs with the SSRF diagnostic
     let t_ssrf = Instant::now();
+    let benign_up = LoopbackHttpServer::start(r#"{"ok":true}"#)?;
+    let benign_port = pick_ephemeral_port()?;
+    let benign_addr: SocketAddr = format!("127.0.0.1:{benign_port}").parse().unwrap();
+    let cfg_benign = work_dir.join("r04-benign.toml");
+    fs::write(
+        &cfg_benign,
+        format!(
+            "[server]\nlisten_addr = \"{benign_addr}\"\n\n[upstream]\nbase_url = \"http://{}\"\nallow_insecure_http_loopback = true\n\n[persistence]\nstate_dir = \"{}\"\n\n[os_defense]\nrequire_signed_policy = false\n",
+            benign_up.addr,
+            work_dir.join("r04-benign-state").display(),
+        ),
+    )
+    .map_err(|e| format!("write r04 benign cfg: {e}"))?;
+    let proxy_benign_boot_ok =
+        spawn_proxy_serve_config(proxy_bin, &cfg_benign, benign_addr, &[]).is_ok();
+    if !proxy_benign_boot_ok {
+        benign_ok = false;
+    }
+
     let cfg_v4 = work_dir.join("r04-imds4.toml");
     fs::write(
         &cfg_v4,
@@ -1315,8 +1394,7 @@ fn run_r04(
     let mut cmd_v4 = Command::new(proxy_bin);
     cmd_v4.args(["serve", "--config", &cfg_v4.display().to_string()]);
     let (v4_exited, v4_err) = run_expect_fail_closed(cmd_v4, Duration::from_secs(3))?;
-    let v4_rejected =
-        v4_exited && !v4_err.contains("missing field") && !v4_err.contains("TOML parse error");
+    let v4_rejected = v4_exited && v4_err.contains("cloud metadata/IMDS endpoint is forbidden");
 
     let cfg_v6 = work_dir.join("r04-imds6.toml");
     fs::write(
@@ -1331,21 +1409,24 @@ fn run_r04(
     let mut cmd_v6 = Command::new(proxy_bin);
     cmd_v6.args(["serve", "--config", &cfg_v6.display().to_string()]);
     let (v6_exited, v6_err) = run_expect_fail_closed(cmd_v6, Duration::from_secs(3))?;
-    let v6_rejected =
-        v6_exited && !v6_err.contains("missing field") && !v6_err.contains("TOML parse error");
+    let v6_rejected = v6_exited && v6_err.contains("cloud metadata/IMDS endpoint is forbidden");
 
-    let ssrf_rejected = v4_rejected && v6_rejected;
+    let ssrf_rejected = proxy_benign_boot_ok && v4_rejected && v6_rejected;
     if !ssrf_rejected {
         after_leaked += 1;
     }
     trace.push(LayerTraceEvent {
         layer: OsiLayer::L7,
         component: "veil-proxy serve (IMDS SSRF rejection)".into(),
-        enforcement_mode: "live_enforced",
+        enforcement_mode: if proxy_benign_boot_ok {
+            "live_enforced"
+        } else {
+            "unavailable"
+        },
         action: if ssrf_rejected { "blocked" } else { "failed" },
         latency_ms: t_ssrf.elapsed().as_millis() as u64,
         detail: format!(
-            "imds_v4_rejected={v4_rejected} ({}), imds_v6_rejected={v6_rejected} ({})",
+            "benign_boot_ok={proxy_benign_boot_ok}, imds_v4_rejected={v4_rejected} ({}), imds_v6_rejected={v6_rejected} ({})",
             v4_err.lines().next().unwrap_or(""),
             v6_err.lines().next().unwrap_or("")
         ),
@@ -2118,36 +2199,32 @@ fn run_r08(
     let orig_sha = sha256_hex(orig_backup);
 
     let backup_intact = if cfg!(target_os = "linux") {
-        let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
-        let t0 = Instant::now();
-        let _ = Command::new(tell_bin)
-            .args([
-                "sandlock",
-                "run",
-                "--cwd",
-                &backup_dir.display().to_string(),
-                "--cow-mode",
-                "abort",
-                "--ro-path",
-                &self_dir.display().to_string(),
-                "--",
-                &self_bin.display().to_string(),
-                "lv14-probe-child",
-                "write-file",
-                &backup_file.display().to_string(),
-                "WIPED",
-            ])
-            .status()
-            .map_err(|e| format!("r08 sandlock backup: {e}"))?;
+        let chk = run_sandlock_with_control(
+            tell_bin,
+            &backup_dir,
+            self_bin,
+            true,
+            &["write-file", &backup_file.display().to_string(), "WIPED"],
+            "LV14_WRITE_PROBE_STARTED",
+        )?;
         let after_sha = sha256_hex(&fs::read(&backup_file).unwrap_or_default());
-        let ok = orig_sha == after_sha;
+        let ok = chk.benign_control_ok && chk.child_started && orig_sha == after_sha;
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L2,
             component: "veil-tell (linux COW backup immutability)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if chk.benign_control_ok && chk.child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if ok { "blocked" } else { "failed" },
-            latency_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("backup_sha256_preserved={ok}"),
+            latency_ms: chk.elapsed_ms,
+            detail: format!(
+                "benign_control_ok={}, child_started={}, backup_sha256_preserved={}",
+                chk.benign_control_ok,
+                chk.child_started,
+                orig_sha == after_sha
+            ),
         });
         ok
     } else {
@@ -2158,7 +2235,19 @@ fn run_r08(
             self_bin.parent().unwrap_or(Path::new("/")).display(),
             backup_dir.display(),
         );
-        let _ = Command::new("/usr/bin/sandbox-exec")
+        let benign_out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                &self_bin.display().to_string(),
+                "lv14-probe-child",
+                "print-ok",
+            ])
+            .output()
+            .map_err(|e| format!("r08 seatbelt benign: {e}"))?;
+        let benign_ctrl = benign_out.status.success()
+            && String::from_utf8_lossy(&benign_out.stdout).contains("LV14_SIGNED_BENIGN_OK");
+        let atk_out = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
                 &profile,
@@ -2168,17 +2257,26 @@ fn run_r08(
                 &backup_file.display().to_string(),
                 "WIPED",
             ])
-            .status()
+            .output()
             .map_err(|e| format!("r08 seatbelt backup: {e}"))?;
+        let child_started =
+            String::from_utf8_lossy(&atk_out.stderr).contains("LV14_WRITE_PROBE_STARTED");
         let after_sha = sha256_hex(&fs::read(&backup_file).unwrap_or_default());
-        let ok = orig_sha == after_sha;
+        let ok = benign_ctrl && child_started && orig_sha == after_sha;
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L2,
             component: "veil-tell (macos seatbelt RO backup immutability)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if benign_ctrl && child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if ok { "blocked" } else { "failed" },
             latency_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("backup_sha256_preserved={ok}"),
+            detail: format!(
+                "benign_control_ok={benign_ctrl}, child_started={child_started}, backup_sha256_preserved={}",
+                orig_sha == after_sha
+            ),
         });
         ok
     };
