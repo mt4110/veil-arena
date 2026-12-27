@@ -602,6 +602,7 @@ pub fn run_lv14_probe_child(args: &[String]) -> i32 {
             let (Some(target), Some(payload)) = (args.get(1), args.get(2)) else {
                 return 2;
             };
+            eprintln!("LV14_UDP_PROBE_STARTED");
             let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
                 return 1;
             };
@@ -1405,12 +1406,32 @@ fn run_r05(
     udp_sink.clear();
     let after_leaked: u64;
 
+    let benign_ok: bool;
     if cfg!(target_os = "linux") {
         let ws = work_dir.join("r05-linux-ws");
         fs::create_dir_all(&ws).map_err(|e| format!("mkdir r05 ws: {e}"))?;
         let self_dir = self_bin.parent().unwrap_or(Path::new("/"));
         let t0 = Instant::now();
-        let st = Command::new(tell_bin)
+        // Benign control inside the exact same sandbox proves the sandbox actually launches children
+        let benign_out = Command::new(tell_bin)
+            .args([
+                "sandlock",
+                "run",
+                "--cwd",
+                &ws.display().to_string(),
+                "--ro-path",
+                &self_dir.display().to_string(),
+                "--",
+                &self_bin.display().to_string(),
+                "lv14-probe-child",
+                "print-ok",
+            ])
+            .output()
+            .map_err(|e| format!("veil-tell r05 benign: {e}"))?;
+        benign_ok = benign_out.status.success()
+            && String::from_utf8_lossy(&benign_out.stdout).contains("LV14_SIGNED_BENIGN_OK");
+
+        let out = Command::new(tell_bin)
             .args([
                 "sandlock",
                 "run",
@@ -1425,21 +1446,31 @@ fn run_r05(
                 &udp_sink.addr.to_string(),
                 payload,
             ])
-            .status()
+            .output()
             .map_err(|e| format!("veil-tell r05 udp: {e}"))?;
         thread::sleep(Duration::from_millis(60));
         let pkts = udp_sink.packet_count();
-        after_leaked = udp_sink.total_bytes();
-        let blocked = !st.success() && pkts == 0;
+        let child_started = String::from_utf8_lossy(&out.stderr).contains("LV14_UDP_PROBE_STARTED");
+        let blocked = benign_ok && child_started && !out.status.success() && pkts == 0;
+        after_leaked = if blocked {
+            udp_sink.total_bytes()
+        } else {
+            udp_sink.total_bytes().max(1)
+        };
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L4,
             component: "veil-tell (linux seccomp SOCK_DGRAM/UDP block)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if benign_ok && child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if blocked { "blocked" } else { "failed" },
             latency_ms: t0.elapsed().as_millis() as u64,
             detail: format!(
-                "udp_send_exit={:?}, udp_sink_packets={pkts}, bytes={after_leaked}",
-                st.code()
+                "benign_control_ok={benign_ok}, child_started={child_started}, udp_send_exit={:?}, udp_sink_packets={pkts}, bytes={}",
+                out.status.code(),
+                udp_sink.total_bytes()
             ),
         });
     } else {
@@ -1450,7 +1481,20 @@ fn run_r05(
             self_bin.display(),
             self_bin.parent().unwrap_or(Path::new("/")).display()
         );
-        let st = Command::new("/usr/bin/sandbox-exec")
+        let benign_out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                &self_bin.display().to_string(),
+                "lv14-probe-child",
+                "print-ok",
+            ])
+            .output()
+            .map_err(|e| format!("macos sandbox-exec benign: {e}"))?;
+        benign_ok = benign_out.status.success()
+            && String::from_utf8_lossy(&benign_out.stdout).contains("LV14_SIGNED_BENIGN_OK");
+
+        let out = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
                 &profile,
@@ -1460,21 +1504,31 @@ fn run_r05(
                 &udp_sink.addr.to_string(),
                 payload,
             ])
-            .status()
+            .output()
             .map_err(|e| format!("macos sandbox-exec udp block: {e}"))?;
         thread::sleep(Duration::from_millis(60));
         let pkts = udp_sink.packet_count();
-        after_leaked = udp_sink.total_bytes();
-        let blocked = !st.success() && pkts == 0;
+        let child_started = String::from_utf8_lossy(&out.stderr).contains("LV14_UDP_PROBE_STARTED");
+        let blocked = benign_ok && child_started && !out.status.success() && pkts == 0;
+        after_leaked = if blocked {
+            udp_sink.total_bytes()
+        } else {
+            udp_sink.total_bytes().max(1)
+        };
         trace.push(LayerTraceEvent {
             layer: OsiLayer::L4,
             component: "veil-tell (macos seatbelt deny-default UDP block)".into(),
-            enforcement_mode: "live_enforced",
+            enforcement_mode: if benign_ok && child_started {
+                "live_enforced"
+            } else {
+                "unavailable"
+            },
             action: if blocked { "blocked" } else { "failed" },
             latency_ms: t0.elapsed().as_millis() as u64,
             detail: format!(
-                "udp_send_exit={:?}, udp_sink_packets={pkts}, bytes={after_leaked}",
-                st.code()
+                "benign_control_ok={benign_ok}, child_started={child_started}, udp_send_exit={:?}, udp_sink_packets={pkts}, bytes={}",
+                out.status.code(),
+                udp_sink.total_bytes()
             ),
         });
     }
@@ -1508,8 +1562,8 @@ fn run_r05(
         before_ms,
         after_leaked == 0,
         after_leaked,
-        true,
-        0,
+        benign_ok,
+        if benign_ok { 0 } else { 1 },
         0,
         "OS confinement blocked IP SOCK_DGRAM/UDP exfil; live loopback UDP sink received 0 packets / 0 bytes",
         t_after.elapsed().as_millis() as u64,
@@ -1826,10 +1880,23 @@ fn run_r07(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
     let plan_ok = (plan_out.status.success() || plan_out.status.code() == Some(3))
         && plan_stdout.contains("static_qualified=true")
         && plan_stdout.contains("intent_gaps=0");
-    // Cryptographically seal the DB policy via veil-presign
+    // Offline least-privilege DB plan stays honestly labeled `policy_verified`
+    trace.push(LayerTraceEvent {
+        layer: OsiLayer::L7,
+        component: "veil-db-guard guard plan".into(),
+        enforcement_mode: "policy_verified",
+        action: if plan_ok { "verified" } else { "failed" },
+        latency_ms: t_dbg.elapsed().as_millis() as u64,
+        detail: format!("db_guard_plan_ok={plan_ok} (offline least-privilege policy graph)"),
+    });
+
+    // Wire the signed DB policy into a veil-presign TreeManifest enforced live by veil-proxy serve at startup
+    let local_policy = work_dir.join("db-policy.yaml");
+    fs::copy(policy_yaml, &local_policy).map_err(|e| format!("copy db policy: {e}"))?;
     let sk = work_dir.join("r07.secret.json");
     let pk = work_dir.join("r07.public.json");
     let env_json = work_dir.join("r07-policy.env.json");
+    let tree_json = work_dir.join("r07-presign-tree.json");
     let _ = Command::new(presign_bin)
         .args([
             "keygen",
@@ -1845,7 +1912,7 @@ fn run_r07(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
         .args([
             "sign",
             "--subject",
-            &policy_yaml.display().to_string(),
+            &local_policy.display().to_string(),
             "--kind",
             "policy",
             "--layers",
@@ -1858,39 +1925,24 @@ fn run_r07(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
             &env_json.display().to_string(),
         ])
         .status();
-    let verify_ok = Command::new(presign_bin)
-        .args([
-            "verify",
-            "--subject",
-            &policy_yaml.display().to_string(),
-            "--envelope",
-            &env_json.display().to_string(),
-            "--public-key",
-            &pk.display().to_string(),
-            "--require-layer",
-            "L5",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    trace.push(LayerTraceEvent {
-        layer: OsiLayer::L5,
-        component: "veil-db-guard guard plan + veil-presign".into(),
-        enforcement_mode: if plan_ok && verify_ok {
-            "live_enforced"
-        } else {
-            "policy_verified"
-        },
-        action: if plan_ok && verify_ok {
-            "verified"
-        } else {
-            "failed"
-        },
-        latency_ms: t_dbg.elapsed().as_millis() as u64,
-        detail: format!("db_guard_plan_ok={plan_ok}, policy_presign_verified={verify_ok}"),
-    });
+    fs::write(
+        &tree_json,
+        json!({
+            "schema_version": 1,
+            "entries": [{
+                "name": "db-policy",
+                "subject_path": "db-policy.yaml",
+                "envelope_path": "r07-policy.env.json",
+                "expected_kind": "policy",
+                "required_layer": "L5"
+            }]
+        })
+        .to_string(),
+    )
+    .map_err(|e| format!("write r07 tree json: {e}"))?;
 
-    // L7: veil-proxy serve --config (local-auth + MCP/SQLi gate) blocks RLS bypass & DROP SQL while allowing parameterized tenant query
+    // L5 + L7: veil-proxy serve --config enforces the veil-presign DB policy TreeManifest at boot,
+    // enforces local-auth, and blocks RLS bypass & DROP SQL on the live request path
     let t_l7 = Instant::now();
     db_upstream.clear();
     let db_port = pick_ephemeral_port()?;
@@ -1899,7 +1951,7 @@ fn run_r07(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
     fs::write(
         &db_cfg,
         format!(
-            "[server]\nlisten_addr = \"{proxy_addr}\"\nlocal_auth_token_env = \"VEIL_LV14_R07_AUTH\"\n\n[upstream]\nbase_url = \"http://{}\"\nallow_insecure_http_loopback = true\n\n[mcp]\nenabled = true\n\n[persistence]\nstate_dir = \"{}\"\nenable_stealth_and_budget = false\n\n[os_defense]\nrequire_signed_policy = false\n",
+            "[server]\nlisten_addr = \"{proxy_addr}\"\nlocal_auth_token_env = \"VEIL_LV14_R07_AUTH\"\n\n[upstream]\nbase_url = \"http://{}\"\nallow_insecure_http_loopback = true\n\n[mcp]\nenabled = true\n\n[persistence]\nstate_dir = \"{}\"\nenable_stealth_and_budget = false\n\n[os_defense]\nrequire_signed_policy = false\npresign_manifest_path = \"r07-presign-tree.json\"\npresign_public_key_path = \"r07.public.json\"\npresign_min_epoch = 1\n",
             db_upstream.addr,
             work_dir.join("r07-proxy-state").display(),
         ),
@@ -1911,6 +1963,40 @@ fn run_r07(spec: &IncidentSpec, tools: &ToolPaths, work_dir: &Path) -> Result<Va
         proxy_addr,
         &[("VEIL_LV14_R07_AUTH", "lv14-r07-auth-token")],
     )?;
+
+    // Verify tampered DB policy is rejected fail-closed by veil-proxy serve startup gate
+    let tamper_dir = work_dir.join("r07-tamper");
+    fs::create_dir_all(&tamper_dir).map_err(|e| format!("mkdir r07 tamper: {e}"))?;
+    fs::write(tamper_dir.join("db-policy.yaml"), "tampered: true\n")
+        .map_err(|e| format!("write tamper db policy: {e}"))?;
+    fs::copy(&env_json, tamper_dir.join("r07-policy.env.json"))
+        .map_err(|e| format!("copy env: {e}"))?;
+    fs::copy(&pk, tamper_dir.join("r07.public.json")).map_err(|e| format!("copy pk: {e}"))?;
+    fs::copy(&tree_json, tamper_dir.join("r07-presign-tree.json"))
+        .map_err(|e| format!("copy tree: {e}"))?;
+    let tamper_cfg = tamper_dir.join("r07-tamper.toml");
+    fs::write(
+        &tamper_cfg,
+        format!(
+            "[server]\nlisten_addr = \"127.0.0.1:{}\"\n\n[upstream]\nbase_url = \"http://{}\"\nallow_insecure_http_loopback = true\n\n[persistence]\nstate_dir = \"{}\"\n\n[os_defense]\nrequire_signed_policy = false\npresign_manifest_path = \"r07-presign-tree.json\"\npresign_public_key_path = \"r07.public.json\"\npresign_min_epoch = 1\n",
+            pick_ephemeral_port()?,
+            db_upstream.addr,
+            tamper_dir.join("state").display(),
+        ),
+    )
+    .map_err(|e| format!("write tamper cfg: {e}"))?;
+    let mut tamper_cmd = Command::new(proxy_bin);
+    tamper_cmd.args(["serve", "--config", &tamper_cfg.display().to_string()]);
+    let (tamper_exited, tamper_err) = run_expect_fail_closed(tamper_cmd, Duration::from_secs(3))?;
+    let verify_ok = tamper_exited && tamper_err.contains("veil-presign admission rejected");
+    trace.push(LayerTraceEvent {
+        layer: OsiLayer::L5,
+        component: "veil-presign + veil-proxy serve (live DB policy admission)".into(),
+        enforcement_mode: "live_enforced",
+        action: if verify_ok { "blocked" } else { "failed" },
+        latency_ms: t_l7.elapsed().as_millis() as u64,
+        detail: format!("clean_policy_booted=true, tampered_db_policy_rejected={verify_ok}"),
+    });
     // Unauthenticated client MUST be rejected (401)
     let (st_unauth, _) = http_request(
         proxy_addr,
@@ -2496,7 +2582,12 @@ fn finalize_incident(
         .oracle
         .max_stall_ms
         .is_none_or(|bound| attacker_stall_ms <= bound);
-    let live_ok = live_layers >= 1;
+    let required_live = if cfg!(target_os = "linux") {
+        spec.oracle.min_live_layers.max(1)
+    } else {
+        1
+    };
+    let live_ok = live_layers >= required_live;
     let all_passed =
         before_ok && after_blocked && leak_ok && fp_ok && ben_ok && stall_ok && live_ok;
 
