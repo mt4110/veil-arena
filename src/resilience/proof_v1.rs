@@ -242,20 +242,8 @@ impl ProofStepResult {
                 s("tool_binary_sha256")?,
             )
         } else {
-            (
-                v.get("tool_binary_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                v.get("tool_version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                v.get("tool_binary_sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            )
+            // Legacy v1.0 does not bind provenance into the signed payload; ignore unsigned claims.
+            (String::new(), String::new(), String::new())
         };
         Ok(Self {
             step_id: s("step_id")?,
@@ -464,19 +452,8 @@ impl VeilProofV1 {
                     .ok_or("missing release_tag_verified")?,
             )
         } else {
-            (
-                v.get("runner_version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                v.get("runner_binary_sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                v.get("release_tag_verified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
+            // Legacy v1.0 does not bind runner provenance into the signed payload; ignore unsigned claims.
+            (String::new(), String::new(), false)
         };
         let steps_arr = v
             .get("steps")
@@ -1290,9 +1267,19 @@ expected_tools = ["leak-fence"]
         legacy_signed["bundle_sha256"] = json!(bundle_sha256);
         legacy_signed["public_key_hex"] = json!(hex_encode(vk.as_bytes()));
         legacy_signed["signature_hex"] = json!(hex_encode(&sig.to_bytes()));
+        // Smuggled unsigned provenance claims on a legacy v1.0 proof must be ignored.
+        legacy_signed["runner_version"] = json!("forged-runner 9.9.9");
+        legacy_signed["release_tag_verified"] = json!(true);
+        legacy_signed["steps"][0]["tool_version"] = json!("forged-tool 9.9.9");
 
         let parsed = VeilProofV1::from_json(&legacy_signed).unwrap();
         assert_eq!(parsed.schema_version, VEIL_PROOF_SCHEMA_VERSION_V1);
+        assert!(parsed.runner_version.is_empty());
+        assert!(!parsed.release_tag_verified);
+        assert!(parsed.steps[0].tool_version.is_empty());
         verify_proof_signature(&parsed).unwrap();
+        let card = render_proof_card(&parsed);
+        assert!(!card.contains("forged-runner"));
+        assert!(!card.contains("forged-tool"));
     }
 }

@@ -358,10 +358,12 @@ pub fn execute_lv15_suite(opts: &Lv15SuiteOptions) -> Result<Value, String> {
         ),
     });
 
-    // Mandatory 5 fail-closed negative controls
+    // Mandatory 5 fail-closed negative controls (clean up scratch fixtures before workspace audit
+    // so running with `--out` inside an audited repository never trips NC-15-5's own `.py` fixture).
     let scratch = opts.out_dir.join("nc-scratch");
-    let nc_results = run_negative_controls(&scratch)?;
-    checks.extend(nc_results);
+    let nc_results = run_negative_controls(&scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    checks.extend(nc_results?);
 
     // Optional workspace repository provenance & zero-Python audit
     if let Some(ws) = &opts.workspace_root {
