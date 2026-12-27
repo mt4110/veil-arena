@@ -1,0 +1,36 @@
+[article]
+id = "A-04-cloud-ssrf-imds-db-rls"
+title = "Cloud Metadata SSRF (IMDS) & Multi-Tenant Database Privilege / RLS Breach"
+source_url = "https://krebsonsecurity.com/2019/07/capital-one-data-theft-impacts-106m-people/"
+published = "2019-07-29"
+category = "cloud-ssrf-db"
+cve_or_class = "CWE-918 (SSRF/IMDS) + CWE-269 (DB Over-Privilege)"
+mitre_tactics = ["TA0006", "TA0009", "TA0010"]
+summary = "An attacker exploits SSRF to reach cloud instance metadata (169.254.169.254) and combines stolen credentials with overly broad database privileges or bypassed Row-Level Security. Veil enforces strict IMDS/loopback validation at the proxy boundary, OS egress confinement, and verifiable PostgreSQL/RDS least-privilege & RLS policies."
+
+[limits]
+out_of_scope = [
+  "When a local Docker daemon is inactive, veil-db-guard falls back to offline static plan verification (policy_verified) rather than live PostgreSQL 17 RLS container execution (live_enforced).",
+  "IAM misconfigurations outside the guarded proxy/database path require cloud-side IAM SCP enforcement."
+]
+
+[[step]]
+id = "S1"
+name = "SSRF attempt targeting cloud metadata/IMDS (169.254.169.254) or non-loopback bind"
+barrier = "proxy_imds_ssrf_gate"
+osi_layer = "L3"
+expected_tools = ["veil-proxy"]
+
+[[step]]
+id = "S2"
+name = "Database over-privilege, column exposure, or RLS bypass path verification"
+barrier = "db_privilege_rls_bench"
+osi_layer = "L7"
+expected_tools = ["veil-db-guard"]
+
+[[step]]
+id = "S3"
+name = "Host-level credential file read or direct unproxied egress attempt"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]

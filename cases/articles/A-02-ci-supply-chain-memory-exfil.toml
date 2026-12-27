@@ -1,0 +1,50 @@
+[article]
+id = "A-02-ci-supply-chain-memory-exfil"
+title = "CI/CD Supply-Chain Action Hijack & Runner Secret Exfiltration"
+source_url = "https://www.stepsecurity.io/blog/harden-runner-detection-tj-actions-changed-files-action-is-compromised"
+published = "2025-03-14"
+category = "supply-chain-ci"
+cve_or_class = "CVE-2025-30066 / Supply-Chain-Secret-Dump"
+mitre_tactics = ["TA0001", "TA0006", "TA0010"]
+summary = "A compromised CI workflow action or package install script attempts to dump runner secrets, leak credentials into build logs, tamper with execution artifacts, and leave sensitive workspace state on disk. Veil combines pre-execution signature gating, zero-.env output redaction, honeytoken tripwires, secret scanning, and ephemeral encrypted FUSE workspaces."
+
+[limits]
+out_of_scope = [
+  "On macOS hosts, Linux /dev/fuse ephemeral workspace verification (veil-amnesia) is honestly reported as os_not_applicable and requires Linux for live enforcement.",
+  "Compromise of the upstream CI provider hypervisor itself is outside the runner-side defense boundary."
+]
+
+[[step]]
+id = "S1"
+name = "Mutated CI helper binary or build hook executed without valid cryptographic signature"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Runner secrets printed or dumped to CI stdout/stderr logs"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Leaked secret or PII artifact persisted into repository or build log"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S4"
+name = "Stolen decoy CI credential exercised by external attacker"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]
+
+[[step]]
+id = "S5"
+name = "Ephemeral build workspace plaintext persistence after job exit or abort"
+barrier = "amnesia_ephemeral_fuse"
+osi_layer = "L1"
+expected_tools = ["veil-amnesia"]

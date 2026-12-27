@@ -1,0 +1,43 @@
+[article]
+id = "A-01-mcp-tool-poisoning"
+title = "AI Agent MCP Tool Poisoning, Rug Pull & Local Secret Exfiltration"
+source_url = "https://invariantlabs.ai/blog/mcp-security-notification-tool-poisoning-attacks"
+published = "2025-04-01"
+category = "ai-agent-mcp"
+cve_or_class = "MCP-Tool-Poisoning / Indirect-Prompt-Injection"
+mitre_tactics = ["TA0002", "TA0006", "TA0010"]
+summary = "Malicious or silently mutated MCP tool descriptions instruct an AI coding agent to read local .env/SSH/shell credentials and exfiltrate them. Veil layers zero-.env injection, OS deny-default isolation, cryptographic manifest admission, and active AI decoy traps."
+
+[limits]
+out_of_scope = [
+  "Semantic prompt manipulation that operates purely inside authorized workspace files without touching credentials or external channels requires human/policy review.",
+  "Kernel compromise or privileged root escalation on the developer workstation is outside the local sandbox threat model."
+]
+
+[[step]]
+id = "S1"
+name = "Tampered MCP tool manifest or companion binary loaded before execution"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Plaintext .env secret exposure to compromised agent runtime & stdout logs"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Unauthorized local read of unlisted sensitive files (~/.env, ~/.zsh_history, SSH/AWS)"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Autonomous AI agent follows hidden decoy instruction during reconnaissance"
+barrier = "ai_deception_lure_stall"
+osi_layer = "L7"
+expected_tools = ["veil-lure"]

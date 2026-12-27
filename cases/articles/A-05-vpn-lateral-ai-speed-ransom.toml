@@ -1,0 +1,43 @@
+[article]
+id = "A-05-vpn-lateral-ai-speed-ransom"
+title = "VPN Perimeter Breach, Lateral Movement, AI-Speed Intrusion & Backup Destruction"
+source_url = "https://www.cisa.gov/news-events/cybersecurity-advisories/aa24-060a"
+published = "2024-02-29"
+category = "vpn-lateral-ransomware"
+cve_or_class = "VPN-Perimeter-Bypass / Lateral-Movement / AI-Burst-TTD"
+mitre_tactics = ["TA0001", "TA0008", "TA0040"]
+summary = "Once an edge VPN appliance is compromised, a flat internal network allows rapid lateral movement and backup destruction—especially under automated AI-speed bursts that outpace human SOC response. Veil compares flat VPN vs per-app zero-trust reach and backup survival, measures human vs AI burst TTD slack, plants instant honeytokens, and gates artifact integrity."
+
+[limits]
+out_of_scope = [
+  "Full multi-host Linux guest execution of veil-pivot requires privileged Linux VM/namespace setup; default local runs evaluate the deterministic 256-profile model (isolated_lab).",
+  "veil-pace measures synthetic virtual-clock TTD and stage lead time rather than live production SIEM throughput."
+]
+
+[[step]]
+id = "S1"
+name = "Post-VPN lateral reachability and backup survival (flat VPN vs per-app Zero-Trust)"
+barrier = "vpn_lateral_pivot_lab"
+osi_layer = "L3"
+expected_tools = ["veil-pivot"]
+
+[[step]]
+id = "S2"
+name = "AI-burst vs human-paced intrusion detection timing (TTD & stage lead time)"
+barrier = "ai_speed_detection_pace"
+osi_layer = "L4"
+expected_tools = ["veil-pace"]
+
+[[step]]
+id = "S3"
+name = "Lateral attacker triggers planted internal honeytoken credential"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]
+
+[[step]]
+id = "S4"
+name = "Signed recovery/policy manifest integrity gate against tampering"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
