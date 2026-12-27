@@ -2627,3 +2627,215 @@ fn lv8_suite_audits_all_scenarios_and_catches_negative_controls() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lv9_suite_audits_all_scenarios_and_catches_negative_controls() {
+    use super::lv9_suite::{Lv9SuiteOptions, execute_lv9_suite};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "veil-arena-lv9-unit-{}-{}",
+        std::process::id(),
+        super::workload::now_ms()
+    ));
+    let m1_dir = tmp.join("m1");
+    let m2_dir = tmp.join("m2");
+    let m3_dir = tmp.join("m3");
+    let clean_repo = tmp.join("clean-repo");
+    std::fs::create_dir_all(&m1_dir).unwrap();
+    std::fs::create_dir_all(&m2_dir).unwrap();
+    std::fs::create_dir_all(&m3_dir).unwrap();
+    std::fs::create_dir_all(clean_repo.join("src")).unwrap();
+    std::fs::write(clean_repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // M1 fixtures (Q-01, Q-02)
+    let hp_m1 = serde_json::json!({
+        "q01_fuzz_and_differential": {
+            "total_fuzz_iterations": 1_000_000,
+            "total_panics": 0,
+            "total_invariant_violations": 0,
+            "live_dup_key_mcp_status": 403,
+            "live_dup_key_declass_status": 403,
+            "live_deep_nest_65_status": 403,
+            "live_bidi_key_spoof_status": 403,
+            "live_dup_singleton_header_status": 400,
+            "live_raw_cl_te_smuggling_rejected": true,
+            "live_differential_blocked_upstream_bytes": 0,
+            "live_sse_1byte_split_secret_reached_client": false,
+            "live_sse_1byte_split_aborted": true,
+            "all_passed": true
+        },
+        "q02_soak": {
+            "total_requests": 50_000,
+            "benign_total": 46_000,
+            "benign_ok": 46_000,
+            "benign_fp_rate_pct": 0.0,
+            "attack_total": 4_000,
+            "attack_blocked": 4_000,
+            "attack_upstream_bytes": 0,
+            "throughput_rps": 26_219.0,
+            "latency_p50_us": 264,
+            "latency_p99_us": 863,
+            "wal_compactions": 44,
+            "wal_reopen_verified": true,
+            "fd_delta": -3,
+            "rss_growth_after_warmup_kib": 104,
+            "all_passed": true
+        }
+    });
+    let hp_m1_path = m1_dir.join("lv9_m1_hp_ubuntu.json");
+    std::fs::write(&hp_m1_path, serde_json::to_string_pretty(&hp_m1).unwrap()).unwrap();
+    std::fs::write(
+        m1_dir.join("lv9_m1_mac.json"),
+        serde_json::to_string_pretty(&hp_m1).unwrap(),
+    )
+    .unwrap();
+
+    // M2 fixtures (Q-03, Q-04)
+    let proxy_m2 = serde_json::json!({
+        "init_generated_count": 10,
+        "doctor_clean_healthy": true,
+        "doctor_caught_bad_key_perms": true,
+        "doctor_caught_tampered_agents_md": true,
+        "doctor_caught_plaintext_secret_in_config": true,
+        "metrics_status": 200,
+        "metrics_contains_required_series": true,
+        "otel_lines_valid": 3,
+        "cef_lines_valid": 3,
+        "siem_contains_raw_secret": false,
+        "all_passed": true
+    });
+    std::fs::write(
+        m2_dir.join("lv9_m2_proxy_hp_ubuntu.json"),
+        serde_json::to_string_pretty(&proxy_m2).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        m2_dir.join("lv9_m2_proxy_mac.json"),
+        serde_json::to_string_pretty(&proxy_m2).unwrap(),
+    )
+    .unwrap();
+    let db_m2 = serde_json::json!({
+        "init_generated_count": 4,
+        "doctor_clean_healthy": true,
+        "doctor_caught_bad_perms": true,
+        "doctor_caught_rls_using_true_bypass": true,
+        "doctor_caught_hardcoded_password": true,
+        "otel_lines_exported": 2,
+        "cef_lines_exported": 2,
+        "all_passed": true
+    });
+    std::fs::write(
+        m2_dir.join("lv9_m2_db_guard_mac.json"),
+        serde_json::to_string_pretty(&db_m2).unwrap(),
+    )
+    .unwrap();
+
+    // M3 fixtures (Q-05, Q-06)
+    let kani_ok = concat!(
+        "Checking harness kani_proofs::proof_bft_quorum_intersection_prevents_equivocation...\n",
+        "VERIFICATION:- SUCCESSFUL\n",
+        "Checking harness kani_proofs::proof_declassification_strict_finite_domain...\n",
+        "VERIFICATION:- SUCCESSFUL\n",
+        "Checking harness kani_proofs::proof_memory_untrusted_never_escalates_to_instructions...\n",
+        "VERIFICATION:- SUCCESSFUL\n",
+        "Checking harness kani_proofs::proof_irreversible_taint_and_no_laundering...\n",
+        "VERIFICATION:- SUCCESSFUL\n",
+        "Checking harness kani_proofs::proof_capability_monotonic_attenuation_and_no_escalation...\n",
+        "VERIFICATION:- SUCCESSFUL\n",
+        "Complete - 5 successfully verified harnesses, 0 failures, 5 total.\n"
+    );
+    let kani_path = m3_dir.join("lv9_m3_q05_kani_hp_ubuntu.log");
+    std::fs::write(&kani_path, kani_ok).unwrap();
+
+    let cvm_x509 = serde_json::json!({
+        "valid_3tier_x509_chain_verdict": "PASS",
+        "expired_leaf_cert_verdict": "FAIL",
+        "revoked_leaf_serial_crl_verdict": "FAIL",
+        "untrusted_root_ca_verdict": "FAIL",
+        "forged_intermediate_ca_verdict": "FAIL",
+        "non_ca_intermediate_verdict": "FAIL",
+        "all_passed": true
+    });
+    std::fs::write(
+        m3_dir.join("lv9_m3_q06a_cvm_x509.json"),
+        serde_json::to_string_pretty(&cvm_x509).unwrap(),
+    )
+    .unwrap();
+
+    let exec_man = serde_json::json!({
+        "manifest_entries_count": 6,
+        "dynamic_deps_discovered": 4,
+        "valid_manifest_verified": true,
+        "tampered_manifest_rejected": true,
+        "wrong_owner_key_rejected": true,
+        "fanotify_live_report": {
+            "after_allowed_exec_ok": 10,
+            "after_rogue_exec_ok": 0,
+            "after_rogue_exec_denied": 10
+        },
+        "all_passed": true
+    });
+    std::fs::write(
+        m3_dir.join("lv9_m3_q06b_exec_manifest_hp_ubuntu.json"),
+        serde_json::to_string_pretty(&exec_man).unwrap(),
+    )
+    .unwrap();
+
+    let base_opts = Lv9SuiteOptions {
+        out_dir: tmp.join("out-pass"),
+        m1_dir,
+        m2_dir,
+        m3_dir,
+        check_no_python_dirs: vec![clean_repo.clone()],
+        skip_bft_anchor: true,
+        self_bin: std::env::current_exe().unwrap(),
+    };
+
+    // 1. Clean bundle must PASS 6/6 with 0 discrepancies
+    let pass = execute_lv9_suite(&base_opts).unwrap();
+    assert_eq!(pass["all_passed"], true, "expected PASS: {pass}");
+    assert_eq!(pass["scenarios_passed"], 6);
+    assert_eq!(pass["total_discrepancies"], 0);
+
+    // 2. Negative control: Q-01 fuzz panic > 0 must FAIL
+    let mut bad_fuzz = hp_m1.clone();
+    bad_fuzz["q01_fuzz_and_differential"]["total_panics"] = serde_json::json!(1);
+    std::fs::write(
+        &hp_m1_path,
+        serde_json::to_string_pretty(&bad_fuzz).unwrap(),
+    )
+    .unwrap();
+    let mut o2 = base_opts.clone();
+    o2.out_dir = tmp.join("out-fuzz-panic");
+    assert_eq!(execute_lv9_suite(&o2).unwrap()["all_passed"], false);
+
+    // 3. Negative control: Q-02 FD leak (> 2) must FAIL
+    let mut bad_fd = hp_m1.clone();
+    bad_fd["q02_soak"]["fd_delta"] = serde_json::json!(12);
+    std::fs::write(&hp_m1_path, serde_json::to_string_pretty(&bad_fd).unwrap()).unwrap();
+    let mut o3 = base_opts.clone();
+    o3.out_dir = tmp.join("out-fd-leak");
+    assert_eq!(execute_lv9_suite(&o3).unwrap()["all_passed"], false);
+    std::fs::write(&hp_m1_path, serde_json::to_string_pretty(&hp_m1).unwrap()).unwrap();
+
+    // 4. Negative control: Q-05 Kani verification failure must FAIL
+    std::fs::write(
+        &kani_path,
+        kani_ok.replace("VERIFICATION:- SUCCESSFUL", "VERIFICATION:- FAILED"),
+    )
+    .unwrap();
+    let mut o4 = base_opts.clone();
+    o4.out_dir = tmp.join("out-kani-fail");
+    assert_eq!(execute_lv9_suite(&o4).unwrap()["all_passed"], false);
+    std::fs::write(&kani_path, kani_ok).unwrap();
+
+    // 5. Negative control: .py file injection must FAIL
+    std::fs::write(clean_repo.join("src/sneaky.py"), "print('nope')\n").unwrap();
+    let mut o5 = base_opts;
+    o5.out_dir = tmp.join("out-py");
+    let r5 = execute_lv9_suite(&o5).unwrap();
+    assert_eq!(r5["all_passed"], false);
+    assert_eq!(r5["python_hygiene"]["python_files_found"], 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
