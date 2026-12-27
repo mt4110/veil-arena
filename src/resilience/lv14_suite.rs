@@ -223,15 +223,25 @@ fn audit_pi5_arm64_evidence(dir: &Path, d: &mut Vec<String>) -> Result<Value, St
     let tell = read_strict_json(&dir.join("pi5_tell_v082_sandlock.json"))?;
 
     if presign["exit_code"].as_i64() != Some(0)
-        || presign["exec_mode"].as_str() != Some("linux_opath_proc_self_fd_exec")
+        || presign["toctou_mechanism"].as_str() != Some("linux_opath_proc_self_fd_exec")
+        || presign["verified"]["verified"].as_bool() != Some(true)
     {
         d.push("pi-5: veil-presign exec-gate did not pass linux_opath_proc_self_fd_exec".into());
     }
-    if proxy["healthy"].as_bool() != Some(true) || proxy["failed"].as_u64() != Some(0) {
-        d.push("pi-5: veil-proxy doctor healthy != true or failed != 0".into());
+    if proxy["healthy"].as_bool() != Some(true)
+        || proxy["fail_count"].as_u64() != Some(0)
+        || proxy["arch"].as_str() != Some("aarch64")
+    {
+        d.push("pi-5: veil-proxy doctor healthy != true or fail_count != 0".into());
     }
-    if warden["exit_code"].as_i64() != Some(1) {
-        d.push("pi-5: veil-warden lsm enforce did not demonstrate fail-closed exit_code=1".into());
+    if warden["enforce_exit_code"].as_i64() != Some(1)
+        || warden["sha256_verified"].as_bool() != Some(true)
+        || warden["arch"].as_str() != Some("aarch64")
+    {
+        d.push(
+            "pi-5: veil-warden lsm enforce did not demonstrate fail-closed enforce_exit_code=1"
+                .into(),
+        );
     }
     if tell["os"].as_str() != Some("linux")
         || tell["arch"].as_str() != Some("aarch64")
@@ -242,9 +252,9 @@ fn audit_pi5_arm64_evidence(dir: &Path, d: &mut Vec<String>) -> Result<Value, St
 
     Ok(json!({
         "arch": "aarch64",
-        "presign_exec_mode": presign["exec_mode"],
+        "presign_toctou_mechanism": presign["toctou_mechanism"],
         "proxy_doctor_healthy": proxy["healthy"],
-        "warden_fail_closed_exit_code": warden["exit_code"],
+        "warden_fail_closed_exit_code": warden["enforce_exit_code"],
         "tell_v082_landlock_abi": tell["landlock_abi"],
         "tell_v082_all_passed": tell["all_passed"],
     }))
@@ -677,17 +687,17 @@ mod tests {
         .unwrap();
         fs::write(
             ev.join("pi5_presign_exec_gate.json"),
-            json!({"exit_code": 0, "exec_mode": "linux_opath_proc_self_fd_exec"}).to_string(),
+            json!({"exit_code": 0, "toctou_mechanism": "linux_opath_proc_self_fd_exec", "verified": {"verified": true}}).to_string(),
         )
         .unwrap();
         fs::write(
             ev.join("pi5_proxy_doctor_v050a5.json"),
-            json!({"healthy": true, "failed": 0}).to_string(),
+            json!({"healthy": true, "fail_count": 0, "arch": "aarch64"}).to_string(),
         )
         .unwrap();
         fs::write(
             ev.join("pi5_warden_lsm_enforce_v042.json"),
-            json!({"exit_code": 1}).to_string(),
+            json!({"enforce_exit_code": 1, "sha256_verified": true, "arch": "aarch64"}).to_string(),
         )
         .unwrap();
         fs::write(
@@ -809,12 +819,12 @@ mod tests {
         .unwrap();
         assert_eq!(res5["all_passed"].as_bool(), Some(false));
 
-        // Neg 6: pi-5 warden fails open (exit_code=0)
+        // Neg 6: pi-5 warden fails open (enforce_exit_code=0)
         let ev6 = base.join("ev6");
         seed_valid(&ev6, &specs);
         fs::write(
             ev6.join("pi5_warden_lsm_enforce_v042.json"),
-            json!({"exit_code": 0}).to_string(),
+            json!({"enforce_exit_code": 0, "sha256_verified": true, "arch": "aarch64"}).to_string(),
         )
         .unwrap();
         let res6 = execute_lv14_suite(&Lv14SuiteOptions {
