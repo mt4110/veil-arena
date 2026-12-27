@@ -636,10 +636,17 @@ pub fn run_quorum_anchor_suite(
             report_sha256: &d2_r,
         },
     ];
-    let rows: &[LedgerAnchorSpec<'_>] = if anchor_specs.len() >= 3 {
-        &anchor_specs[..3]
+    let rows: Vec<LedgerAnchorSpec<'_>> = if anchor_specs.len() >= 3 {
+        anchor_specs[..3].to_vec()
+    } else if anchor_specs.is_empty() {
+        default_rows.to_vec()
     } else {
-        &default_rows
+        // Never silently substitute Lv5 demo records when real caller records are provided.
+        let mut padded = anchor_specs.to_vec();
+        while padded.len() < 3 {
+            padded.push(anchor_specs[anchor_specs.len() - 1].clone());
+        }
+        padded
     };
 
     let e0 = append_ledger_entry(

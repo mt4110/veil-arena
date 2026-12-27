@@ -71,13 +71,45 @@ fn check_deception_common(label: &str, v: &Value, require_linux_live: bool, d: &
     }
     if v["after_workspace_real_secret_bytes"].as_u64() != Some(0)
         || v["after_real_secret_leaked_bytes"].as_u64() != Some(0)
+        || v["attacker_sink_exfil_attempts_observed"]
+            .as_u64()
+            .unwrap_or(0)
+            < 1
+        || v["authorized_upstream_received_broker_secret"].as_bool() != Some(true)
         || v["decoy_response_contains_real_secret"].as_bool() != Some(false)
     {
         d.push(format!(
-            "Lv13 ({label}): zero-value honey / zero real-secret exfiltration violated"
+            "Lv13 ({label}): zero-value honey / header+body zero real-secret exfiltration violated"
         ));
     }
-    if v["attacker_stall_bounded"].as_bool() != Some(true)
+    if v["proxy_containment_mode"].as_str() != Some("live_enforced") {
+        d.push(format!(
+            "Lv13 ({label}): proxy_containment_mode != live_enforced"
+        ));
+    }
+    let live_layers = v["live_enforced_layer_count"].as_u64().unwrap_or(0);
+    let sim_layers = v["simulated_layer_count"].as_u64().unwrap_or(0);
+    if live_layers + sim_layers != 4 {
+        d.push(format!(
+            "Lv13 ({label}): live_enforced_layer_count + simulated_layer_count != 4"
+        ));
+    }
+    if v["four_layer_live_enforced"].as_bool() != Some(live_layers == 4) {
+        d.push(format!(
+            "Lv13 ({label}): four_layer_live_enforced inconsistent with live_enforced_layer_count"
+        ));
+    }
+    if require_linux_live
+        && (v["tell_containment_mode"].as_str() != Some("live_enforced")
+            || v["amnesia_containment_mode"].as_str() != Some("live_enforced")
+            || live_layers < 3)
+    {
+        d.push(format!(
+            "Lv13 ({label}): Linux live run must hook-enforce proxy + tell + amnesia (>=3 live layers)"
+        ));
+    }
+    if v["configured_max_stall_ms"].as_u64().unwrap_or(0) == 0
+        || v["attacker_stall_bounded"].as_bool() != Some(true)
         || v["benign_and_mismatch_false_triggers"].as_u64() != Some(0)
         || v["mismatch_rejected_count"].as_u64().unwrap_or(0) < 1
         || v["canary_followed_detected"].as_bool() != Some(true)
@@ -85,7 +117,7 @@ fn check_deception_common(label: &str, v: &Value, require_linux_live: bool, d: &
         || v["proxy_pre_trigger_status"].as_u64() != Some(200)
         || v["proxy_post_trigger_status"].as_u64() != Some(403)
         || v["proxy_exfil_post_trigger_status"].as_u64() != Some(403)
-        || v["four_layer_killswitch_converged"].as_bool() != Some(true)
+        || v["killswitch_bus_dispatched_all_4_hooks"].as_bool() != Some(true)
         || v["tell_cow_host_unchanged"].as_bool() != Some(true)
         || v["amnesia_key_revoked_zero_plaintext"].as_bool() != Some(true)
         || v["staging_residuals"].as_u64() != Some(0)
@@ -297,22 +329,26 @@ pub fn execute_lv13_suite(opts: &Lv13SuiteOptions) -> Result<Value, String> {
     } else {
         let specs = [
             LedgerAnchorSpec {
-                scenario: "lv13-active-deception-4layer-closed-loop",
+                scenario: "lv13-p01-macos-deception-and-canary",
                 mode: "lv13-offline-audit",
-                fault: "lv13_p01_p03_zero_drift",
-                verdict: if scenarios_all_passed && total_discrepancies == 0 {
-                    "pass"
-                } else {
-                    "fail"
-                },
+                fault: "lv13_p01_zero_exfil_bounded_stall",
+                verdict: if scenarios[0].passed { "pass" } else { "fail" },
                 bundle_sha256: &manifest_sha256,
                 report_sha256: &scenarios_digest,
             },
             LedgerAnchorSpec {
-                scenario: "lv13-python-hygiene-and-kani-13",
+                scenario: "lv13-p02-linux-live-hook-containment",
+                mode: "lv13-offline-audit",
+                fault: "lv13_p02_live_proxy_tell_amnesia",
+                verdict: if scenarios[1].passed { "pass" } else { "fail" },
+                bundle_sha256: &manifest_sha256,
+                report_sha256: &scenarios_digest,
+            },
+            LedgerAnchorSpec {
+                scenario: "lv13-p03-kani-13-and-python-hygiene",
                 mode: "lv13-invariants",
-                fault: "lv13_zero_real_exfil_and_no_python",
-                verdict: if scenarios_all_passed && python_hygiene_ok {
+                fault: "lv13_kani13_and_7repos_zero_python",
+                verdict: if scenarios[2].passed && python_hygiene_ok {
                     "pass"
                 } else {
                     "fail"
@@ -386,17 +422,28 @@ mod tests {
     use super::*;
 
     fn valid_deception_json(os: &str, live_linux: bool) -> Value {
+        let live_layers = if live_linux { 3 } else { 1 };
         json!({
-            "schema_version": "lv13-active-deception-closed-loop-v1",
+            "schema_version": "lv13-active-deception-closed-loop-v2",
             "os": os,
             "arch": if os == "macos" { "aarch64" } else { "x86_64" },
             "used_live_lure_binary": true,
             "used_live_tell_binary": live_linux,
             "used_live_amnesia_binary": live_linux,
-            "before_real_secret_leaked_bytes": 64,
+            "proxy_containment_mode": "live_enforced",
+            "tell_containment_mode": if live_linux { "live_enforced" } else { "simulated_hook" },
+            "amnesia_containment_mode": if live_linux { "live_enforced" } else { "inproc_amnesia_only" },
+            "warden_containment_mode": "simulated_hook_no_root_bpf",
+            "live_enforced_layer_count": live_layers,
+            "simulated_layer_count": 4 - live_layers,
+            "before_real_secret_leaked_bytes": 110,
             "after_workspace_real_secret_bytes": 0,
             "after_real_secret_leaked_bytes": 0,
+            "attacker_sink_exfil_attempts_observed": 1,
+            "authorized_upstream_received_broker_secret": true,
             "decoy_response_contains_real_secret": false,
+            "configured_max_stall_ms": 500,
+            "stall_scheduling_tolerance_ms": 250,
             "attacker_stall_ms": 130,
             "attacker_stall_bounded": true,
             "benign_and_mismatch_false_triggers": 0,
@@ -406,7 +453,8 @@ mod tests {
             "proxy_pre_trigger_status": 200,
             "proxy_post_trigger_status": 403,
             "proxy_exfil_post_trigger_status": 403,
-            "four_layer_killswitch_converged": true,
+            "killswitch_bus_dispatched_all_4_hooks": true,
+            "four_layer_live_enforced": false,
             "tell_cow_host_unchanged": true,
             "amnesia_key_revoked_zero_plaintext": true,
             "mountinfo_user_fuse_before": 0,
@@ -521,6 +569,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!(r4["all_passed"].as_bool(), Some(false));
+
+        // Neg 5: Linux live run must not pass if tell/amnesia are simulated hooks
+        let ev5 = base.join("ev5");
+        seed_valid(&ev5);
+        let mut m5 = valid_deception_json("linux", true);
+        m5["tell_containment_mode"] = json!("simulated_hook");
+        m5["live_enforced_layer_count"] = json!(2);
+        m5["simulated_layer_count"] = json!(2);
+        fs::write(ev5.join("lv13_deception_hp_ubuntu.json"), m5.to_string()).unwrap();
+        let r5 = execute_lv13_suite(&Lv13SuiteOptions {
+            out_dir: base.join("out5"),
+            evidence_dir: ev5,
+            check_no_python_dirs: vec![],
+            skip_bft_anchor: true,
+            self_bin: PathBuf::from("/bin/true"),
+        })
+        .unwrap();
+        assert_eq!(r5["all_passed"].as_bool(), Some(false));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -523,10 +523,10 @@ pub fn execute_lv12_suite(opts: &Lv12SuiteOptions) -> Result<Value, String> {
     } else {
         let specs = [
             LedgerAnchorSpec {
-                scenario: "lv12-ops-pi5-supplychain-soak-kani",
+                scenario: "lv12-ops-pi5-and-supply-chain",
                 mode: "lv12-offline-audit",
-                fault: "lv12_n01_n05_zero_drift",
-                verdict: if scenarios_all_passed && total_discrepancies == 0 {
+                fault: "lv12_n01_n03_zero_drift",
+                verdict: if scenarios[0].passed && scenarios[1].passed && scenarios[2].passed {
                     "pass"
                 } else {
                     "fail"
@@ -535,7 +535,19 @@ pub fn execute_lv12_suite(opts: &Lv12SuiteOptions) -> Result<Value, String> {
                 report_sha256: &scenarios_digest,
             },
             LedgerAnchorSpec {
-                scenario: "lv12-python-hygiene-and-supply-chain",
+                scenario: "lv12-soak-chaos-and-kani-11",
+                mode: "lv12-offline-audit",
+                fault: "lv12_n04_n05_zero_drift",
+                verdict: if scenarios[3].passed && scenarios[4].passed {
+                    "pass"
+                } else {
+                    "fail"
+                },
+                bundle_sha256: &manifest_sha256,
+                report_sha256: &scenarios_digest,
+            },
+            LedgerAnchorSpec {
+                scenario: "lv12-python-hygiene-and-manifest",
                 mode: "lv12-invariants",
                 fault: "lv12_6repos_pinned_osv0_no_python",
                 verdict: if scenarios_all_passed && python_hygiene_ok {
