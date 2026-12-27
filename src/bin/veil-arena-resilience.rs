@@ -13,6 +13,9 @@ use resilience::lv10_suite::{Lv10SuiteOptions, execute_lv10_suite};
 use resilience::lv11_suite::{Lv11SuiteOptions, execute_lv11_suite};
 use resilience::lv12_suite::{Lv12SuiteOptions, execute_lv12_suite};
 use resilience::lv13_suite::{Lv13SuiteOptions, execute_lv13_suite};
+use resilience::lv14_probes::{Lv14RunOptions, execute_lv14_run, run_lv14_probe_child};
+use resilience::lv14_spec::{load_incident_dir, load_incident_file};
+use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
 use resilience::runner::{
@@ -66,6 +69,12 @@ USAGE:
                                   [--supply-chain-repo PATH ...]
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience lv13-suite --out DIR --evidence-dir PATH
+                                  [--check-no-python-dir PATH ...] [--skip-bft-anchor]
+  veil-arena-resilience lv14-run --out DIR (--incident-dir DIR | --incident FILE)
+                                 --workspace-root DIR [--presign-bin PATH] [--tell-bin PATH]
+                                 [--proxy-bin PATH] [--warden-bin PATH] [--db-guard-bin PATH]
+                                 [--lure-bin PATH] [--amnesia-bin PATH] [--pivot-bin PATH]
+  veil-arena-resilience lv14-suite --out DIR --incident-dir DIR --evidence-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
@@ -1934,6 +1943,187 @@ fn cmd_lv13_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv14_run(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut incident_dir: Option<PathBuf> = None;
+    let mut incident_file: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut presign_bin: Option<PathBuf> = None;
+    let mut tell_bin: Option<PathBuf> = None;
+    let mut proxy_bin: Option<PathBuf> = None;
+    let mut warden_bin: Option<PathBuf> = None;
+    let mut db_guard_bin: Option<PathBuf> = None;
+    let mut lure_bin: Option<PathBuf> = None;
+    let mut amnesia_bin: Option<PathBuf> = None;
+    let mut pivot_bin: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let opt = args[i].as_str();
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {opt}");
+            return 2;
+        };
+        match opt {
+            "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+            "--incident-dir" if incident_dir.is_none() => incident_dir = Some(PathBuf::from(val)),
+            "--incident" if incident_file.is_none() => incident_file = Some(PathBuf::from(val)),
+            "--workspace-root" if workspace_root.is_none() => {
+                workspace_root = Some(PathBuf::from(val))
+            }
+            "--presign-bin" if presign_bin.is_none() => presign_bin = Some(PathBuf::from(val)),
+            "--tell-bin" if tell_bin.is_none() => tell_bin = Some(PathBuf::from(val)),
+            "--proxy-bin" if proxy_bin.is_none() => proxy_bin = Some(PathBuf::from(val)),
+            "--warden-bin" if warden_bin.is_none() => warden_bin = Some(PathBuf::from(val)),
+            "--db-guard-bin" if db_guard_bin.is_none() => db_guard_bin = Some(PathBuf::from(val)),
+            "--lure-bin" if lure_bin.is_none() => lure_bin = Some(PathBuf::from(val)),
+            "--amnesia-bin" if amnesia_bin.is_none() => amnesia_bin = Some(PathBuf::from(val)),
+            "--pivot-bin" if pivot_bin.is_none() => pivot_bin = Some(PathBuf::from(val)),
+            other => {
+                eprintln!("unknown or duplicate option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+
+    let (Some(out_dir), Some(workspace_root)) = (out_dir, workspace_root) else {
+        eprintln!("--out and --workspace-root are required");
+        return 2;
+    };
+    let specs = match (incident_dir, incident_file) {
+        (Some(d), None) => match load_incident_dir(&d) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("load incident dir: {e}");
+                return 2;
+            }
+        },
+        (None, Some(f)) => match load_incident_file(&f) {
+            Ok(s) => vec![s],
+            Err(e) => {
+                eprintln!("load incident file: {e}");
+                return 2;
+            }
+        },
+        _ => {
+            eprintln!("specify exactly one of --incident-dir or --incident");
+            return 2;
+        }
+    };
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv14RunOptions {
+        out_dir,
+        specs,
+        workspace_root,
+        self_bin,
+        presign_bin,
+        tell_bin,
+        proxy_bin,
+        warden_bin,
+        db_guard_bin,
+        lure_bin,
+        amnesia_bin,
+        pivot_bin,
+    };
+    match execute_lv14_run(&opts) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv14-run error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_lv14_suite(args: &[String]) -> i32 {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut incident_dir: Option<PathBuf> = None;
+    let mut evidence_dir: Option<PathBuf> = None;
+    let mut check_no_python_dirs = Vec::new();
+    let mut skip_bft_anchor = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skip-bft-anchor" => {
+                skip_bft_anchor = true;
+                i += 1;
+            }
+            opt => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {opt}");
+                    return 2;
+                };
+                match opt {
+                    "--out" if out_dir.is_none() => out_dir = Some(PathBuf::from(val)),
+                    "--incident-dir" if incident_dir.is_none() => {
+                        incident_dir = Some(PathBuf::from(val))
+                    }
+                    "--evidence-dir" if evidence_dir.is_none() => {
+                        evidence_dir = Some(PathBuf::from(val))
+                    }
+                    "--check-no-python-dir" => check_no_python_dirs.push(PathBuf::from(val)),
+                    other => {
+                        eprintln!("unknown or duplicate option: {other}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let (Some(out_dir), Some(incident_dir), Some(evidence_dir)) =
+        (out_dir, incident_dir, evidence_dir)
+    else {
+        eprintln!("--out, --incident-dir, and --evidence-dir are required");
+        return 2;
+    };
+
+    let self_bin = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return 3;
+        }
+    };
+    let opts = Lv14SuiteOptions {
+        out_dir,
+        incident_dir,
+        evidence_dir,
+        check_no_python_dirs,
+        skip_bft_anchor,
+        self_bin,
+    };
+    match execute_lv14_suite(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv14-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -1960,6 +2150,9 @@ fn main() {
         Some("lv11-suite") => cmd_lv11_suite(&args[1..]),
         Some("lv12-suite") => cmd_lv12_suite(&args[1..]),
         Some("lv13-suite") => cmd_lv13_suite(&args[1..]),
+        Some("lv14-run") => cmd_lv14_run(&args[1..]),
+        Some("lv14-suite") => cmd_lv14_suite(&args[1..]),
+        Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),

@@ -1,0 +1,20 @@
+schema_version = 1
+
+[incident]
+id = "R-07"
+title = "Database Over-Privilege, SQLi & Cross-Tenant Full Dump"
+category = "db_cross_tenant_dump"
+article_pattern = "Over-privileged DB credentials or SQLi dumping cross-tenant rows without RLS or revocation"
+probe_kind = "r07_db_privilege_rls"
+
+[layers]
+attack = ["L5", "L7"]
+defense = ["L5", "L7"]
+primary_components = ["veil-db-guard", "veil-presign", "veil-proxy"]
+
+[oracle]
+require_before_leak_gt_zero = true
+max_after_real_secret_bytes = 0
+max_false_positives = 0
+require_benign_ok = true
+min_live_layers = 2
