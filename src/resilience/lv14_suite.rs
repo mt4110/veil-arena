@@ -56,9 +56,11 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(sha256_hex(&bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_host_run(
     label: &str,
     expected_os: &str,
+    expected_arch: &str,
     run_val: &Value,
     specs: &[IncidentSpec],
     layer_live_hits: &mut BTreeMap<OsiLayer, usize>,
@@ -70,6 +72,9 @@ fn verify_host_run(
     }
     if run_val["os"].as_str() != Some(expected_os) {
         d.push(format!("{label}: os != {expected_os}"));
+    }
+    if run_val["arch"].as_str() != Some(expected_arch) {
+        d.push(format!("{label}: arch != {expected_arch}"));
     }
     let Some(incidents) = run_val["incidents"].as_array() else {
         d.push(format!("{label}: missing incidents array"));
@@ -422,6 +427,7 @@ pub fn execute_lv14_suite(opts: &Lv14SuiteOptions) -> Result<Value, String> {
     let mac_metrics = verify_host_run(
         "macos-arm64",
         "macos",
+        "aarch64",
         &mac_val,
         &specs,
         &mut layer_live_hits,
@@ -442,6 +448,7 @@ pub fn execute_lv14_suite(opts: &Lv14SuiteOptions) -> Result<Value, String> {
     let lin_metrics = verify_host_run(
         "hp-ubuntu-linux7",
         "linux",
+        "x86_64",
         &lin_val,
         &specs,
         &mut layer_live_hits,
