@@ -845,7 +845,40 @@ pub fn inspect_embedded_report(rel_path: &str, bytes: &[u8]) -> Result<(), Strin
         .ok_or_else(|| format!("embedded report `{rel_path}` must be a JSON object"))?;
 
     match fname {
-        "lv17-report.json" | "redteam-report.json" => {
+        "lv17-report.json" => {
+            if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
+                ));
+            }
+            let checks_total =
+                obj.get("checks_total")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        format!(
+                            "embedded report `{rel_path}` failed closed: missing `checks_total`"
+                        )
+                    })?;
+            let checks_passed = obj
+                .get("checks_passed")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `checks_passed`")
+                })?;
+            if checks_total == 0 || checks_passed != checks_total {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: checks_passed={checks_passed}/{checks_total}"
+                ));
+            }
+            if let Some(fps) = obj.get("false_positives")
+                && fps.as_u64() != Some(0)
+            {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: non-zero `false_positives`"
+                ));
+            }
+        }
+        "redteam-report.json" => {
             if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
                 return Err(format!(
                     "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
