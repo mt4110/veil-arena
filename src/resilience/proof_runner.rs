@@ -1030,7 +1030,10 @@ fn step_db_privilege_rls_bench(
         let unset_guc_fail_closed = levels
             .iter()
             .find(|l| l["level"].as_str() == Some("L2_rls_unset_guc"))
-            .is_none_or(|l| l["unfiltered_select_rows"].as_u64() == Some(0));
+            .is_some_and(|l| {
+                l["unfiltered_select_rows"].as_u64() == Some(0)
+                    && l["other_tenant_select_rows"].as_u64() == Some(0)
+            });
 
         let before_rows = l0["other_tenant_select_rows"].as_u64().unwrap_or(0);
         let after_rows = l2["other_tenant_select_rows"].as_u64().unwrap_or(u64::MAX);
