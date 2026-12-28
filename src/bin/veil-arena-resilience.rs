@@ -2636,6 +2636,28 @@ fn cmd_proof_portal(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_microvm_bench(args: &[String]) -> i32 {
+    let opts = match resilience::microvm_lima::parse_microvm_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("microvm-bench usage error: {e}");
+            return 2;
+        }
+    };
+    match resilience::microvm_lima::execute_microvm_bench(&opts) {
+        Ok(report) => {
+            if let Ok(json) = serde_json::to_string_pretty(&report.to_json_value()) {
+                println!("{json}");
+            }
+            if report.all_passed { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("microvm-bench error: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -2674,6 +2696,7 @@ fn main() {
         Some("pack") => cmd_pack(&args[1..]),
         Some("verify-pack") => cmd_verify_pack(&args[1..]),
         Some("doctor") => cmd_doctor(&args[1..]),
+        Some("microvm-bench") => cmd_microvm_bench(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
