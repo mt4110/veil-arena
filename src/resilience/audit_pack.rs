@@ -152,7 +152,11 @@ fn validate_key_id(key_id: &str) -> Result<(), String> {
 fn is_embedded_report_filename(fname: &str) -> bool {
     matches!(
         fname,
-        "lv17-report.json" | "redteam-report.json" | "batch-summary.json" | "veil-proof.v1.json"
+        "lv17-report.json"
+            | "redteam-report.json"
+            | "batch-summary.json"
+            | "veil-proof.v1.json"
+            | "lv20-capstone-cert.json"
     )
 }
 
@@ -932,6 +936,56 @@ pub fn inspect_embedded_report(rel_path: &str, bytes: &[u8]) -> Result<(), Strin
             if summary.get("total_false_positives").and_then(Value::as_u64) != Some(0) {
                 return Err(format!(
                     "embedded report `{rel_path}` failed closed: missing or non-zero `summary.total_false_positives`"
+                ));
+            }
+        }
+        "lv20-capstone-cert.json" => {
+            if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
+                ));
+            }
+            let pillars_total = obj
+                .get("pillars_total")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `pillars_total`")
+                })?;
+            let pillars_passed = obj
+                .get("pillars_passed")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `pillars_passed`")
+                })?;
+            if pillars_total == 0 || pillars_passed != pillars_total {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: pillars_passed={pillars_passed}/{pillars_total}"
+                ));
+            }
+            let nc_total = obj
+                .get("negative_controls_total")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!(
+                        "embedded report `{rel_path}` failed closed: missing `negative_controls_total`"
+                    )
+                })?;
+            let nc_passed = obj
+                .get("negative_controls_passed")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!(
+                        "embedded report `{rel_path}` failed closed: missing `negative_controls_passed`"
+                    )
+                })?;
+            if nc_total == 0 || nc_passed != nc_total {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: negative_controls_passed={nc_passed}/{nc_total}"
+                ));
+            }
+            if obj.get("false_positives").and_then(Value::as_u64) != Some(0) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-zero `false_positives`"
                 ));
             }
         }

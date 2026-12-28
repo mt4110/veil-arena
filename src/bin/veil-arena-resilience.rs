@@ -5,6 +5,7 @@ use resilience::audit_pack::{
     execute_pack, execute_verify_pack, parse_pack_args, parse_verify_pack_args,
 };
 use resilience::crypto::{generate_keypair, hex_decode, hex_encode, sha256_hex};
+use resilience::doctor::{execute_doctor, parse_doctor_args, render_doctor_text};
 use resilience::faults::RuntimeFault;
 use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
 use resilience::lv5_suite::{Lv5SuiteOptions, execute_lv5_suite, run_workspace_poison_worker};
@@ -21,6 +22,7 @@ use resilience::lv14_spec::{load_incident_dir, load_incident_file};
 use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
 use resilience::lv15_suite::{Lv15SuiteOptions, execute_lv15_suite};
 use resilience::lv17_suite::{execute_lv17_suite, parse_lv17_suite_args};
+use resilience::lv20_suite::{execute_lv20_suite, parse_lv20_suite_args};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::proof_portal::{ProofPortalOptions, generate_proof_portal};
 use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_proof_file};
@@ -100,6 +102,16 @@ USAGE:
                              [--key-id ID] [--signing-key HEX_FILE]
                              [--include LABEL=PATH]... [--proof-dir DIR]...
   veil-arena-resilience verify-pack --pack PACK.tar.gz --pinned-keys PINNED_KEYS.json [--json]
+  veil-arena-resilience doctor [--lang en|ja] [--json] [--strict] [--workspace-root DIR]
+                               [--presign-bin PATH] [--tell-bin PATH] [--warden-bin PATH]
+                               [--amnesia-bin PATH] [--proxy-bin PATH] [--leak-fence-bin PATH]
+                               [--veil-rs-bin PATH] [--secrets-bin PATH] [--mesh-bin PATH]
+  veil-arena-resilience lv20-suite --out DIR --lv16-batch FILE --lv17-report FILE
+                                   --lv18-mesh-evidence FILE --lv19-redteam-report FILE
+                                   --lv19-audit-pack FILE --lv19-pinned-keys FILE
+                                   [--kani-verified-count N] [--fuzz-repos-count N]
+                                   [--wrapper-overhead-ms FLOAT] [--check-no-python-dir DIR]...
+                                   [--signing-key HEX_FILE]
   veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR
                                   [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR
@@ -2209,6 +2221,59 @@ fn cmd_lv15_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_doctor(args: &[String]) -> i32 {
+    let opts = match parse_doctor_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("doctor usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_doctor(&opts) {
+        Ok(report) => {
+            if opts.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report.to_json()).unwrap()
+                );
+            } else {
+                print!("{}", render_doctor_text(&report));
+            }
+            if opts.strict && !report.is_ready() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("doctor error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_lv20_suite(args: &[String]) -> i32 {
+    let opts = match parse_lv20_suite_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("lv20-suite usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_lv20_suite(&opts) {
+        Ok(cert) => {
+            println!("{}", serde_json::to_string_pretty(&cert).unwrap());
+            let all_passed = cert.get("all_passed").and_then(Value::as_bool) == Some(true);
+            let fp_zero = cert.get("false_positives").and_then(Value::as_u64) == Some(0);
+            if all_passed && fp_zero { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("lv20-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn cmd_lv17_suite(args: &[String]) -> i32 {
     let opts = match parse_lv17_suite_args(args) {
         Ok(v) => v,
@@ -2608,6 +2673,8 @@ fn main() {
         Some("redteam-suite") => cmd_redteam_suite(&args[1..]),
         Some("pack") => cmd_pack(&args[1..]),
         Some("verify-pack") => cmd_verify_pack(&args[1..]),
+        Some("doctor") => cmd_doctor(&args[1..]),
+        Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
         Some("proof-batch") => cmd_proof_batch(&args[1..]),
