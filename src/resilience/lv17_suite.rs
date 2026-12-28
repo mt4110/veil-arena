@@ -428,6 +428,7 @@ fn run_c2_and_nc2(
     scratch: &Path,
 ) -> Result<(Lv17CheckResult, Lv17CheckResult), String> {
     let now = now_unix_secs();
+    let issued = now.saturating_sub(5);
     let synth_secret = "lv17_synth_secret_token_9f3a7c12";
 
     // Valid mock broker
@@ -435,8 +436,8 @@ fn run_c2_and_nc2(
     let ok_payload = json!({
         "schema": "veil-secret-broker-res-v1",
         "scope": "lv17:audit",
-        "issued_at_unix": now.saturating_sub(5),
-        "expires_at_unix": now.saturating_add(120),
+        "issued_at_unix": issued,
+        "expires_at_unix": issued.saturating_add(120),
         "ttl_secs": 120,
         "provider_tier": "sw_ephemeral",
         "secrets": {
@@ -546,8 +547,8 @@ fn run_c2_and_nc2(
     let scope_payload = json!({
         "schema": "veil-secret-broker-res-v1",
         "scope": "lv17:wrong-scope",
-        "issued_at_unix": now.saturating_sub(5),
-        "expires_at_unix": now.saturating_add(120),
+        "issued_at_unix": issued,
+        "expires_at_unix": issued.saturating_add(120),
         "ttl_secs": 120,
         "provider_tier": "sw_ephemeral",
         "secrets": {
@@ -1078,6 +1079,8 @@ fn run_c2_hw_live(opts: &Lv17SuiteOptions) -> Result<Lv17CheckResult, String> {
     args.extend([
         "--scope".into(),
         sec.scope.clone(),
+        "--max-ttl-secs".into(),
+        "60".into(),
         "--mask-output".into(),
         "--json".into(),
         "--".into(),
