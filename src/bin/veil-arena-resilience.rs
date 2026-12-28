@@ -1,6 +1,9 @@
 #[path = "../resilience/mod.rs"]
 mod resilience;
 
+use resilience::audit_pack::{
+    execute_pack, execute_verify_pack, parse_pack_args, parse_verify_pack_args,
+};
 use resilience::crypto::{generate_keypair, hex_decode, hex_encode, sha256_hex};
 use resilience::faults::RuntimeFault;
 use resilience::ledger::{SignerBackend, append_ledger_entry, run_ledger_demo, verify_ledger_file};
@@ -24,6 +27,7 @@ use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_pro
 use resilience::proof_v1::{VeilProofV1, render_proof_card, verify_proof_signature};
 use resilience::provenance::version_string;
 use resilience::quorum_anchor::{run_quorum_anchor_suite, run_quorum_node};
+use resilience::redteam_suite::{execute_redteam_suite, parse_redteam_suite_args};
 use resilience::runner::{
     EvidenceFault, LabMode, LabRunOptions, MatrixRunOptions, execute_lab_run, execute_matrix,
 };
@@ -89,6 +93,13 @@ USAGE:
                                   [--secrets-bin PATH --secrets-policy PATH
                                    --secrets-scope SCOPE --secrets-expected-env KEY
                                    [--allow-ephemeral-secrets]]
+  veil-arena-resilience redteam-suite --out DIR [--presign-bin PATH] [--tell-bin PATH]
+                                      [--proxy-bin PATH] [--leak-fence-bin PATH]
+                                      [--warden-bin PATH] [--veil-rs-bin PATH]
+  veil-arena-resilience pack --out PACK.tar.gz --pinned-keys-out PINNED_KEYS.json
+                             [--key-id ID] [--signing-key HEX_FILE]
+                             [--include LABEL=PATH]... [--proof-dir DIR]...
+  veil-arena-resilience verify-pack --pack PACK.tar.gz --pinned-keys PINNED_KEYS.json [--json]
   veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR
                                   [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR
@@ -2222,6 +2233,93 @@ fn cmd_lv17_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_redteam_suite(args: &[String]) -> i32 {
+    let opts = match parse_redteam_suite_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("redteam-suite usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_redteam_suite(&opts) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            let all_passed = report.get("all_passed").and_then(Value::as_bool) == Some(true);
+            let fp_zero = report.get("false_positives").and_then(Value::as_u64) == Some(0);
+            if all_passed && fp_zero { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("redteam-suite error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_pack(args: &[String]) -> i32 {
+    let opts = match parse_pack_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("pack usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_pack(&opts) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("pack error: {e}");
+            3
+        }
+    }
+}
+
+fn cmd_verify_pack(args: &[String]) -> i32 {
+    let opts = match parse_verify_pack_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("verify-pack usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_verify_pack(&opts) {
+        Ok(report) => {
+            if opts.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report.to_json()).unwrap()
+                );
+            } else {
+                println!(
+                    "VERIFIED offline_airgapped={} key_id={} files={} manifest_sha256={}",
+                    report.offline_airgapped,
+                    report.key_id,
+                    report.verified_files,
+                    report.manifest_sha256
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if opts.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "verified": false,
+                        "offline_airgapped": true,
+                        "error": e,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("verify-pack failed: {e}");
+            }
+            1
+        }
+    }
+}
+
 fn parse_proof_common_args(
     args: &[String],
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, ProofRunOptions), String> {
@@ -2507,6 +2605,9 @@ fn main() {
         Some("lv14-suite") => cmd_lv14_suite(&args[1..]),
         Some("lv15-suite") => cmd_lv15_suite(&args[1..]),
         Some("lv17-suite") => cmd_lv17_suite(&args[1..]),
+        Some("redteam-suite") => cmd_redteam_suite(&args[1..]),
+        Some("pack") => cmd_pack(&args[1..]),
+        Some("verify-pack") => cmd_verify_pack(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
         Some("proof-batch") => cmd_proof_batch(&args[1..]),
