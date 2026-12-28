@@ -18,6 +18,7 @@ use resilience::lv14_spec::{load_incident_dir, load_incident_file};
 use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
 use resilience::lv15_suite::{Lv15SuiteOptions, execute_lv15_suite};
 use resilience::oracle::verify_run_bundle_with_keys;
+use resilience::proof_portal::{ProofPortalOptions, generate_proof_portal};
 use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_proof_file};
 use resilience::proof_v1::{VeilProofV1, render_proof_card, verify_proof_signature};
 use resilience::provenance::version_string;
@@ -85,8 +86,9 @@ USAGE:
   veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR
                                   [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR
-                                    [--verify-release-sums PATH] [BIN_OVERRIDES...]
+                                    [--case-prefix PREFIX] [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-card --proof FILE [--out FILE] [--verify]
+  veil-arena-resilience proof-portal --batch-dir DIR [--out DIR] [--title TEXT]
   veil-arena-resilience soak --out DIR --duration-secs N --mode MODE --fault-cycle F1,F2,...
                              [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                              [--iterations N] [--s2-stops K]
@@ -2209,6 +2211,9 @@ fn parse_proof_common_args(
     let mut pace_bin = None;
     let mut veil_rs_bin = None;
     let mut amnesia_bin = None;
+    let mut warden_bin = None;
+    let mut warden_object = None;
+    let mut case_prefix = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2218,6 +2223,7 @@ fn parse_proof_common_args(
         match args[i].as_str() {
             "--case" => case_path = Some(PathBuf::from(val)),
             "--cases-dir" => cases_dir = Some(PathBuf::from(val)),
+            "--case-prefix" => case_prefix = Some(val.clone()),
             "--out" => out_dir = Some(PathBuf::from(val)),
             "--workspace-root" => workspace_root = Some(PathBuf::from(val)),
             "--verify-release-sums" => verify_release_sums = Some(PathBuf::from(val)),
@@ -2232,6 +2238,8 @@ fn parse_proof_common_args(
             "--pace-bin" => pace_bin = Some(PathBuf::from(val)),
             "--veil-rs-bin" => veil_rs_bin = Some(PathBuf::from(val)),
             "--amnesia-bin" => amnesia_bin = Some(PathBuf::from(val)),
+            "--warden-bin" => warden_bin = Some(PathBuf::from(val)),
+            "--warden-object" => warden_object = Some(PathBuf::from(val)),
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
@@ -2257,6 +2265,9 @@ fn parse_proof_common_args(
             pace_bin,
             veil_rs_bin,
             amnesia_bin,
+            warden_bin,
+            warden_object,
+            case_prefix,
         },
     ))
 }
@@ -2386,6 +2397,52 @@ fn cmd_proof_card(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_proof_portal(args: &[String]) -> i32 {
+    let mut batch_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut title = "Veil Suite Defense Proof Portal (VeilProof v1.1)".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(val) = args.get(i + 1) else {
+            eprintln!("missing value for {}", args[i]);
+            return 2;
+        };
+        match args[i].as_str() {
+            "--batch-dir" => batch_dir = Some(PathBuf::from(val)),
+            "--out" => out_dir = Some(PathBuf::from(val)),
+            "--title" => title = val.clone(),
+            other => {
+                eprintln!("unknown proof-portal option: {other}");
+                return 2;
+            }
+        }
+        i += 2;
+    }
+    let Some(batch_dir) = batch_dir else {
+        eprintln!("--batch-dir DIR is required for proof-portal");
+        return 2;
+    };
+    let out_dir = out_dir.unwrap_or_else(|| batch_dir.clone());
+    match generate_proof_portal(&ProofPortalOptions {
+        batch_dir,
+        out_dir,
+        title,
+    }) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if summary.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("proof-portal error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -2423,6 +2480,7 @@ fn main() {
         Some("proof-run") => cmd_proof_run(&args[1..]),
         Some("proof-batch") => cmd_proof_batch(&args[1..]),
         Some("proof-card") => cmd_proof_card(&args[1..]),
+        Some("proof-portal") => cmd_proof_portal(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
         Some("run-lab") => cmd_run_lab(&args[1..]),
         Some("run-matrix") => cmd_run_matrix(&args[1..]),

@@ -20,6 +20,7 @@ pub mod lv9_suite;
 pub mod matrix;
 pub mod oracle;
 pub mod oversight;
+pub mod proof_portal;
 pub mod proof_runner;
 pub mod proof_v1;
 pub mod provenance;

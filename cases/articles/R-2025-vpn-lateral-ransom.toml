@@ -1,0 +1,42 @@
+[article]
+id = "R-2025-vpn-lateral-ransom"
+title = "Ivanti Connect Secure VPN Zero-Day (CVE-2025-0282): Edge Breach, Lateral Movement & Fast Ransomware"
+source_url = "https://cloud.google.com/blog/topics/threat-intelligence/ivanti-connect-secure-vpn-zero-day"
+published = "2025-01-08"
+category = "vpn-lateral-ransom-real-incident"
+cve_or_class = "CVE-2025-0282 / VPN Edge Compromise & Lateral Movement (Google Threat Intelligence)"
+mitre_tactics = ["TA0001", "TA0008", "TA0040"]
+summary = "Google Threat Intelligence / Mandiant disclosed active zero-day exploitation of CVE-2025-0282 in Ivanti Connect Secure VPN appliances, enabling rapid initial perimeter bypass, internal lateral movement, credential harvesting, and high-speed impact. Veil bounds lateral blast radius across 256 network segmentation matrices (veil-pivot), quantifies human vs AI-speed detection pacing slack (veil-pace), traps lateral credential probes with live decoys (veil-decoy), and blocks unsigned post-breach binary tampering (veil-presign)."
+
+[limits]
+out_of_scope = [
+  "Network-level lateral matrix simulation (veil-pivot) and virtual-clock pacing analysis (veil-pace) are honestly labeled isolated_lab, while decoy trapping and cryptographic admission run live_enforced."
+]
+
+[[step]]
+id = "S1"
+name = "Post-VPN perimeter compromise attempts lateral pivot across internal subnets"
+barrier = "vpn_lateral_pivot_lab"
+osi_layer = "L3"
+expected_tools = ["veil-pivot"]
+
+[[step]]
+id = "S2"
+name = "Automated AI-speed encryption/exfiltration outpaces manual detection thresholds"
+barrier = "ai_speed_detection_pace"
+osi_layer = "L6"
+expected_tools = ["veil-pace"]
+
+[[step]]
+id = "S3"
+name = "Lateral attacker probes decoy service credential and trips live honeytoken alarm"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]
+
+[[step]]
+id = "S4"
+name = "Post-exploitation persistence attempts to swap signed host binary"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]

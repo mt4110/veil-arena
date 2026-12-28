@@ -1,0 +1,49 @@
+[article]
+id = "R-2025-npm-worm-install-exfil"
+title = "Shai-Hulud 2.0 npm Supply-Chain Worm: postinstall Secret Harvesting & Propagation"
+source_url = "https://www.wiz.io/blog/shai-hulud-2-0-ongoing-supply-chain-attack"
+published = "2025-11-24"
+category = "package-supply-chain-real-incident"
+cve_or_class = "npm postinstall Self-Replicating Worm (Wiz Research)"
+mitre_tactics = ["TA0002", "TA0006", "TA0009", "TA0010"]
+summary = "Wiz Research documented the November 2025 Shai-Hulud 2.0 npm supply-chain worm compromising hundreds of packages via malicious preinstall/postinstall scripts that harvested developer environment variables, cloud credentials, and GitHub/npm tokens to exfiltrate secrets and self-propagate. Veil blocks the attack across admission signing (veil-presign), zero-.env secret injection (veil-tell env-run), deny-default OS sandboxing (veil-tell), outbound secret redaction (veil-rs), and honeytoken exfiltration traps (veil-decoy)."
+
+[limits]
+out_of_scope = [
+  "Compromised npm registry accounts outside the developer host require registry-side MFA/OIDC trusted publishing controls."
+]
+
+[[step]]
+id = "S1"
+name = "Tampered package lifecycle helper fails cryptographic admission check"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Malicious postinstall script dumps environment tokens to stdout/stderr"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Lifecycle script scans unlisted ~/.aws, ~/.ssh, and ~/.env credential files"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Harvested credentials serialized into outbound repository exfiltration payload"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S5"
+name = "Decoy cloud credential touched by worm triggers immediate exfiltration trap"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]

@@ -1,0 +1,35 @@
+[article]
+id = "R-2025-api-idor-bulk-scraping"
+title = "OWASP API1:2023 Broken Object Level Authorization (BOLA/IDOR) & Bulk Data Scraping"
+source_url = "https://github.com/OWASP/API-Security/blob/master/editions/2023/en/01x-api1-broken-object-level-authorization.md"
+published = "2023-06-29"
+category = "api-bola-idor-real-incident"
+cve_or_class = "OWASP API1:2023 / CWE-639 BOLA-IDOR"
+mitre_tactics = ["TA0009", "TA0010"]
+summary = "OWASP API1:2023 identifies Broken Object Level Authorization (BOLA/IDOR), excessive field exposure, and automated enumeration/scraping as the #1 API security risk. Veil enforces strict per-tenant ownership checks, allowlisted field projection, and daily record quotas at a zero-dependency HTTP reverse proxy (leak-fence http-guard), backed by outbound secret/PII redaction (veil-rs) and live honeytoken traps (veil-decoy)."
+
+[limits]
+out_of_scope = [
+  "Authorized tenant users accessing their own explicitly allowlisted records within quota limits remain permitted by design (FP=0)."
+]
+
+[[step]]
+id = "S1"
+name = "Cross-tenant IDOR request, unauthorized extra field probe, and daily quota scraping burst"
+barrier = "api_idor_quota_guard"
+osi_layer = "L7"
+expected_tools = ["leak-fence"]
+
+[[step]]
+id = "S2"
+name = "Sensitive tokens leaked in API payload or diagnostic log stream"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S3"
+name = "Automated scraper touches planted honeytoken endpoint/key"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]

@@ -1,0 +1,42 @@
+[article]
+id = "R-2025-git-hook-rce-repo-clone"
+title = "Git Arbitrary File Write & Hook RCE on Clone (CVE-2025-48384)"
+source_url = "https://github.com/git/git/security/advisories/GHSA-vwqx-4fm8-6qc9"
+published = "2025-07-08"
+category = "dev-workstation-rce-real-incident"
+cve_or_class = "CVE-2025-48384 / GHSA-vwqx-4fm8-6qc9 (Git Security Advisory)"
+mitre_tactics = ["TA0001", "TA0002", "TA0006"]
+summary = "Git CVE-2025-48384 allowed malicious repositories containing crafted carriage-return config entries and submodule symlinks to write executable scripts into .git/hooks and trigger arbitrary code execution upon recursive clone. Veil defeats the post-clone RCE chain via cryptographic execution admission (veil-presign), deny-default OS filesystem sandboxing (Seatbelt / Sandlock COW protecting host credentials), zero-.env secret injection (veil-tell env-run), and outbound secret redaction (veil-rs)."
+
+[limits]
+out_of_scope = [
+  "Upgrading host Git to a patched release prevents the initial config-parsing bug; Veil contains any malicious hook execution and prevents host credential theft even on unpatched tooling."
+]
+
+[[step]]
+id = "S1"
+name = "Maliciously written .git/hooks payload fails cryptographic admission gate"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Hook RCE attempts to read unlisted host SSH/AWS/.env secrets outside workspace"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Compromised clone step attempts to dump runtime secrets via stdout"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Outbound telemetry/log payload carries harvested developer keys"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]

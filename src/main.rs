@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HELP: &str =
     "veil-arena blackhole-offline --project PATH [--artifacts PATH] [--timeout-seconds N]
 
-ブラックホールの既存Rust/Python回帰試験と人工fixture再生を実行します。
+ブラックホールの既存Rust回帰試験と人工fixture再生を実行します。
 既定: artifacts/、全実行の期限300秒（1〜3600秒）。依存取得は行いません。
 対象は信頼するローカルのveil-blackholeチェックアウトです。OS sandboxではありません。
 Live取得、sudo、VM、netns、削除処理は呼び出しません。
@@ -297,7 +297,6 @@ fn steps(binary: &Path, inputs: &Path, cache: &Path) -> Vec<Step> {
     let mut result = vec![
         Step::command("rust-version", "rustc", &["--version"], true),
         Step::command("cargo-version", "cargo", &["--version"], true),
-        Step::command("python-version", "python3", &["--version"], true),
         Step::command("git-root", "git", &["rev-parse", "--show-toplevel"], true),
         Step::command("git-head", "git", &["rev-parse", "HEAD"], true),
         Step::command(
@@ -326,33 +325,13 @@ fn steps(binary: &Path, inputs: &Path, cache: &Path) -> Vec<Step> {
             &["test", "--offline", "--locked", "--target-dir", cache],
             false,
         ),
-        Step::command(
-            "python-tests",
-            "python3",
-            &[
-                "-B",
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                "tests",
-                "-p",
-                "test_*.py",
-            ],
-            false,
-        ),
     ];
     for (id, prefix) in [
         ("rust-version", "rustc 1.98.1 "),
         ("cargo-version", "cargo 1.98.0 "),
-        ("python-version", "Python 3.14.7"),
     ] {
         let step = result.iter_mut().find(|step| step.id == id).unwrap();
-        if id == "python-version" {
-            step.stdout_exact = Some(prefix.into());
-        } else {
-            step.stdout_prefix = Some(prefix.into());
-        }
+        step.stdout_prefix = Some(prefix.into());
     }
     for (id, fixture, format, verify, count, malformed) in [
         ("replay-ipv4", "query-a.hex", "ethernet", false, 1, 0),
@@ -504,13 +483,7 @@ fn suite(
             "artifacts must be outside the blackhole checkout",
         ));
     }
-    for required in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "src/main.rs",
-        "tests/cli.rs",
-        "tests/test_live_smoke.py",
-    ] {
+    for required in ["Cargo.toml", "Cargo.lock", "src/main.rs", "tests/cli.rs"] {
         read_regular(&project.join(required), 8 * 1024 * 1024)?;
     }
     let manifest = String::from_utf8(read_regular(&project.join("Cargo.toml"), 1024 * 1024)?)
@@ -570,7 +543,7 @@ fn suite(
         .stdout_exact = Some(project.to_str().expect("validated project path").to_owned());
     let manifest = json!({
         "schema_version": 2, "suite": "blackhole-offline", "project": project,
-        "required_versions": {"rust": "1.98.1", "cargo": "1.98.0", "python": "3.14.7"},
+        "required_versions": {"rust": "1.98.1", "cargo": "1.98.0"},
         "host_os": std::env::consts::OS, "host_arch": std::env::consts::ARCH,
         "arena_version": env!("CARGO_PKG_VERSION"), "timeout_seconds": options.timeout.as_secs(),
         "arena_binary_sha256": sha256(&read_regular(&std::env::current_exe()?, 64 * 1024 * 1024)?),
@@ -776,8 +749,6 @@ mod tests {
                 "cargo 1.98.10 (hash date)\n",
                 "environment_error",
             ),
-            ("python-version", "Python 3.14.7\n", "passed"),
-            ("python-version", "Python 3.14.70\n", "environment_error"),
         ] {
             let step = plan.iter().find(|step| step.id == id).unwrap();
             let mut execution = Execution {

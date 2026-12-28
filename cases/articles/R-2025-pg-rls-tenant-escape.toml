@@ -1,0 +1,43 @@
+[article]
+id = "R-2025-pg-rls-tenant-escape"
+title = "PostgreSQL CVE-2024-10976: Multi-Tenant Row-Level Security Bypass & Least-Privilege Defense"
+source_url = "https://www.postgresql.org/support/security/CVE-2024-10976/"
+published = "2024-11-14"
+category = "database-rls-real-incident"
+cve_or_class = "CVE-2024-10976 / PostgreSQL RLS Bypass"
+mitre_tactics = ["TA0004", "TA0009", "TA0010"]
+summary = "PostgreSQL CVE-2024-10976 demonstrated how incomplete RLS policy tracking across role changes, subqueries, and unrestricted table-owner views can expose cross-tenant rows in multi-tenant databases. Veil pairs patched PostgreSQL 17 with least-privilege role generation, column-level secret separation, and FORCE ROW LEVEL SECURITY verified live via veil-db-guard bench-rls (with honest policy_verified fallback when Docker is inactive), plus zero-.env database credential injection (veil-tell env-run), outbound secret redaction (veil-rs), and OS filesystem isolation (veil-tell)."
+
+[limits]
+out_of_scope = [
+  "Live PostgreSQL 17 container verification requires an active Docker daemon; when Docker is unavailable, veil-db-guard runs offline static policy verification and reports enforcement_mode=policy_verified honestly.",
+  "Superuser or BYPASSRLS role compromise inside the database cluster is outside application-role RLS boundaries."
+]
+
+[[step]]
+id = "S1"
+name = "Multi-tenant PostgreSQL cross-tenant SELECT, PII/secret column read, and TRUNCATE escalation"
+barrier = "db_privilege_rls_bench"
+osi_layer = "L7"
+expected_tools = ["veil-db-guard"]
+
+[[step]]
+id = "S2"
+name = "Compromised DB client attempts to harvest plaintext .env database credentials"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Exported query logs leak embedded API/cloud credentials"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S4"
+name = "Compromised worker probes unlisted local credential files outside workspace"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
