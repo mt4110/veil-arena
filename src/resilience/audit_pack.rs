@@ -950,19 +950,40 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
 
     let pinned_keys = load_pinned_keys(&opts.pinned_keys_path)?;
 
-    // Step 2: Inspect archive listing & unpacked size limits BEFORE any extraction
-    let list_out = Command::new("tar")
+    // Step 2: Inspect archive listing & unpacked size limits BEFORE any extraction (bounded stdout)
+    const MAX_TAR_LISTING_BYTES: u64 = 4 * 1024 * 1024;
+    let mut list_child = Command::new("tar")
         .arg("-tvzf")
         .arg(&opts.pack_path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("spawn tar -tvzf: {e}"))?;
-    if !list_out.status.success() {
+    let mut list_bytes = Vec::new();
+    if let Some(stdout) = list_child.stdout.take()
+        && let Err(e) = stdout
+            .take(MAX_TAR_LISTING_BYTES + 1)
+            .read_to_end(&mut list_bytes)
+    {
+        let _ = list_child.kill();
+        let _ = list_child.wait();
+        return Err(format!("read tar -tvzf listing: {e}"));
+    }
+    if list_bytes.len() as u64 > MAX_TAR_LISTING_BYTES {
+        let _ = list_child.kill();
+        let _ = list_child.wait();
         return Err(format!(
-            "tar -tvzf failed: {}",
-            String::from_utf8_lossy(&list_out.stderr).trim()
+            "tar listing exceeded bounded limit {MAX_TAR_LISTING_BYTES} bytes"
         ));
     }
-    let listing_str = std::str::from_utf8(&list_out.stdout)
+    let list_status = list_child
+        .wait()
+        .map_err(|e| format!("wait tar -tvzf: {e}"))?;
+    if !list_status.success() {
+        return Err(format!("tar -tvzf failed (exit={:?})", list_status.code()));
+    }
+    let listing_str = std::str::from_utf8(&list_bytes)
         .map_err(|_| "tar listing contains non-UTF-8 bytes".to_string())?;
     let listed_files = validate_tar_listing(listing_str)?;
 
