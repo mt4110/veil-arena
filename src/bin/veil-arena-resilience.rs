@@ -17,6 +17,7 @@ use resilience::lv14_probes::{Lv14RunOptions, execute_lv14_run, run_lv14_probe_c
 use resilience::lv14_spec::{load_incident_dir, load_incident_file};
 use resilience::lv14_suite::{Lv14SuiteOptions, execute_lv14_suite};
 use resilience::lv15_suite::{Lv15SuiteOptions, execute_lv15_suite};
+use resilience::lv17_suite::{execute_lv17_suite, parse_lv17_suite_args};
 use resilience::oracle::verify_run_bundle_with_keys;
 use resilience::proof_portal::{ProofPortalOptions, generate_proof_portal};
 use resilience::proof_runner::{ProofRunOptions, execute_proof_batch, execute_proof_file};
@@ -83,6 +84,11 @@ USAGE:
   veil-arena-resilience lv14-suite --out DIR --incident-dir DIR --evidence-dir PATH
                                   [--check-no-python-dir PATH ...] [--skip-bft-anchor]
   veil-arena-resilience lv15-suite --out DIR [--workspace-root DIR] [--repos r1,r2,...]
+  veil-arena-resilience lv17-suite --out DIR [--presign-bin PATH] [--tell-bin PATH]
+                                  [--amnesia-bin PATH] [--warden-bin PATH]
+                                  [--secrets-bin PATH --secrets-policy PATH
+                                   --secrets-scope SCOPE --secrets-expected-env KEY
+                                   [--allow-ephemeral-secrets]]
   veil-arena-resilience proof-run --case FILE --out DIR --workspace-root DIR
                                   [--verify-release-sums PATH] [BIN_OVERRIDES...]
   veil-arena-resilience proof-batch --cases-dir DIR --out DIR --workspace-root DIR
@@ -2192,6 +2198,30 @@ fn cmd_lv15_suite(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lv17_suite(args: &[String]) -> i32 {
+    let opts = match parse_lv17_suite_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("lv17-suite usage error: {e}");
+            return 2;
+        }
+    };
+    match execute_lv17_suite(&opts) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.get("all_passed").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("lv17-suite error: {e}");
+            3
+        }
+    }
+}
+
 fn parse_proof_common_args(
     args: &[String],
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, ProofRunOptions), String> {
@@ -2476,6 +2506,7 @@ fn main() {
         Some("lv14-run") => cmd_lv14_run(&args[1..]),
         Some("lv14-suite") => cmd_lv14_suite(&args[1..]),
         Some("lv15-suite") => cmd_lv15_suite(&args[1..]),
+        Some("lv17-suite") => cmd_lv17_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
         Some("proof-batch") => cmd_proof_batch(&args[1..]),
