@@ -46,7 +46,7 @@ veil-arena-resilience lv20-suite \
   --lv19-redteam-report ./out/redteam/redteam-report.json \
   --lv19-audit-pack ./out/veil-audit-pack.tar.gz \
   --lv19-pinned-keys ./out/pinned-keys.v1.json \
-  --check-no-python-dir /path/to/workspace
+  --check-no-python-dir .
 ```
 
 ## 2. AI Agent Wrapper Profiles

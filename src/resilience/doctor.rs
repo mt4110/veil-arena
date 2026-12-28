@@ -14,6 +14,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -452,12 +453,35 @@ fn probe_version_bounded(path: &Path) -> String {
             continue;
         };
 
-        let start = Instant::now();
+        let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+
+        let (out_tx, out_rx) = mpsc::channel();
+        if let Some(out) = child.stdout.take() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out.take(VERSION_PROBE_MAX_BYTES).read_to_end(&mut buf);
+                let _ = out_tx.send(buf);
+            });
+        } else {
+            let _ = out_tx.send(Vec::new());
+        }
+
+        let (err_tx, err_rx) = mpsc::channel();
+        if let Some(err) = child.stderr.take() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.take(VERSION_PROBE_MAX_BYTES).read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
+            });
+        } else {
+            let _ = err_tx.send(Vec::new());
+        }
+
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
                 Ok(None) => {
-                    if start.elapsed() >= VERSION_PROBE_TIMEOUT {
+                    if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -479,26 +503,24 @@ fn probe_version_bounded(path: &Path) -> String {
             continue;
         }
 
-        let mut stdout_buf = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out
-                .take(VERSION_PROBE_MAX_BYTES)
-                .read_to_end(&mut stdout_buf);
-        }
-        let stdout_s = String::from_utf8_lossy(&stdout_buf);
-        if let Some(line) = stdout_s.lines().map(str::trim).find(|l| !l.is_empty()) {
-            return line.chars().take(160).collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(stdout_buf) = out_rx.recv_timeout(remaining) {
+            let stdout_s = String::from_utf8_lossy(&stdout_buf);
+            if let Some(line) = stdout_s.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return line.chars().take(160).collect();
+            }
+        } else {
+            return "timeout".to_string();
         }
 
-        let mut stderr_buf = Vec::new();
-        if let Some(err) = child.stderr.take() {
-            let _ = err
-                .take(VERSION_PROBE_MAX_BYTES)
-                .read_to_end(&mut stderr_buf);
-        }
-        let stderr_s = String::from_utf8_lossy(&stderr_buf);
-        if let Some(line) = stderr_s.lines().map(str::trim).find(|l| !l.is_empty()) {
-            return line.chars().take(160).collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(stderr_buf) = err_rx.recv_timeout(remaining) {
+            let stderr_s = String::from_utf8_lossy(&stderr_buf);
+            if let Some(line) = stderr_s.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return line.chars().take(160).collect();
+            }
+        } else {
+            return "timeout".to_string();
         }
     }
     "unknown".to_string()
@@ -580,7 +602,9 @@ pub fn audit_zero_python_dirs(dirs: &[PathBuf]) -> Result<(), String> {
             }
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("metadata {}: {e}", path.display()))?;
-            if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("py") {
+            if (meta.is_file() || meta.file_type().is_symlink())
+                && path.extension().and_then(|e| e.to_str()) == Some("py")
+            {
                 return Err(format!(
                     "python file detected in {}: {}",
                     dir.display(),
@@ -771,7 +795,7 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
             out.push_str("     veil-arena-resilience pack --out ./out/audit.tar.gz --pinned-keys-out ./out/pinned-keys.v1.json --include redteam=./out/redteam/redteam-report.json\n");
             out.push_str("     veil-arena-resilience verify-pack --pack ./out/audit.tar.gz --pinned-keys ./out/pinned-keys.v1.json --json\n");
             out.push_str("  4. Generate signed Lv 20 Capstone Certificate:\n");
-            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json\n");
+            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --check-no-python-dir .\n");
         }
         DoctorLang::Ja => {
             out.push_str("=== Veil Suite Doctor (30秒レディネス診断) ===\n");
@@ -828,7 +852,7 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
             out.push_str("     veil-arena-resilience pack --out ./out/audit.tar.gz --pinned-keys-out ./out/pinned-keys.v1.json --include redteam=./out/redteam/redteam-report.json\n");
             out.push_str("     veil-arena-resilience verify-pack --pack ./out/audit.tar.gz --pinned-keys ./out/pinned-keys.v1.json --json\n");
             out.push_str("  4. 署名付き Lv 20 キャップストーン証明書を発行:\n");
-            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json\n");
+            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --check-no-python-dir .\n");
         }
     }
     out
@@ -944,5 +968,38 @@ mod tests {
         assert!(audit_zero_python_dirs(std::slice::from_ref(&tmp)).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn probe_version_bounded_does_not_hang_on_orphaned_descendant_holding_pipes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "veil-doctor-orphan-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("orphan-tool.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nsleep 4 &\nprintf 'tool 1.0.0\\n'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let ver = probe_version_bounded(&script);
+        let elapsed = start.elapsed();
+
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            elapsed < Duration::from_millis(2600),
+            "probe_version_bounded blocked for {:?} (ver={ver})",
+            elapsed
+        );
+        assert!(
+            ver == "timeout" || ver == "tool 1.0.0",
+            "unexpected version probe result: {ver}"
+        );
     }
 }

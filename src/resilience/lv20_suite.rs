@@ -9,11 +9,12 @@
 use super::audit_pack::{VerifyPackOptions, execute_verify_pack};
 use super::crypto::{canonical_json, generate_keypair, hex_decode, hex_encode, sha256_hex};
 use super::doctor::audit_zero_python_dirs;
-use super::lv17_suite::verify_lv17_report_signature;
+use super::lv17_suite::{LV17_SCHEMA_VERSION, verify_lv17_report_signature};
 use super::provenance::probe_current_runner_provenance;
-use super::redteam_suite::verify_redteam_report_signature;
+use super::redteam_suite::{REDTEAM_SCHEMA_VERSION, verify_redteam_report_signature};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -183,10 +184,14 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("symlinked input rejected: {}", path.display()));
-    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} (O_NOFOLLOW): {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("input is not a regular file: {}", path.display()));
     }
@@ -197,7 +202,6 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Str
             max_bytes
         ));
     }
-    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
@@ -280,10 +284,20 @@ pub fn validate_p1_lv16_batch(val: &Value) -> Result<String, String> {
             cases_total
         ));
     }
+    let mut seen_case_ids: BTreeSet<&str> = BTreeSet::new();
     for (idx, item) in cases.iter().enumerate() {
         let cobj = item
             .as_object()
             .ok_or_else(|| format!("lv16 cases[{idx}] is not an object"))?;
+        let cid = cobj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("lv16 cases[{idx}] missing non-empty `id`"))?;
+        if !seen_case_ids.insert(cid) {
+            return Err(format!("lv16 cases[{idx}] has duplicate id `{cid}`"));
+        }
         if cobj.get("all_passed").and_then(Value::as_bool) != Some(true) {
             return Err(format!("lv16 cases[{idx}].all_passed is not true"));
         }
@@ -299,6 +313,13 @@ pub fn validate_p1_lv16_batch(val: &Value) -> Result<String, String> {
 pub fn validate_p2_lv17_report(val: &Value) -> Result<(String, String), String> {
     verify_lv17_report_signature(val)?;
     let obj = val.as_object().ok_or("lv17 report must be a JSON object")?;
+    let schema = obj
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .ok_or("lv17 report missing schema_version")?;
+    if schema != LV17_SCHEMA_VERSION {
+        return Err(format!("unexpected lv17 schema_version `{schema}`"));
+    }
     if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
         return Err("lv17 report all_passed is not true".into());
     }
@@ -368,11 +389,23 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
         .get("hosts")
         .and_then(Value::as_array)
         .ok_or("lv18 mesh evidence missing hosts array")?;
-    if hosts.len() < 3 {
-        return Err(format!("lv18 hosts count {} < required 3", hosts.len()));
+    let mut distinct_hosts: BTreeSet<&str> = BTreeSet::new();
+    for (idx, h) in hosts.iter().enumerate() {
+        let hs = h
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("lv18 hosts[{idx}] must be a non-empty string"))?;
+        distinct_hosts.insert(hs);
+    }
+    if distinct_hosts.len() < 3 {
+        return Err(format!(
+            "lv18 distinct hosts count {} < required 3",
+            distinct_hosts.len()
+        ));
     }
 
-    // Scenario 1: 3-host cross kill switch + identical WAL entry hashes + QC >= 2 votes
+    // Scenario 1: 3-host cross kill switch + identical WAL entry hashes + QC >= 2 distinct votes
     let s1_tr = obj
         .get("scenario_1_cross_kill_switch")
         .and_then(|v| v.get("TriggerResult"))
@@ -382,24 +415,36 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
         .and_then(|v| v.get("votes"))
         .and_then(Value::as_array)
         .ok_or("lv18 missing scenario_1 TriggerResult.qc.votes")?;
-    if s1_votes.len() < 2 {
+    let mut distinct_s1_voters: BTreeSet<&str> = BTreeSet::new();
+    for (idx, v) in s1_votes.iter().enumerate() {
+        let voter = v
+            .get("voter_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("lv18 scenario_1 qc.votes[{idx}] missing non-empty voter_id"))?;
+        distinct_s1_voters.insert(voter);
+    }
+    if distinct_s1_voters.len() < 2 {
         return Err(format!(
-            "lv18 scenario_1 qc.votes length {} < required 2",
-            s1_votes.len()
+            "lv18 scenario_1 distinct qc.votes {} < required 2",
+            distinct_s1_voters.len()
         ));
     }
     let s1_receipts = s1_tr
         .get("receipts")
         .and_then(Value::as_array)
         .ok_or("lv18 missing scenario_1 TriggerResult.receipts")?;
-    if s1_receipts.len() < 3 {
-        return Err(format!(
-            "lv18 scenario_1 receipts length {} < required 3",
-            s1_receipts.len()
-        ));
-    }
+    let mut distinct_s1_nodes: BTreeSet<&str> = BTreeSet::new();
     let mut expected_wal_hash: Option<&str> = None;
     for (idx, r) in s1_receipts.iter().enumerate() {
+        let node_id = r
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("lv18 scenario_1 receipts[{idx}] missing non-empty node_id"))?;
+        distinct_s1_nodes.insert(node_id);
         if r.get("hook_executed").and_then(Value::as_bool) != Some(true) {
             return Err(format!(
                 "lv18 scenario_1 receipts[{idx}].hook_executed is not true"
@@ -423,6 +468,12 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
             }
             Some(_) => {}
         }
+    }
+    if distinct_s1_nodes.len() < 3 {
+        return Err(format!(
+            "lv18 scenario_1 distinct receipt nodes {} < required 3",
+            distinct_s1_nodes.len()
+        ));
     }
 
     // Scenario 2: Byzantine equivocation Slashed proof
@@ -462,17 +513,32 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
         return Err("lv18 missing non-empty scenario_3_forged_under_quorum.Rejected.reason".into());
     }
 
-    // Scenario 4: Partition 2-of-3 trigger + recovery/epoch check
+    // Scenario 4: Partition 2-of-3 trigger + mandatory recovery epoch check
     let s4_receipts = obj
         .get("scenario_4_partition_2of3_trigger")
         .and_then(|v| v.get("TriggerResult"))
         .and_then(|v| v.get("receipts"))
         .and_then(Value::as_array)
         .ok_or("lv18 missing scenario_4_partition_2of3_trigger.TriggerResult.receipts")?;
-    if s4_receipts.len() < 2 {
+    let mut distinct_s4_nodes: BTreeSet<&str> = BTreeSet::new();
+    for (idx, r) in s4_receipts.iter().enumerate() {
+        let node_id = r
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("lv18 scenario_4 receipts[{idx}] missing non-empty node_id"))?;
+        distinct_s4_nodes.insert(node_id);
+        if r.get("hook_executed").and_then(Value::as_bool) != Some(true) {
+            return Err(format!(
+                "lv18 scenario_4 receipts[{idx}].hook_executed is not true"
+            ));
+        }
+    }
+    if distinct_s4_nodes.len() < 2 {
         return Err(format!(
-            "lv18 scenario_4 receipts length {} < required 2",
-            s4_receipts.len()
+            "lv18 scenario_4 distinct receipt nodes {} < required 2",
+            distinct_s4_nodes.len()
         ));
     }
     let pi5_epoch = obj
@@ -487,9 +553,8 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
                 .and_then(|v| v.get("current_epoch"))
                 .and_then(Value::as_u64)
         });
-    if let Some(ep) = pi5_epoch
-        && ep < 3
-    {
+    let ep = pi5_epoch.ok_or_else(|| "lv18 missing pi_5 recovery current_epoch".to_string())?;
+    if ep < 3 {
         return Err(format!(
             "lv18 pi_5 recovery current_epoch={ep} < required 3"
         ));
@@ -504,11 +569,11 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
     let wal_short =
         &expected_wal_hash.unwrap_or("")[..12.min(expected_wal_hash.unwrap_or("").len())];
     Ok(format!(
-        "hosts={}, s1_receipts={}, s1_votes={}, wal={wal_short}.., slashed={accused}, s4_receipts={}, kani_proofs={kani_verified_count}",
-        hosts.len(),
-        s1_receipts.len(),
-        s1_votes.len(),
-        s4_receipts.len()
+        "hosts={}, s1_receipts={}, s1_votes={}, wal={wal_short}.., slashed={accused}, s4_receipts={}, pi5_epoch={ep}, kani_proofs={kani_verified_count}",
+        distinct_hosts.len(),
+        distinct_s1_nodes.len(),
+        distinct_s1_voters.len(),
+        distinct_s4_nodes.len()
     ))
 }
 
@@ -522,6 +587,13 @@ fn validate_p4_lv19(
     let obj = redteam_val
         .as_object()
         .ok_or("lv19 redteam report must be a JSON object")?;
+    let schema = obj
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .ok_or("lv19 redteam report missing schema_version")?;
+    if schema != REDTEAM_SCHEMA_VERSION {
+        return Err(format!("unexpected lv19 redteam schema_version `{schema}`"));
+    }
     if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
         return Err("lv19 redteam report all_passed is not true".into());
     }
@@ -578,9 +650,13 @@ fn validate_p5_lv20_ux(
     check_no_python_dirs: &[PathBuf],
     wrapper_overhead_ms: Option<f64>,
 ) -> Result<String, String> {
-    if !check_no_python_dirs.is_empty() {
-        audit_zero_python_dirs(check_no_python_dirs)?;
+    if check_no_python_dirs.is_empty() {
+        return Err(
+            "P5 requires at least one --check-no-python-dir DIR for zero-Python hygiene verification"
+                .into(),
+        );
     }
+    audit_zero_python_dirs(check_no_python_dirs)?;
     if let Some(ms) = wrapper_overhead_ms
         && (!ms.is_finite() || !(0.0..=15.0).contains(&ms))
     {
@@ -588,14 +664,10 @@ fn validate_p5_lv20_ux(
             "wrapper_overhead_ms={ms} outside allowed [0.0, 15.0] ms budget"
         ));
     }
-    let py_note = if check_no_python_dirs.is_empty() {
-        "zero_python_dirs=0 (not specified)".to_string()
-    } else {
-        format!(
-            "zero_python_dirs={} (0 .py files)",
-            check_no_python_dirs.len()
-        )
-    };
+    let py_note = format!(
+        "zero_python_dirs={} (0 .py files)",
+        check_no_python_dirs.len()
+    );
     let ov_note = match wrapper_overhead_ms {
         Some(ms) => format!("wrapper_overhead_ms={ms:.2} (<= 15.0ms)"),
         None => "wrapper_overhead_ms=unspecified".to_string(),
@@ -622,8 +694,11 @@ fn run_negative_controls(
                     .map(str::to_string)
                 && !sig.is_empty()
             {
-                let first = if sig.starts_with('0') { '1' } else { '0' };
-                let flipped = format!("{first}{}", &sig[1..]);
+                let mut chars = sig.chars();
+                let first = chars.next().unwrap_or('0');
+                let rest: String = chars.collect();
+                let flipped_first = if first == '0' { '1' } else { '0' };
+                let flipped = format!("{flipped_first}{rest}");
                 obj.insert("signature_hex".into(), Value::String(flipped));
             }
             match verify_redteam_report_signature(&tampered) {
@@ -934,16 +1009,51 @@ pub fn render_lv20_markdown(cert: &Value) -> String {
 }
 
 fn write_file_atomic(path: &Path, content: &str, mode: u32) -> Result<(), String> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|e| format!("open {} for write: {e}", path.display()))?;
-    f.write_all(content.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite pre-existing symlink target: {}",
+            path.display()
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        format!(
+            "target path has no valid UTF-8 filename: {}",
+            path.display()
+        )
+    })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp {}: {e}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write temp {}: {e}", tmp_path.display()))?;
+        drop(f);
+        if mode != 0o600 {
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod temp {}: {e}", tmp_path.display()))?;
+        }
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 pub fn execute_lv20_suite(opts: &Lv20SuiteOptions) -> Result<Value, String> {
@@ -1116,7 +1226,7 @@ mod tests {
         let cases: Vec<Value> = (0..10)
             .map(|i| {
                 json!({
-                    "case_id": format!("CASE-{i:02}"),
+                    "id": format!("CASE-{i:02}"),
                     "all_passed": true,
                     "after_leaked_bytes": 0
                 })
@@ -1348,5 +1458,49 @@ mod tests {
             .is_err()
         );
         assert!(parse_lv20_suite_args(&["--wrapper-overhead-ms".into(), "NaN".into()]).is_err());
+    }
+
+    #[test]
+    fn lv20_p3_rejects_duplicates_unexecuted_s4_hook_and_missing_pi5_epoch() {
+        // Duplicate voter_id in s1_votes
+        let mut dup_voter = make_valid_lv18_mesh();
+        dup_voter["scenario_1_cross_kill_switch"]["TriggerResult"]["qc"]["votes"] =
+            json!([{"voter_id": "a"}, {"voter_id": "a"}]);
+        assert!(validate_p3_lv18_mesh(&dup_voter, 46).is_err());
+
+        // Duplicate node_id in s1_receipts
+        let mut dup_s1_node = make_valid_lv18_mesh();
+        let wal = "371ecb43dcf39f502ee600a5224a0f5be88b16086e5f57a92a6709d954899177";
+        dup_s1_node["scenario_1_cross_kill_switch"]["TriggerResult"]["receipts"] = json!([
+            {"node_id": "macos-arm64", "hook_executed": true, "wal_entry_hash_hex": wal},
+            {"node_id": "macos-arm64", "hook_executed": true, "wal_entry_hash_hex": wal},
+            {"node_id": "hp-ubuntu", "hook_executed": true, "wal_entry_hash_hex": wal}
+        ]);
+        assert!(validate_p3_lv18_mesh(&dup_s1_node, 46).is_err());
+
+        // hook_executed: false in s4_receipts
+        let mut s4_unexec = make_valid_lv18_mesh();
+        s4_unexec["scenario_4_partition_2of3_trigger"]["TriggerResult"]["receipts"][1]["hook_executed"] =
+            Value::Bool(false);
+        assert!(validate_p3_lv18_mesh(&s4_unexec, 46).is_err());
+
+        // Missing pi_5 recovery epoch
+        let mut no_epoch = make_valid_lv18_mesh();
+        no_epoch.as_object_mut().unwrap().remove("final_status");
+        assert!(validate_p3_lv18_mesh(&no_epoch, 46).is_err());
+    }
+
+    #[test]
+    fn lv20_p5_rejects_empty_no_python_dirs_and_atomic_write_refuses_symlink() {
+        assert!(validate_p5_lv20_ux(&[], Some(2.0)).is_err());
+
+        let scratch = ScratchGuard::create("lv20-symlink-write").unwrap();
+        let real_file = scratch.path().join("real.txt");
+        let link_file = scratch.path().join("link.txt");
+        fs::write(&real_file, "keep").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        assert!(write_file_atomic(&link_file, "overwrite", 0o644).is_err());
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), "keep");
     }
 }
