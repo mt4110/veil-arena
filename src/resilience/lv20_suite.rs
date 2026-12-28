@@ -36,8 +36,8 @@ pub struct Lv20SuiteOptions {
     pub lv19_redteam_report: PathBuf,
     pub lv19_audit_pack: PathBuf,
     pub lv19_pinned_keys: PathBuf,
-    pub kani_verified_count: u64,
-    pub fuzz_repos_count: u64,
+    pub kani_verified_count: Option<u64>,
+    pub fuzz_repos_count: Option<u64>,
     pub wrapper_overhead_ms: Option<f64>,
     pub check_no_python_dirs: Vec<PathBuf>,
     pub signing_key_file: Option<PathBuf>,
@@ -51,8 +51,8 @@ pub fn parse_lv20_suite_args(args: &[String]) -> Result<Lv20SuiteOptions, String
     let mut lv19_redteam_report: Option<PathBuf> = None;
     let mut lv19_audit_pack: Option<PathBuf> = None;
     let mut lv19_pinned_keys: Option<PathBuf> = None;
-    let mut kani_verified_count: u64 = 46;
-    let mut fuzz_repos_count: u64 = 7;
+    let mut kani_verified_count: Option<u64> = None;
+    let mut fuzz_repos_count: Option<u64> = None;
     let mut wrapper_overhead_ms: Option<f64> = None;
     let mut check_no_python_dirs: Vec<PathBuf> = Vec::new();
     let mut signing_key_file: Option<PathBuf> = None;
@@ -72,14 +72,16 @@ pub fn parse_lv20_suite_args(args: &[String]) -> Result<Lv20SuiteOptions, String
             "--lv19-audit-pack" => lv19_audit_pack = Some(PathBuf::from(val)),
             "--lv19-pinned-keys" => lv19_pinned_keys = Some(PathBuf::from(val)),
             "--kani-verified-count" => {
-                kani_verified_count = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --kani-verified-count `{val}`"))?;
+                kani_verified_count = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --kani-verified-count `{val}`"))?,
+                );
             }
             "--fuzz-repos-count" => {
-                fuzz_repos_count = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --fuzz-repos-count `{val}`"))?;
+                fuzz_repos_count = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --fuzz-repos-count `{val}`"))?,
+                );
             }
             "--wrapper-overhead-ms" => {
                 let parsed = val
@@ -374,7 +376,10 @@ pub fn validate_p2_lv17_report(val: &Value) -> Result<(String, String), String> 
     ))
 }
 
-pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<String, String> {
+pub fn validate_p3_lv18_mesh(
+    val: &Value,
+    kani_verified_count: Option<u64>,
+) -> Result<String, String> {
     let obj = val
         .as_object()
         .ok_or("lv18 mesh evidence must be a JSON object")?;
@@ -560,16 +565,16 @@ pub fn validate_p3_lv18_mesh(val: &Value, kani_verified_count: u64) -> Result<St
         ));
     }
 
-    if kani_verified_count < 46 {
-        return Err(format!(
-            "kani_verified_count={kani_verified_count} < required 46"
-        ));
+    let kani_count = kani_verified_count
+        .ok_or_else(|| "missing required --kani-verified-count N (requires >= 46)".to_string())?;
+    if kani_count < 46 {
+        return Err(format!("kani_verified_count={kani_count} < required 46"));
     }
 
     let wal_short =
         &expected_wal_hash.unwrap_or("")[..12.min(expected_wal_hash.unwrap_or("").len())];
     Ok(format!(
-        "hosts={}, s1_receipts={}, s1_votes={}, wal={wal_short}.., slashed={accused}, s4_receipts={}, pi5_epoch={ep}, kani_proofs={kani_verified_count}",
+        "hosts={}, s1_receipts={}, s1_votes={}, wal={wal_short}.., slashed={accused}, s4_receipts={}, pi5_epoch={ep}, kani_proofs={kani_count}",
         distinct_hosts.len(),
         distinct_s1_nodes.len(),
         distinct_s1_voters.len(),
@@ -581,7 +586,7 @@ fn validate_p4_lv19(
     redteam_val: &Value,
     pack_path: &Path,
     pinned_keys_path: &Path,
-    fuzz_repos_count: u64,
+    fuzz_repos_count: Option<u64>,
 ) -> Result<String, String> {
     verify_redteam_report_signature(redteam_val)?;
     let obj = redteam_val
@@ -636,12 +641,14 @@ fn validate_p4_lv19(
         return Err("lv19 audit pack verification did not satisfy verified && offline_airgapped && verified_files > 0".into());
     }
 
-    if fuzz_repos_count < 7 {
-        return Err(format!("fuzz_repos_count={fuzz_repos_count} < required 7"));
+    let fuzz_count = fuzz_repos_count
+        .ok_or_else(|| "missing required --fuzz-repos-count N (requires >= 7)".to_string())?;
+    if fuzz_count < 7 {
+        return Err(format!("fuzz_repos_count={fuzz_count} < required 7"));
     }
 
     Ok(format!(
-        "redteam={attacks_blocked}/{attacks_tested} blocked (fp=0, ed25519_verified=true), airgap_pack_files={}, fuzz_repos={fuzz_repos_count}",
+        "redteam={attacks_blocked}/{attacks_tested} blocked (fp=0, ed25519_verified=true), airgap_pack_files={}, fuzz_repos={fuzz_count}",
         pack_report.verified_files
     ))
 }
@@ -782,7 +789,7 @@ fn run_negative_controls(
                 ),
             );
         }
-        match validate_p3_lv18_mesh(&bad_mesh, 46) {
+        match validate_p3_lv18_mesh(&bad_mesh, Some(46)) {
             Err(reason) => Lv20CheckResult {
                 id: "NC-20-3".into(),
                 passed: true,
@@ -830,8 +837,8 @@ pub fn build_signed_lv20_capstone_cert(
     generated_at_ms: u64,
     runner_version: &str,
     runner_binary_sha256: &str,
-    kani_verified_count: u64,
-    fuzz_repos_count: u64,
+    kani_verified_count: Option<u64>,
+    fuzz_repos_count: Option<u64>,
     wrapper_overhead_ms: Option<f64>,
     pillars: &[Lv20CheckResult],
     negative_controls: &[Lv20CheckResult],
@@ -957,8 +964,14 @@ pub fn render_lv20_markdown(cert: &Value) -> String {
     let runner_sha = cert["runner_binary_sha256"].as_str().unwrap_or("");
     let short_sha = &runner_sha[..runner_sha.len().min(16)];
     let report_sha = cert["report_sha256"].as_str().unwrap_or("");
-    let kani = cert["kani_verified_count"].as_u64().unwrap_or(0);
-    let fuzz = cert["fuzz_repos_count"].as_u64().unwrap_or(0);
+    let kani = cert["kani_verified_count"]
+        .as_u64()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "missing".into());
+    let fuzz = cert["fuzz_repos_count"]
+        .as_u64()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "missing".into());
 
     let mut md = String::new();
     md.push_str("# Veil Suite Lv 20 Capstone Certification Report\n\n");
@@ -1402,8 +1415,8 @@ mod tests {
             lv19_redteam_report: lv19_rt_path,
             lv19_audit_pack: pack_path,
             lv19_pinned_keys: keys_path,
-            kani_verified_count: 46,
-            fuzz_repos_count: 7,
+            kani_verified_count: Some(46),
+            fuzz_repos_count: Some(7),
             wrapper_overhead_ms: Some(2.7),
             check_no_python_dirs: vec![clean_dir],
             signing_key_file: None,
@@ -1466,7 +1479,7 @@ mod tests {
         let mut dup_voter = make_valid_lv18_mesh();
         dup_voter["scenario_1_cross_kill_switch"]["TriggerResult"]["qc"]["votes"] =
             json!([{"voter_id": "a"}, {"voter_id": "a"}]);
-        assert!(validate_p3_lv18_mesh(&dup_voter, 46).is_err());
+        assert!(validate_p3_lv18_mesh(&dup_voter, Some(46)).is_err());
 
         // Duplicate node_id in s1_receipts
         let mut dup_s1_node = make_valid_lv18_mesh();
@@ -1476,18 +1489,21 @@ mod tests {
             {"node_id": "macos-arm64", "hook_executed": true, "wal_entry_hash_hex": wal},
             {"node_id": "hp-ubuntu", "hook_executed": true, "wal_entry_hash_hex": wal}
         ]);
-        assert!(validate_p3_lv18_mesh(&dup_s1_node, 46).is_err());
+        assert!(validate_p3_lv18_mesh(&dup_s1_node, Some(46)).is_err());
 
         // hook_executed: false in s4_receipts
         let mut s4_unexec = make_valid_lv18_mesh();
         s4_unexec["scenario_4_partition_2of3_trigger"]["TriggerResult"]["receipts"][1]["hook_executed"] =
             Value::Bool(false);
-        assert!(validate_p3_lv18_mesh(&s4_unexec, 46).is_err());
+        assert!(validate_p3_lv18_mesh(&s4_unexec, Some(46)).is_err());
 
         // Missing pi_5 recovery epoch
         let mut no_epoch = make_valid_lv18_mesh();
         no_epoch.as_object_mut().unwrap().remove("final_status");
-        assert!(validate_p3_lv18_mesh(&no_epoch, 46).is_err());
+        assert!(validate_p3_lv18_mesh(&no_epoch, Some(46)).is_err());
+
+        // Omitted formal-proof count fails closed instead of silently defaulting
+        assert!(validate_p3_lv18_mesh(&make_valid_lv18_mesh(), None).is_err());
     }
 
     #[test]

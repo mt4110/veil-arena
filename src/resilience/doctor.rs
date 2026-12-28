@@ -441,16 +441,21 @@ fn find_in_workspace(
     None
 }
 
-fn probe_version_bounded(path: &Path) -> String {
+fn probe_version_bounded(path: &Path) -> Result<String, String> {
+    let mut last_err = "failed to spawn binary".to_string();
     for flag in ["--version", "-V"] {
-        let Ok(mut child) = Command::new(path)
+        let mut child = match Command::new(path)
             .arg(flag)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-        else {
-            continue;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("spawn {flag} failed: {e}");
+                continue;
+            }
         };
 
         let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
@@ -497,9 +502,10 @@ fn probe_version_bounded(path: &Path) -> String {
         };
 
         let Some(st) = status else {
-            return "timeout".to_string();
+            return Err(format!("timed out running {flag}"));
         };
         if !st.success() {
+            last_err = format!("{flag} exited with {:?}", st.code());
             continue;
         }
 
@@ -507,23 +513,24 @@ fn probe_version_bounded(path: &Path) -> String {
         if let Ok(stdout_buf) = out_rx.recv_timeout(remaining) {
             let stdout_s = String::from_utf8_lossy(&stdout_buf);
             if let Some(line) = stdout_s.lines().map(str::trim).find(|l| !l.is_empty()) {
-                return line.chars().take(160).collect();
+                return Ok(line.chars().take(160).collect());
             }
         } else {
-            return "timeout".to_string();
+            return Err(format!("timed out draining stdout for {flag}"));
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(stderr_buf) = err_rx.recv_timeout(remaining) {
             let stderr_s = String::from_utf8_lossy(&stderr_buf);
             if let Some(line) = stderr_s.lines().map(str::trim).find(|l| !l.is_empty()) {
-                return line.chars().take(160).collect();
+                return Ok(line.chars().take(160).collect());
             }
         } else {
-            return "timeout".to_string();
+            return Err(format!("timed out draining stderr for {flag}"));
         }
+        return Ok("(no version output)".to_string());
     }
-    "unknown".to_string()
+    Err(last_err)
 }
 
 struct ToolSpec<'a> {
@@ -569,15 +576,25 @@ fn probe_tool(spec: &ToolSpec<'_>, workspace_root: Option<&Path>) -> ToolProbe {
     };
 
     let sha = sha256_file_hex(&path).ok();
-    let version = probe_version_bounded(&path);
-    ToolProbe {
-        name: spec.name.to_string(),
-        core: spec.core,
-        status: "available".into(),
-        source: Some(source.into()),
-        version: Some(version),
-        sha256: sha,
-        detail: format!("resolved via {source}"),
+    match probe_version_bounded(&path) {
+        Ok(version) => ToolProbe {
+            name: spec.name.to_string(),
+            core: spec.core,
+            status: "available".into(),
+            source: Some(source.into()),
+            version: Some(version),
+            sha256: sha,
+            detail: format!("resolved via {source}"),
+        },
+        Err(reason) => ToolProbe {
+            name: spec.name.to_string(),
+            core: spec.core,
+            status: "unavailable".into(),
+            source: Some(source.into()),
+            version: None,
+            sha256: sha,
+            detail: format!("resolved via {source}, but execution probe failed: {reason}"),
+        },
     }
 }
 
@@ -795,7 +812,7 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
             out.push_str("     veil-arena-resilience pack --out ./out/audit.tar.gz --pinned-keys-out ./out/pinned-keys.v1.json --include redteam=./out/redteam/redteam-report.json\n");
             out.push_str("     veil-arena-resilience verify-pack --pack ./out/audit.tar.gz --pinned-keys ./out/pinned-keys.v1.json --json\n");
             out.push_str("  4. Generate signed Lv 20 Capstone Certificate:\n");
-            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --check-no-python-dir .\n");
+            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --kani-verified-count 46 --fuzz-repos-count 7 --check-no-python-dir .\n");
         }
         DoctorLang::Ja => {
             out.push_str("=== Veil Suite Doctor (30秒レディネス診断) ===\n");
@@ -852,7 +869,7 @@ pub fn render_doctor_text(report: &DoctorReport) -> String {
             out.push_str("     veil-arena-resilience pack --out ./out/audit.tar.gz --pinned-keys-out ./out/pinned-keys.v1.json --include redteam=./out/redteam/redteam-report.json\n");
             out.push_str("     veil-arena-resilience verify-pack --pack ./out/audit.tar.gz --pinned-keys ./out/pinned-keys.v1.json --json\n");
             out.push_str("  4. 署名付き Lv 20 キャップストーン証明書を発行:\n");
-            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --check-no-python-dir .\n");
+            out.push_str("     veil-arena-resilience lv20-suite --out ./out/lv20 --lv16-batch BATCH.json --lv17-report LV17.json --lv18-mesh-evidence LV18.json --lv19-redteam-report RT.json --lv19-audit-pack PACK.tar.gz --lv19-pinned-keys KEYS.json --kani-verified-count 46 --fuzz-repos-count 7 --check-no-python-dir .\n");
         }
     }
     out
@@ -988,18 +1005,44 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let start = Instant::now();
-        let ver = probe_version_bounded(&script);
+        let res = probe_version_bounded(&script);
         let elapsed = start.elapsed();
 
         let _ = fs::remove_dir_all(&tmp);
         assert!(
             elapsed < Duration::from_millis(2600),
-            "probe_version_bounded blocked for {:?} (ver={ver})",
+            "probe_version_bounded blocked for {:?} (res={res:?})",
             elapsed
         );
         assert!(
-            ver == "timeout" || ver == "tool 1.0.0",
-            "unexpected version probe result: {ver}"
+            res.is_err() || res.as_deref() == Ok("tool 1.0.0"),
+            "unexpected version probe result: {res:?}"
         );
+    }
+
+    #[test]
+    fn broken_executable_is_marked_unavailable_by_probe_tool() {
+        let tmp = std::env::temp_dir().join(format!(
+            "veil-doctor-broken-bin-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let broken = tmp.join("broken-tool");
+        fs::write(&broken, "#!/bin/sh\nexit 127\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = ToolSpec {
+            name: "veil-presign",
+            core: true,
+            repo_candidates: &[],
+            override_path: Some(&broken),
+        };
+        let probe = probe_tool(&spec, None);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(probe.status, "unavailable");
+        assert!(probe.version.is_none());
+        assert!(probe.detail.contains("execution probe failed"));
     }
 }

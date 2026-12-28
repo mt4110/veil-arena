@@ -46,6 +46,8 @@ veil-arena-resilience lv20-suite \
   --lv19-redteam-report ./out/redteam/redteam-report.json \
   --lv19-audit-pack ./out/veil-audit-pack.tar.gz \
   --lv19-pinned-keys ./out/pinned-keys.v1.json \
+  --kani-verified-count 46 \
+  --fuzz-repos-count 7 \
   --check-no-python-dir .
 ```
 
