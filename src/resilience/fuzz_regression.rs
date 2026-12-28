@@ -305,7 +305,7 @@ fn fuzz_audit_pack_tar_listing_validator_no_panic_and_fail_closed() {
             rng.mutate_string(valid_base)
         };
         if let Ok(files) = validate_tar_listing(&candidate) {
-            for f in files {
+            for f in files.keys() {
                 assert!(!f.starts_with('/'));
                 assert!(!f.contains(".."));
                 assert!(!f.contains('\\'));

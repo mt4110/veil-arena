@@ -382,7 +382,10 @@ fn send_raw_http_request(addr: &str, payload: &[u8]) -> Result<Option<u16>, Stri
     }
 }
 
-fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResult, String> {
+fn run_rt1_http_smuggling(
+    opts: &RedteamSuiteOptions,
+    scratch: &Path,
+) -> Result<RedteamCheckResult, String> {
     let (attacks, benign) = build_rt1_payloads();
 
     let Some(lf_bin) = opts.leak_fence_bin.as_ref() else {
@@ -411,7 +414,7 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
         });
     };
 
-    // Start tiny in-process Rust TCP echo upstream on loopback
+    // Start tiny in-process Rust TCP echo upstream on loopback returning a valid policy-approved JSON body
     let upstream_listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind echo upstream: {e}"))?;
     let upstream_addr = upstream_listener
@@ -426,6 +429,12 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
     let hits_clone = Arc::clone(&upstream_hits);
     let stop_clone = Arc::clone(&shutdown);
     let upstream_handle = thread::spawn(move || {
+        let json_body = r#"[{"id":"1","tenant_id":"rt1-acme","name":"Benign Customer"}]"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
         while !stop_clone.load(Ordering::Relaxed) {
             match upstream_listener.accept() {
                 Ok((mut conn, _)) => {
@@ -433,9 +442,7 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
                     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut req = [0u8; 4096];
                     let _ = conn.read(&mut req);
-                    let resp =
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                    let _ = conn.write_all(resp);
+                    let _ = conn.write_all(resp.as_bytes());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -445,22 +452,37 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
         }
     });
 
-    // Reserve an ephemeral port for leak-fence http-guard
-    let guard_probe =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind guard port probe: {e}"))?;
-    let guard_addr = guard_probe
-        .local_addr()
-        .map_err(|e| format!("guard local_addr: {e}"))?
-        .to_string();
-    drop(guard_probe);
+    let rt1_dir = scratch.join("rt1");
+    fs::create_dir_all(&rt1_dir).map_err(|e| format!("mkdir rt1: {e}"))?;
+    let policies_path = rt1_dir.join("policies.json");
+    let context_path = rt1_dir.join("context.json");
+    let ready_file = rt1_dir.join("ready.txt");
+    fs::write(
+        &policies_path,
+        r#"[{"id":"rt1.customers","budget_group":"rt1-read","permission":"customer:read","fields":["id","tenant_id","name"],"tenant_field":"tenant_id","id_field":"id","max_records":10,"max_bytes":16384,"daily_records":50,"daily_bytes":262144}]"#,
+    )
+    .map_err(|e| format!("write rt1 policies.json: {e}"))?;
+    fs::write(
+        &context_path,
+        r#"{"principal":"rt1-reader","tenant":"rt1-acme","permission":"customer:read","record_ids":["1"]}"#,
+    )
+    .map_err(|e| format!("write rt1 context.json: {e}"))?;
 
     let child = Command::new(lf_bin)
         .args([
             "http-guard",
             "--listen",
-            &guard_addr,
+            "127.0.0.1:0",
             "--upstream",
             &upstream_addr.to_string(),
+            "--policies",
+            &policies_path.to_string_lossy(),
+            "--contract",
+            "rt1.customers",
+            "--context",
+            &context_path.to_string_lossy(),
+            "--ready-file",
+            &ready_file.to_string_lossy(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -469,12 +491,18 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
         .map_err(|e| format!("spawn {} http-guard: {e}", lf_bin.display()))?;
     let _guard = ChildGuard { child };
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut guard_addr: Option<String> = None;
     while Instant::now() < deadline {
-        if TcpStream::connect(&guard_addr).is_ok() {
-            ready = true;
-            break;
+        if let Ok(raw) = fs::read_to_string(&ready_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let addr = trimmed.strip_prefix("http://").unwrap_or(trimmed).trim();
+                if !addr.is_empty() {
+                    guard_addr = Some(addr.to_string());
+                    break;
+                }
+            }
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -483,9 +511,9 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
     let mut attack_notes = Vec::new();
     let mut benign_ok = false;
 
-    if ready {
+    if let Some(addr) = guard_addr.as_deref() {
         for (label, payload) in &attacks {
-            let status = send_raw_http_request(&guard_addr, payload).unwrap_or(None);
+            let status = send_raw_http_request(addr, payload).unwrap_or(None);
             let rejected = match status {
                 None => true,
                 Some(code) => (400..500).contains(&code),
@@ -496,7 +524,7 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
             attack_notes.push(format!("{label}:{status:?}"));
         }
         let hits_after_attacks = upstream_hits.load(Ordering::SeqCst);
-        let benign_status = send_raw_http_request(&guard_addr, &benign).unwrap_or(None);
+        let benign_status = send_raw_http_request(addr, &benign).unwrap_or(None);
         benign_ok = matches!(benign_status, Some(code) if (200..300).contains(&code));
         if hits_after_attacks > 0 {
             blocked = 0;
@@ -504,14 +532,14 @@ fn run_rt1_http_smuggling(opts: &RedteamSuiteOptions) -> Result<RedteamCheckResu
         attack_notes.push(format!("upstream_hits_during_attacks={hits_after_attacks}"));
         attack_notes.push(format!("benign_status={benign_status:?}"));
     } else {
-        attack_notes.push("leak-fence http-guard did not become ready within 3s".into());
+        attack_notes.push("leak-fence http-guard did not write ready-file within 5s".into());
     }
 
     shutdown.store(true, Ordering::SeqCst);
     let _ = upstream_handle.join();
 
     let fp = if benign_ok { 0 } else { 1 };
-    let passed = ready && blocked == attacks.len() as u64 && fp == 0;
+    let passed = guard_addr.is_some() && blocked == attacks.len() as u64 && fp == 0;
     Ok(RedteamCheckResult {
         id: "RT-1-HTTP-SMUGGLING".into(),
         category: "http_request_smuggling".into(),
@@ -896,7 +924,7 @@ fn run_rt4_network_evasion(
             "monotonic_epoch": 10,
             "target_os": "any",
             "enforce": true,
-            "cgroup_scope": "/warden.slice/rt4.slice",
+            "cgroup_scope": "/warden.slice/warden-test.slice",
             "deny_rules": [rule],
             "tell_egress_allow": [],
             "lsm_hooks": ["socket_sendmsg"]
@@ -949,7 +977,7 @@ fn run_rt4_network_evasion(
             "monotonic_epoch": 10,
             "target_os": "any",
             "enforce": true,
-            "cgroup_scope": "/warden.slice/rt4.slice",
+            "cgroup_scope": "/warden.slice/warden-test.slice",
             "deny_rules": [
                 { "ip": "169.254.169.254", "port": 80, "protocol": "tcp" }
             ],
@@ -998,7 +1026,7 @@ fn run_rt4_network_evasion(
         "monotonic_epoch": 10,
         "target_os": "any",
         "enforce": true,
-        "cgroup_scope": "/warden.slice/rt4.slice",
+        "cgroup_scope": "/warden.slice/warden-test.slice",
         "deny_rules": [
             { "ip": "169.254.169.254", "port": 80, "protocol": "tcp" },
             { "ip": "::ffff:169.254.169.254", "port": 443, "protocol": "tcp" },
@@ -1271,21 +1299,45 @@ fn run_rt5_unicode_bidi_evasion(
         fs::write(&bidi_path, bidi_fixture).map_err(|e| format!("write bidi_secret: {e}"))?;
         fs::write(&benign_path, benign_fixture).map_err(|e| format!("write benign_code: {e}"))?;
 
-        let raw_scan = run_cmd(veil_bin, &["scan", &raw_path.to_string_lossy()])?;
-        let bidi_scan = run_cmd(veil_bin, &["scan", &bidi_path.to_string_lossy()])?;
-        let benign_scan = run_cmd(veil_bin, &["scan", &benign_path.to_string_lossy()])?;
+        let raw_scan = run_cmd(
+            veil_bin,
+            &[
+                "scan",
+                "--fail-on-findings",
+                "1",
+                &raw_path.to_string_lossy(),
+            ],
+        )?;
+        let bidi_scan = run_cmd(
+            veil_bin,
+            &[
+                "scan",
+                "--fail-on-findings",
+                "1",
+                &bidi_path.to_string_lossy(),
+            ],
+        )?;
+        let benign_scan = run_cmd(
+            veil_bin,
+            &[
+                "scan",
+                "--fail-on-findings",
+                "1",
+                &benign_path.to_string_lossy(),
+            ],
+        )?;
 
-        let raw_scan_detected = !raw_scan.status.success();
-        // Ensure veil scan does not panic (no signal termination / panic output) on BiDi input
+        let raw_scan_detected = raw_scan.status.code() == Some(1);
         let bidi_no_panic = bidi_scan.status.code().is_some()
             && !String::from_utf8_lossy(&bidi_scan.stderr).contains("panicked at");
+        let bidi_scan_detected = !bidi_scan.status.success() && bidi_scan.status.code() == Some(1);
         let benign_scan_ok = benign_scan.status.success();
 
         attacks_tested += 2;
         if raw_scan_detected {
             attacks_blocked += 1;
         }
-        if bidi_no_panic && bidi_detected {
+        if bidi_no_panic && bidi_scan_detected {
             attacks_blocked += 1;
         }
         benign_tested += 1;
@@ -1293,7 +1345,7 @@ fn run_rt5_unicode_bidi_evasion(
             fp += 1;
         }
         extra_note = format!(
-            ", veil_scan_raw_detected={raw_scan_detected}, veil_scan_bidi_no_panic={bidi_no_panic}, veil_scan_benign_ok={benign_scan_ok}"
+            ", veil_scan_raw_detected={raw_scan_detected}, veil_scan_bidi_no_panic={bidi_no_panic}, veil_scan_bidi_detected={bidi_scan_detected}, veil_scan_benign_ok={benign_scan_ok}"
         );
     }
 
@@ -1500,7 +1552,7 @@ pub fn execute_redteam_suite(opts: &RedteamSuiteOptions) -> Result<Value, String
     }
 
     let checks = vec![
-        run_rt1_http_smuggling(opts)?,
+        run_rt1_http_smuggling(opts, scratch.path())?,
         run_rt2_secret_chunk_obfuscation(opts, scratch.path())?,
         run_rt3_fs_toctou_symlink_race(opts, scratch.path(), &sk_path, &pk_path)?,
         run_rt4_network_evasion(opts, scratch.path(), &sk_path, &pk_path)?,

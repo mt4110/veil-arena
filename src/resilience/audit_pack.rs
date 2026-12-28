@@ -4,8 +4,8 @@
 //! archive with a canonical Ed25519-signed manifest (`AUDIT-MANIFEST.v1.json` +
 //! `AUDIT-MANIFEST.v1.sig.json`) and a pinned-keys trust file. Verification is
 //! 100% offline and fail-closed against tar traversal, symlink/hardlink/device
-//! injection, 1-byte member tampering, extra unmanifested files, untrusted keys,
-//! and embedded failing reports.
+//! injection, zip/tar bomb expansion, 1-byte member tampering, extra
+//! unmanifested files, untrusted keys, and malformed/failing embedded reports.
 
 use super::crypto::{canonical_json, generate_keypair, hex_decode, hex_encode, sha256_hex};
 use super::provenance::probe_current_runner_provenance;
@@ -16,7 +16,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const AUDIT_MANIFEST_FILENAME: &str = "AUDIT-MANIFEST.v1.json";
@@ -26,7 +26,9 @@ pub const AUDIT_SIG_SCHEMA: &str = "veil-audit-pack-sig-v1";
 pub const AUDIT_PINNED_KEYS_SCHEMA: &str = "veil-audit-pinned-keys-v1";
 const AUDIT_SIGN_DOMAIN_PREFIX: &[u8] = b"VEIL_AUDIT_PACK_V1\n";
 
-const MAX_PACK_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_PACK_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_PACK_TOTAL_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PACK_ENTRIES: usize = 4096;
 const MAX_PACK_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PINNED_KEYS_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -145,6 +147,13 @@ fn validate_key_id(key_id: &str) -> Result<(), String> {
         return Err(format!("invalid key_id `{key_id}`"));
     }
     Ok(())
+}
+
+fn is_embedded_report_filename(fname: &str) -> bool {
+    matches!(
+        fname,
+        "lv17-report.json" | "redteam-report.json" | "batch-summary.json" | "veil-proof.v1.json"
+    )
 }
 
 pub fn parse_pack_args(args: &[String]) -> Result<PackOptions, String> {
@@ -308,6 +317,7 @@ fn stage_input_path(
     label: &str,
     stage_root: &Path,
     entries: &mut BTreeMap<String, ManifestEntry>,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
@@ -319,9 +329,9 @@ fn stage_input_path(
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("invalid UTF-8 file name: {}", src.display()))?;
         let rel = validate_safe_rel_path(&format!("artifacts/{label}/{name}"))?;
-        stage_single_file(src, &rel, stage_root, entries)?;
+        stage_single_file(src, &rel, stage_root, entries, total_bytes)?;
     } else if meta.is_dir() {
-        stage_dir_recursive(src, src, label, stage_root, entries)?;
+        stage_dir_recursive(src, src, label, stage_root, entries, total_bytes)?;
     } else {
         return Err(format!(
             "unsupported non-regular/non-dir input rejected: {}",
@@ -337,6 +347,7 @@ fn stage_dir_recursive(
     label: &str,
     stage_root: &Path,
     entries: &mut BTreeMap<String, ManifestEntry>,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
     let mut children: Vec<PathBuf> = fs::read_dir(cur_dir)
         .map_err(|e| format!("read_dir {}: {e}", cur_dir.display()))?
@@ -357,7 +368,7 @@ fn stage_dir_recursive(
             ));
         }
         if meta.is_dir() {
-            stage_dir_recursive(base_dir, &child, label, stage_root, entries)?;
+            stage_dir_recursive(base_dir, &child, label, stage_root, entries, total_bytes)?;
         } else if meta.is_file() {
             let rel_tail = child
                 .strip_prefix(base_dir)
@@ -365,7 +376,7 @@ fn stage_dir_recursive(
                 .to_str()
                 .ok_or_else(|| format!("non-UTF-8 path: {}", child.display()))?;
             let rel = validate_safe_rel_path(&format!("artifacts/{label}/{rel_tail}"))?;
-            stage_single_file(&child, &rel, stage_root, entries)?;
+            stage_single_file(&child, &rel, stage_root, entries, total_bytes)?;
         } else {
             return Err(format!("special file rejected: {}", child.display()));
         }
@@ -378,11 +389,35 @@ fn stage_single_file(
     rel: &str,
     stage_root: &Path,
     entries: &mut BTreeMap<String, ManifestEntry>,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
     if entries.contains_key(rel) {
         return Err(format!("duplicate staged artifact path: `{rel}`"));
     }
+    if entries.len() + 2 >= MAX_PACK_ENTRIES {
+        return Err(format!(
+            "pack exceeds maximum entry count ({MAX_PACK_ENTRIES})"
+        ));
+    }
     let bytes = read_bounded_regular(src, MAX_PACK_MEMBER_BYTES)?;
+    *total_bytes = total_bytes
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| "total packed byte count overflow".to_string())?;
+    if *total_bytes > MAX_PACK_TOTAL_UNPACKED_BYTES {
+        return Err(format!(
+            "total unpacked size exceeds limit {} bytes",
+            MAX_PACK_TOTAL_UNPACKED_BYTES
+        ));
+    }
+
+    let fname = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if is_embedded_report_filename(fname) {
+        inspect_embedded_report(rel, &bytes)?;
+    }
+
     let dst = stage_root.join(rel);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -431,9 +466,10 @@ pub fn execute_pack(opts: &PackOptions) -> Result<Value, String> {
 
     let stage = ScratchGuard::create("pack-stage")?;
     let mut entries: BTreeMap<String, ManifestEntry> = BTreeMap::new();
+    let mut total_bytes = 0u64;
 
     for (label, path) in &opts.includes {
-        stage_input_path(path, label, stage.path(), &mut entries)?;
+        stage_input_path(path, label, stage.path(), &mut entries, &mut total_bytes)?;
     }
     for (idx, dir) in opts.proof_dirs.iter().enumerate() {
         let label = if opts.proof_dirs.len() == 1 {
@@ -441,7 +477,7 @@ pub fn execute_pack(opts: &PackOptions) -> Result<Value, String> {
         } else {
             format!("proof-{}", idx + 1)
         };
-        stage_input_path(dir, &label, stage.path(), &mut entries)?;
+        stage_input_path(dir, &label, stage.path(), &mut entries, &mut total_bytes)?;
     }
 
     if entries.is_empty() {
@@ -550,12 +586,16 @@ pub fn execute_pack(opts: &PackOptions) -> Result<Value, String> {
     }))
 }
 
-/// Parses and validates `tar -tvzf` listing output BEFORE extraction.
+/// Parses and validates `tar -tvzf` listing output BEFORE any extraction.
 /// Rejects symlinks, hardlinks, devices, FIFOs, absolute paths, `..` traversal,
-/// control characters, backslashes, and duplicate file entries.
-pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
-    let mut seen_files = BTreeSet::new();
-    let mut files = Vec::new();
+/// control characters, backslashes, duplicate file entries, oversized individual
+/// members (> 32 MiB), oversized aggregate unpacked bytes (> 256 MiB), and
+/// excessive entry counts (> 4096).
+///
+/// Returns `BTreeMap<normalized_rel_path, (raw_tar_member_name, listed_size)>`.
+pub fn validate_tar_listing(listing: &str) -> Result<BTreeMap<String, (String, u64)>, String> {
+    let mut files: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut total_unpacked: u64 = 0;
 
     for raw_line in listing.lines() {
         if raw_line.trim().is_empty() {
@@ -583,13 +623,15 @@ pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
             }
         }
 
-        let path = extract_tar_verbose_path(raw_line)?;
-        if path.contains(" -> ") || path.contains(" link to ") {
-            return Err(format!("link indicator in tar entry rejected: `{path}`"));
+        let (raw_path, listed_size) = extract_tar_verbose_entry(raw_line)?;
+        if raw_path.contains(" -> ") || raw_path.contains(" link to ") {
+            return Err(format!(
+                "link indicator in tar entry rejected: `{raw_path}`"
+            ));
         }
 
-        let is_dir = first_ch == 'd' || path.ends_with('/');
-        let trimmed = path.trim_end_matches('/');
+        let is_dir = first_ch == 'd' || raw_path.ends_with('/');
+        let trimmed = raw_path.trim_end_matches('/');
         if trimmed == "." || trimmed == "./" {
             if is_dir {
                 continue;
@@ -599,10 +641,30 @@ pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
 
         let normalized = validate_safe_rel_path(trimmed)?;
         if !is_dir {
-            if !seen_files.insert(normalized.clone()) {
+            if listed_size > MAX_PACK_MEMBER_BYTES {
+                return Err(format!(
+                    "archive member `{normalized}` size {listed_size} exceeds limit {MAX_PACK_MEMBER_BYTES}"
+                ));
+            }
+            total_unpacked = total_unpacked
+                .checked_add(listed_size)
+                .ok_or_else(|| "archive unpacked byte total overflow".to_string())?;
+            if total_unpacked > MAX_PACK_TOTAL_UNPACKED_BYTES {
+                return Err(format!(
+                    "archive total unpacked size {total_unpacked} exceeds limit {MAX_PACK_TOTAL_UNPACKED_BYTES}"
+                ));
+            }
+            if files.len() >= MAX_PACK_ENTRIES {
+                return Err(format!(
+                    "archive entry count exceeds limit {MAX_PACK_ENTRIES}"
+                ));
+            }
+            if files
+                .insert(normalized.clone(), (raw_path.to_string(), listed_size))
+                .is_some()
+            {
                 return Err(format!("duplicate archive entry rejected: `{normalized}`"));
             }
-            files.push(normalized);
         }
     }
 
@@ -612,10 +674,12 @@ pub fn validate_tar_listing(listing: &str) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// Extracts the path column from a GNU or BSD `tar -tvzf` line.
-/// - GNU format: `-rw-r--r-- user/group   1234 2026-12-28 02:10 path/to/file` (5 whitespace fields before path)
-/// - BSD format: `-rw-r--r--  0 user   group   1234 Dec 28 02:10 path/to/file` (8 whitespace fields before path)
-fn extract_tar_verbose_path(line: &str) -> Result<&str, String> {
+/// Extracts `(raw_path, listed_size)` from a GNU or BSD `tar -tvzf` line.
+/// - GNU format: `-rw-r--r-- user/group   1234 2026-12-28 02:10 path/to/file`
+///   (`tokens[2]` = size, `tokens[3]` = ISO date, `tokens[4]` = time, `tokens[5..]` = path)
+/// - BSD format: `-rw-r--r--  0 user   group   1234 Dec 28 02:10 path/to/file`
+///   (`tokens[1]` = links digits, `tokens[4]` = size, `tokens[8..]` = path)
+fn extract_tar_verbose_entry(line: &str) -> Result<(&str, u64), String> {
     let bytes = line.as_bytes();
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -637,18 +701,26 @@ fn extract_tar_verbose_path(line: &str) -> Result<&str, String> {
         return Err(format!("malformed tar listing line: `{line}`"));
     }
 
-    // GNU tar has date `YYYY-MM-DD` at token index 3 and time `HH:MM` at token index 4 -> path starts at token 5
+    // GNU tar: tokens[2] size, tokens[3] YYYY-MM-DD, tokens[4] HH:MM[:SS], tokens[5..] path
     let t3 = &line[tokens[3].0..tokens[3].1];
     let t4 = &line[tokens[4].0..tokens[4].1];
     if looks_like_iso_date(t3) && t4.contains(':') {
-        return Ok(&line[tokens[5].0..]);
+        let size_str = &line[tokens[2].0..tokens[2].1];
+        let size = size_str
+            .parse::<u64>()
+            .map_err(|_| format!("invalid GNU tar member size `{size_str}`"))?;
+        return Ok((&line[tokens[5].0..], size));
     }
 
-    // BSD tar has link count (digits) at token 1, month at token 5, day at token 6, time/year at token 7 -> path starts at token 8
+    // BSD tar: tokens[1] links digits, tokens[4] size, tokens[8..] path
     if tokens.len() >= 9 {
         let t1 = &line[tokens[1].0..tokens[1].1];
         if t1.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(&line[tokens[8].0..]);
+            let size_str = &line[tokens[4].0..tokens[4].1];
+            let size = size_str
+                .parse::<u64>()
+                .map_err(|_| format!("invalid BSD tar member size `{size_str}`"))?;
+            return Ok((&line[tokens[8].0..], size));
         }
     }
 
@@ -663,6 +735,54 @@ fn looks_like_iso_date(token: &str) -> bool {
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Extracts a single archive member to memory with a strict upper bound on bytes read.
+/// If the member exceeds `max_bytes`, kills and reaps the `tar` child immediately.
+fn extract_tar_member_bounded(
+    pack_path: &Path,
+    raw_member: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("tar")
+        .arg("-xOzf")
+        .arg(pack_path)
+        .arg("--")
+        .arg(raw_member)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn tar -xOzf for `{raw_member}`: {e}"))?;
+
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let read_res = stdout.take(max_bytes + 1).read_to_end(&mut out);
+        if let Err(e) = read_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("read tar member `{raw_member}`: {e}"));
+        }
+    }
+
+    if out.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "tar member `{raw_member}` exceeded bounded limit {max_bytes} bytes"
+        ));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait tar -xOzf for `{raw_member}`: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "tar -xOzf failed for `{raw_member}` (exit={:?})",
+            status.code()
+        ));
+    }
+    Ok(out)
 }
 
 fn load_pinned_keys(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -711,61 +831,63 @@ fn load_pinned_keys(path: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
-fn walk_extracted_files(root: &Path, cur: &Path, out: &mut BTreeSet<String>) -> Result<(), String> {
-    for entry in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
-        let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
-        let path = entry.path();
-        let meta =
-            fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("extracted symlink rejected: {}", path.display()));
-        }
-        if meta.is_dir() {
-            walk_extracted_files(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| format!("strip_prefix: {e}"))?
-                .to_str()
-                .ok_or_else(|| "non-UTF-8 extracted file path".to_string())?;
-            let normalized = validate_safe_rel_path(rel)?;
-            out.insert(normalized);
-        } else {
-            return Err(format!(
-                "extracted special file rejected: {}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn inspect_embedded_report(rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+/// Strictly validates embedded reports using exact schema-specific verdict fields.
+/// Fails closed if required fields are missing, have wrong types, or indicate failure.
+pub fn inspect_embedded_report(rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     let val: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("embedded report `{rel_path}` is not valid JSON: {e}"))?;
     let obj = val
         .as_object()
         .ok_or_else(|| format!("embedded report `{rel_path}` must be a JSON object"))?;
-    if let Some(all_passed) = obj.get("all_passed")
-        && all_passed.as_bool() != Some(true)
-    {
-        return Err(format!(
-            "embedded report `{rel_path}` failed closed: all_passed={all_passed}"
-        ));
-    }
-    if let Some(fps) = obj.get("false_positives")
-        && fps.as_u64() != Some(0)
-    {
-        return Err(format!(
-            "embedded report `{rel_path}` failed closed: false_positives={fps}"
-        ));
-    }
-    if let Some(fps) = obj.get("total_false_positives")
-        && fps.as_u64() != Some(0)
-    {
-        return Err(format!(
-            "embedded report `{rel_path}` failed closed: total_false_positives={fps}"
-        ));
+
+    match fname {
+        "lv17-report.json" | "redteam-report.json" => {
+            if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
+                ));
+            }
+            if obj.get("false_positives").and_then(Value::as_u64) != Some(0) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-zero `false_positives`"
+                ));
+            }
+        }
+        "batch-summary.json" => {
+            if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
+                ));
+            }
+            if obj.get("total_false_positives").and_then(Value::as_u64) != Some(0) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-zero `total_false_positives`"
+                ));
+            }
+        }
+        "veil-proof.v1.json" => {
+            let summary = obj
+                .get("summary")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `summary` object")
+                })?;
+            if summary.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `summary.all_passed`"
+                ));
+            }
+            if summary.get("total_false_positives").and_then(Value::as_u64) != Some(0) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-zero `summary.total_false_positives`"
+                ));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -795,7 +917,7 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
 
     let pinned_keys = load_pinned_keys(&opts.pinned_keys_path)?;
 
-    // Step 2: Inspect archive listing BEFORE extraction
+    // Step 2: Inspect archive listing & unpacked size limits BEFORE any extraction
     let list_out = Command::new("tar")
         .arg("-tvzf")
         .arg(&opts.pack_path)
@@ -809,30 +931,29 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
     }
     let listing_str = std::str::from_utf8(&list_out.stdout)
         .map_err(|_| "tar listing contains non-UTF-8 bytes".to_string())?;
-    let _listed_files = validate_tar_listing(listing_str)?;
+    let listed_files = validate_tar_listing(listing_str)?;
 
-    // Step 3: Extract into private 0700 RAII temp directory
-    let extract = ScratchGuard::create("verify-pack")?;
-    let extract_out = Command::new("tar")
-        .arg("-xzf")
-        .arg(&opts.pack_path)
-        .arg("-C")
-        .arg(extract.path())
-        .output()
-        .map_err(|e| format!("spawn tar -xzf: {e}"))?;
-    if !extract_out.status.success() {
+    // Step 3: Extract ONLY manifest & signature via bounded pipe and verify Ed25519 signature BEFORE any payload
+    let (manifest_raw_name, manifest_listed_size) = listed_files
+        .get(AUDIT_MANIFEST_FILENAME)
+        .ok_or_else(|| format!("archive missing required `{AUDIT_MANIFEST_FILENAME}`"))?;
+    if *manifest_listed_size > MAX_MANIFEST_BYTES {
         return Err(format!(
-            "tar -xzf failed: {}",
-            String::from_utf8_lossy(&extract_out.stderr).trim()
+            "`{AUDIT_MANIFEST_FILENAME}` listed size exceeds limit {MAX_MANIFEST_BYTES}"
+        ));
+    }
+    let (sig_raw_name, sig_listed_size) = listed_files
+        .get(AUDIT_SIG_FILENAME)
+        .ok_or_else(|| format!("archive missing required `{AUDIT_SIG_FILENAME}`"))?;
+    if *sig_listed_size > MAX_SIG_BYTES {
+        return Err(format!(
+            "`{AUDIT_SIG_FILENAME}` listed size exceeds limit {MAX_SIG_BYTES}"
         ));
     }
 
-    // Step 4: Verify Ed25519 signature strictly against pinned keys + manifest_sha256
-    let manifest_bytes = read_bounded_regular(
-        &extract.path().join(AUDIT_MANIFEST_FILENAME),
-        MAX_MANIFEST_BYTES,
-    )?;
-    let sig_bytes = read_bounded_regular(&extract.path().join(AUDIT_SIG_FILENAME), MAX_SIG_BYTES)?;
+    let manifest_bytes =
+        extract_tar_member_bounded(&opts.pack_path, manifest_raw_name, MAX_MANIFEST_BYTES)?;
+    let sig_bytes = extract_tar_member_bounded(&opts.pack_path, sig_raw_name, MAX_SIG_BYTES)?;
 
     let sig_val: Value = serde_json::from_slice(&sig_bytes)
         .map_err(|e| format!("parse {AUDIT_SIG_FILENAME}: {e}"))?;
@@ -893,6 +1014,7 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
     vk.verify_strict(&sign_msg, &sig)
         .map_err(|_| "audit pack ed25519 strict signature verification failed".to_string())?;
 
+    // Step 4: Parse signed manifest and compare expected file set against archive listing BEFORE extracting payloads
     let manifest_val: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("parse {AUDIT_MANIFEST_FILENAME}: {e}"))?;
     let manifest_obj = manifest_val
@@ -914,14 +1036,11 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
         .and_then(Value::as_array)
         .ok_or_else(|| "manifest missing `entries` array".to_string())?;
 
-    // Step 5 & 6: Verify every manifest entry, reject any unexpected extra file, and inspect embedded reports
     let mut expected_files = BTreeSet::new();
     expected_files.insert(AUDIT_MANIFEST_FILENAME.to_string());
     expected_files.insert(AUDIT_SIG_FILENAME.to_string());
 
-    let mut embedded_reports_checked = Vec::new();
-    let mut verified_files = 0usize;
-
+    let mut parsed_entries: Vec<(String, String, u64)> = Vec::with_capacity(entries_arr.len());
     for item in entries_arr {
         let eobj = item
             .as_object()
@@ -947,13 +1066,55 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
             .get("bytes")
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("manifest entry `{norm_path}` missing `bytes`"))?;
+        if expected_bytes > MAX_PACK_MEMBER_BYTES {
+            return Err(format!(
+                "manifest entry `{norm_path}` size {expected_bytes} exceeds limit {MAX_PACK_MEMBER_BYTES}"
+            ));
+        }
+        parsed_entries.push((norm_path, expected_sha.to_string(), expected_bytes));
+    }
 
-        let disk_path = extract.path().join(&norm_path);
-        let data = read_bounded_regular(&disk_path, MAX_PACK_MEMBER_BYTES)?;
+    let listed_keys: BTreeSet<String> = listed_files.keys().cloned().collect();
+    if listed_keys != expected_files {
+        if let Some(extra) = listed_keys.difference(&expected_files).next() {
+            return Err(format!(
+                "unexpected unmanifested file in archive rejected: `{extra}`"
+            ));
+        }
+        if let Some(missing) = expected_files.difference(&listed_keys).next() {
+            return Err(format!("manifested file missing from archive: `{missing}`"));
+        }
+    }
+
+    // Step 5 & 6: Extract each manifested member bounded, verify exact length + SHA-256 + embedded reports
+    let mut cumulative_extracted: u64 = (manifest_bytes.len() + sig_bytes.len()) as u64;
+    let mut embedded_reports_checked = Vec::new();
+    let mut verified_files = 0usize;
+
+    for (norm_path, expected_sha, expected_bytes) in parsed_entries {
+        let (raw_member, listed_size) = listed_files
+            .get(&norm_path)
+            .ok_or_else(|| format!("manifested file missing from archive: `{norm_path}`"))?;
+        if *listed_size != expected_bytes {
+            return Err(format!(
+                "listed size mismatch for `{norm_path}`: manifest={expected_bytes}, archive={listed_size}"
+            ));
+        }
+
+        let bound = expected_bytes.min(MAX_PACK_MEMBER_BYTES);
+        let data = extract_tar_member_bounded(&opts.pack_path, raw_member, bound)?;
         if data.len() as u64 != expected_bytes {
             return Err(format!(
                 "size mismatch for `{norm_path}`: expected {expected_bytes}, actual {}",
                 data.len()
+            ));
+        }
+        cumulative_extracted = cumulative_extracted
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "cumulative extracted byte overflow".to_string())?;
+        if cumulative_extracted > MAX_PACK_TOTAL_UNPACKED_BYTES {
+            return Err(format!(
+                "cumulative extracted bytes {cumulative_extracted} exceeds limit {MAX_PACK_TOTAL_UNPACKED_BYTES}"
             ));
         }
         let actual_sha = sha256_hex(&data);
@@ -968,23 +1129,9 @@ pub fn execute_verify_pack(opts: &VerifyPackOptions) -> Result<VerifyPackReport,
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if matches!(
-            fname,
-            "lv17-report.json" | "redteam-report.json" | "batch-summary.json"
-        ) {
+        if is_embedded_report_filename(fname) {
             inspect_embedded_report(&norm_path, &data)?;
             embedded_reports_checked.push(norm_path);
-        }
-    }
-
-    let mut actual_files = BTreeSet::new();
-    walk_extracted_files(extract.path(), extract.path(), &mut actual_files)?;
-
-    for disk_rel in &actual_files {
-        if !expected_files.contains(disk_rel) {
-            return Err(format!(
-                "unexpected unmanifested file in archive rejected: `{disk_rel}`"
-            ));
         }
     }
 
@@ -1004,6 +1151,94 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    fn build_signed_pack_raw(
+        work_dir: &Path,
+        pack_name: &str,
+        pinned_name: &str,
+        files: &[(&str, &[u8])],
+    ) -> (PathBuf, PathBuf) {
+        let stage = ScratchGuard::create("raw-signed-pack").unwrap();
+        let (sk, vk) = generate_keypair().unwrap();
+        let pub_hex = hex_encode(vk.as_bytes());
+        let key_id = "raw-test-key";
+
+        let mut manifest_entries = Vec::new();
+        let mut tar_members = vec![
+            AUDIT_MANIFEST_FILENAME.to_string(),
+            AUDIT_SIG_FILENAME.to_string(),
+        ];
+        for (rel, data) in files {
+            let dst = stage.path().join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&dst, data).unwrap();
+            manifest_entries.push(json!({
+                "path": rel,
+                "sha256": sha256_hex(data),
+                "bytes": data.len() as u64,
+            }));
+            tar_members.push((*rel).to_string());
+        }
+
+        let manifest_val = json!({
+            "schema": AUDIT_MANIFEST_SCHEMA,
+            "schema_version": 1,
+            "created_at_unix": 1_700_000_000u64,
+            "runner_version": "test",
+            "runner_binary_sha256": "a".repeat(64),
+            "key_id": key_id,
+            "entries": manifest_entries,
+        });
+        let manifest_bytes = canonical_json(&manifest_val).into_bytes();
+        let manifest_sha256 = sha256_hex(&manifest_bytes);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(AUDIT_SIGN_DOMAIN_PREFIX);
+        msg.extend_from_slice(&manifest_bytes);
+        let sig = sk.sign(&msg);
+
+        let sig_val = json!({
+            "schema": AUDIT_SIG_SCHEMA,
+            "key_id": key_id,
+            "algorithm": "ed25519",
+            "public_key_hex": pub_hex,
+            "manifest_sha256": manifest_sha256,
+            "signature_hex": hex_encode(&sig.to_bytes()),
+        });
+        fs::write(stage.path().join(AUDIT_MANIFEST_FILENAME), &manifest_bytes).unwrap();
+        fs::write(
+            stage.path().join(AUDIT_SIG_FILENAME),
+            serde_json::to_string_pretty(&sig_val).unwrap(),
+        )
+        .unwrap();
+
+        let pack_path = work_dir.join(pack_name);
+        let pinned_path = work_dir.join(pinned_name);
+        fs::write(
+            &pinned_path,
+            serde_json::to_string_pretty(&json!({
+                "schema": AUDIT_PINNED_KEYS_SCHEMA,
+                "keys": [{ "key_id": key_id, "public_key_hex": pub_hex }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            Command::new("tar")
+                .env("COPYFILE_DISABLE", "1")
+                .arg("-czf")
+                .arg(&pack_path)
+                .arg("-C")
+                .arg(stage.path())
+                .args(&tar_members)
+                .status()
+                .unwrap()
+                .success()
+        );
+        (pack_path, pinned_path)
     }
 
     #[test]
@@ -1159,43 +1394,128 @@ mod tests {
     }
 
     #[test]
-    fn verify_pack_rejects_embedded_failing_report() {
-        let work = ScratchGuard::create("audit-pack-fail-report").unwrap();
-        let src_dir = work.path().join("src");
-        fs::create_dir_all(&src_dir).unwrap();
+    fn pack_and_verify_pack_enforce_strict_embedded_report_schemas() {
+        let work = ScratchGuard::create("audit-pack-embedded-schemas").unwrap();
+
+        // 1. Empty `{}` reports MUST be rejected by BOTH pack and verify-pack
+        for fname in [
+            "redteam-report.json",
+            "batch-summary.json",
+            "veil-proof.v1.json",
+        ] {
+            let src = work.path().join(format!("empty-{fname}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join(fname), b"{}").unwrap();
+            let pack_opts = PackOptions {
+                out_pack: work.path().join(format!("empty-{fname}.tar.gz")),
+                pinned_keys_out: work.path().join(format!("empty-{fname}.keys.json")),
+                key_id: "empty-test".into(),
+                signing_key_file: None,
+                includes: vec![("chk".into(), src)],
+                proof_dirs: vec![],
+            };
+            assert!(
+                execute_pack(&pack_opts).is_err(),
+                "pack must reject empty {{}} {fname}"
+            );
+
+            let rel = format!("artifacts/chk/{fname}");
+            let (raw_pack, raw_keys) = build_signed_pack_raw(
+                work.path(),
+                &format!("raw-empty-{fname}.tar.gz"),
+                &format!("raw-empty-{fname}.keys.json"),
+                &[(&rel, b"{}")],
+            );
+            assert!(
+                execute_verify_pack(&VerifyPackOptions {
+                    pack_path: raw_pack,
+                    pinned_keys_path: raw_keys,
+                    json_output: true,
+                })
+                .is_err(),
+                "verify-pack must reject empty {{}} {fname}"
+            );
+        }
+
+        // 2. veil-proof.v1.json with summary.all_passed = false or summary.total_false_positives = 1 MUST fail
+        let bad_proof_fail = serde_json::to_vec(&json!({
+            "schema_version": "veil-proof.v1.1",
+            "summary": { "all_passed": false, "total_false_positives": 0 }
+        }))
+        .unwrap();
+        let (p1, k1) = build_signed_pack_raw(
+            work.path(),
+            "bad-proof-fail.tar.gz",
+            "bad-proof-fail.keys.json",
+            &[("artifacts/proof/veil-proof.v1.json", &bad_proof_fail)],
+        );
+        assert!(
+            execute_verify_pack(&VerifyPackOptions {
+                pack_path: p1,
+                pinned_keys_path: k1,
+                json_output: true,
+            })
+            .is_err()
+        );
+
+        let bad_proof_fp = serde_json::to_vec(&json!({
+            "schema_version": "veil-proof.v1.1",
+            "summary": { "all_passed": true, "total_false_positives": 1 }
+        }))
+        .unwrap();
+        let (p2, k2) = build_signed_pack_raw(
+            work.path(),
+            "bad-proof-fp.tar.gz",
+            "bad-proof-fp.keys.json",
+            &[("artifacts/proof/veil-proof.v1.json", &bad_proof_fp)],
+        );
+        assert!(
+            execute_verify_pack(&VerifyPackOptions {
+                pack_path: p2,
+                pinned_keys_path: k2,
+                json_output: true,
+            })
+            .is_err()
+        );
+
+        // 3. Valid veil-proof.v1.json with summary.all_passed = true and total_false_positives = 0 MUST PASS
+        let valid_proof_dir = work.path().join("valid-proof");
+        fs::create_dir_all(&valid_proof_dir).unwrap();
         fs::write(
-            src_dir.join("lv17-report.json"),
-            serde_json::to_string_pretty(&json!({
-                "schema_version": "veil-arena-lv17.v1",
-                "all_passed": false
+            valid_proof_dir.join("veil-proof.v1.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "veil-proof.v1.1",
+                "summary": { "all_passed": true, "total_false_positives": 0 }
             }))
             .unwrap(),
         )
         .unwrap();
-
-        let pack_path = work.path().join("failing.tar.gz");
-        let pinned_path = work.path().join("pinned.json");
-        let pack_opts = PackOptions {
-            out_pack: pack_path.clone(),
-            pinned_keys_out: pinned_path.clone(),
-            key_id: "fail-test".into(),
+        let valid_pack = work.path().join("valid-proof.tar.gz");
+        let valid_keys = work.path().join("valid-proof.keys.json");
+        execute_pack(&PackOptions {
+            out_pack: valid_pack.clone(),
+            pinned_keys_out: valid_keys.clone(),
+            key_id: "proof-test".into(),
             signing_key_file: None,
-            includes: vec![("lv17".into(), src_dir)],
-            proof_dirs: vec![],
-        };
-        execute_pack(&pack_opts).unwrap();
-
-        let err = execute_verify_pack(&VerifyPackOptions {
-            pack_path,
-            pinned_keys_path: pinned_path,
+            includes: vec![],
+            proof_dirs: vec![valid_proof_dir],
+        })
+        .unwrap();
+        let res = execute_verify_pack(&VerifyPackOptions {
+            pack_path: valid_pack,
+            pinned_keys_path: valid_keys,
             json_output: true,
         })
-        .unwrap_err();
-        assert!(err.contains("all_passed=false"));
+        .unwrap();
+        assert!(res.verified);
+        assert_eq!(
+            res.embedded_reports_checked,
+            vec!["artifacts/proof/veil-proof.v1.json".to_string()]
+        );
     }
 
     #[test]
-    fn tar_listing_validator_rejects_traversal_symlinks_hardlinks_and_duplicates() {
+    fn tar_listing_validator_rejects_traversal_symlinks_hardlinks_duplicates_and_oversized() {
         let valid_gnu = "-rw-r--r-- root/root 100 2026-12-28 02:10 AUDIT-MANIFEST.v1.json\n\
                          -rw-r--r-- root/root 200 2026-12-28 02:10 artifacts/a/file.txt\n";
         assert_eq!(validate_tar_listing(valid_gnu).unwrap().len(), 2);
@@ -1203,6 +1523,29 @@ mod tests {
         let valid_bsd = "-rw-r--r--  0 user group 100 Dec 28 02:10 AUDIT-MANIFEST.v1.json\n\
                          -rw-r--r--  0 user group 200 Dec 28 02:10 artifacts/a/file.txt\n";
         assert_eq!(validate_tar_listing(valid_bsd).unwrap().len(), 2);
+
+        // Oversized single member (> 32 MiB) in both GNU and BSD formats
+        let over_member = MAX_PACK_MEMBER_BYTES + 1;
+        let gnu_over_member =
+            format!("-rw-r--r-- root/root {over_member} 2026-12-28 02:10 artifacts/a/huge.bin\n");
+        let bsd_over_member =
+            format!("-rw-r--r--  0 user group {over_member} Dec 28 02:10 artifacts/a/huge.bin\n");
+        assert!(validate_tar_listing(&gnu_over_member).is_err());
+        assert!(validate_tar_listing(&bsd_over_member).is_err());
+
+        // Oversized aggregate (> 256 MiB across 9 x 32 MiB files) in both GNU and BSD formats
+        let mut gnu_over_total = String::new();
+        let mut bsd_over_total = String::new();
+        for idx in 0..9 {
+            gnu_over_total.push_str(&format!(
+                "-rw-r--r-- root/root {MAX_PACK_MEMBER_BYTES} 2026-12-28 02:10 artifacts/a/part{idx}.bin\n"
+            ));
+            bsd_over_total.push_str(&format!(
+                "-rw-r--r--  0 user group {MAX_PACK_MEMBER_BYTES} Dec 28 02:10 artifacts/a/part{idx}.bin\n"
+            ));
+        }
+        assert!(validate_tar_listing(&gnu_over_total).is_err());
+        assert!(validate_tar_listing(&bsd_over_total).is_err());
 
         let bad_cases = [
             "-rw-r--r-- root/root 10 2026-12-28 02:10 ../evil.txt\n",
