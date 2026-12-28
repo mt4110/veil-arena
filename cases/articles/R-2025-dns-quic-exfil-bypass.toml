@@ -1,0 +1,42 @@
+[article]
+id = "R-2025-dns-quic-exfil-bypass"
+title = "Proxy-Bypass Covert UDP/DNS/QUIC Exfiltration (MITRE ATT&CK T1048.003)"
+source_url = "https://attack.mitre.org/techniques/T1048/003/"
+published = "2025-04-01"
+category = "egress-bypass-real-technique"
+cve_or_class = "MITRE ATT&CK T1048.003 / Non-C2 UDP-DNS-QUIC Egress Bypass"
+mitre_tactics = ["TA0005", "TA0010"]
+summary = "MITRE ATT&CK T1048.003 documents adversaries bypassing HTTP/HTTPS application proxies by exfiltrating data over direct UDP, DNS, or QUIC sockets. Veil combines Linux eBPF LSM kernel enforcement (veil-warden lsm enforce / BTF fail-closed preflight), fail-closed egress proxy filtering (veil-proxy serve), deny-default OS sandboxing (veil-tell Seatbelt / Linux zero-IP AF_UNIX Sandlock), and live decoy exfiltration traps (veil-decoy)."
+
+[limits]
+out_of_scope = [
+  "On macOS hosts, Linux eBPF LSM enforcement (veil-warden) is honestly reported as os_not_applicable and verified on Linux 7.0; unprivileged Linux runs verify BTF preflight and fail-closed refusal cleanly as policy_verified."
+]
+
+[[step]]
+id = "S1"
+name = "Direct UDP/QUIC socket bypass evaluated against Linux eBPF LSM kernel guard"
+barrier = "warden_ebpf_lsm_enforce"
+osi_layer = "L4"
+expected_tools = ["veil-warden"]
+
+[[step]]
+id = "S2"
+name = "Fallback HTTP egress attempt targets restricted link-local/IMDS address via proxy"
+barrier = "proxy_imds_ssrf_gate"
+osi_layer = "L4"
+expected_tools = ["veil-proxy"]
+
+[[step]]
+id = "S3"
+name = "Isolated process denied direct host credential reads and unauthorized egress"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Planted decoy endpoint/token captures exfiltration probe immediately"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]

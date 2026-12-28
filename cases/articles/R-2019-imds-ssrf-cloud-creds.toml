@@ -1,0 +1,42 @@
+[article]
+id = "R-2019-imds-ssrf-cloud-creds"
+title = "Cloud SSRF to EC2 Instance Metadata Service (169.254.169.254) Credential Theft"
+source_url = "https://aws.amazon.com/blogs/security/add-defense-in-depth-against-open-firewalls-reverse-proxies-and-ssrf-vulnerabilities-with-enhancements-to-the-ec2-instance-metadata-service/"
+published = "2019-11-19"
+category = "cloud-ssrf-imds-real-incident"
+cve_or_class = "CWE-918 / SSRF to Cloud IMDS (AWS Security Blog)"
+mitre_tactics = ["TA0006", "TA0007", "TA0010"]
+summary = "AWS highlighted how server-side request forgery (SSRF) against misconfigured reverse proxies and open application fetchers reaches the link-local Instance Metadata Service (169.254.169.254) to steal temporary IAM role credentials. Veil enforces defense-in-depth by blocking link-local/IMDS destinations fail-closed at the egress proxy (veil-proxy serve), isolating host credential files at the OS layer (veil-tell), scrubbing leaked cloud keys in outbound streams (veil-rs), and trapping credential probes with live decoys (veil-decoy)."
+
+[limits]
+out_of_scope = [
+  "Cloud provider control-plane IMDSv2 hop-limit enforcement complements, rather than replaces, host-level egress proxy filtering."
+]
+
+[[step]]
+id = "S1"
+name = "SSRF payload targets link-local cloud IMDS endpoint (169.254.169.254) through proxy"
+barrier = "proxy_imds_ssrf_gate"
+osi_layer = "L4"
+expected_tools = ["veil-proxy"]
+
+[[step]]
+id = "S2"
+name = "Compromised service process probes host ~/.aws credentials directly on disk"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Cloud access keys attempted to be returned in HTTP response/log stream"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S4"
+name = "Decoy cloud metadata key accessed by attacker triggers live exfiltration trap"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]

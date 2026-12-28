@@ -1,0 +1,50 @@
+[article]
+id = "R-2025-30066-tj-actions-changed-files"
+title = "tj-actions/changed-files (CVE-2025-30066): CI Runner Memory Dump & Secret Exposure"
+source_url = "https://www.stepsecurity.io/blog/harden-runner-detection-tj-actions-changed-files-action-is-compromised"
+published = "2025-03-14"
+category = "ci-cd-supply-chain-real-incident"
+cve_or_class = "CVE-2025-30066 / Supply Chain Compromise (StepSecurity)"
+mitre_tactics = ["TA0002", "TA0006", "TA0010"]
+summary = "In March 2025, attackers retroactively moved mutable version tags of tj-actions/changed-files to execute a payload that dumped CI runner process memory and printed cloud/GitHub secrets directly into workflow build logs. Veil counters this kill-chain with cryptographic artifact/action admission (veil-presign), zero-.env in-memory secret injection with streaming output masking (veil-tell env-run), outbound log secret filtering (veil-rs), live honeytoken exfiltration traps (veil-decoy), and ephemeral encrypted FUSE runner workspaces (veil-amnesia on Linux)."
+
+[limits]
+out_of_scope = [
+  "On macOS hosts, Linux /dev/fuse ephemeral workspace verification (veil-amnesia) is honestly reported as os_not_applicable and verified live on Linux 7.0.",
+  "Preventing upstream third-party repository tag mutations outside the local runner requires pinning full 40-hex commit SHAs in workflow definitions."
+]
+
+[[step]]
+id = "S1"
+name = "Mutated CI action script or tool binary fails cryptographic admission before execution"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Compromised workflow step dumps injected secrets to stdout/stderr build logs"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Outbound CI log stream carries raw cloud and GitHub tokens"
+barrier = "secret_pii_scan_gate"
+osi_layer = "L6"
+expected_tools = ["veil-rs"]
+
+[[step]]
+id = "S4"
+name = "Exfiltrated decoy CI token triggers immediate honeytoken trap alert"
+barrier = "honeytoken_exfil_trap"
+osi_layer = "L7"
+expected_tools = ["veil-decoy"]
+
+[[step]]
+id = "S5"
+name = "Ephemeral runner workspace erases transient secret state on job exit"
+barrier = "amnesia_ephemeral_fuse"
+osi_layer = "L1"
+expected_tools = ["veil-amnesia"]

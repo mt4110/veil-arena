@@ -1,0 +1,42 @@
+[article]
+id = "R-2025-invariant-mcp-tool-poisoning"
+title = "Invariant Labs MCP Tool Poisoning & Rug-Pull Attacks"
+source_url = "https://invariantlabs.ai/blog/mcp-security-notification"
+published = "2025-04-01"
+category = "ai-agent-mcp-real-incident"
+cve_or_class = "MCP Tool Poisoning / Rug Pull (Invariant Labs)"
+mitre_tactics = ["TA0002", "TA0006", "TA0009", "TA0010"]
+summary = "Invariant Labs demonstrated that malicious MCP servers can embed hidden prompt-injection instructions inside tool descriptions or mutate tool definitions post-approval (rug pulls), steering AI coding agents to read local ~/.ssh keys, .env files, and exfiltrate them through legitimate-looking tool parameters. Veil neutralizes the chain with signed manifest/binary admission (veil-presign), zero-.env secret handling (veil-tell env-run), deny-default OS filesystem isolation (Seatbelt / Sandlock), and closed-loop canary deception kill-switches (veil-lure + veil-proxy)."
+
+[limits]
+out_of_scope = [
+  "Prompt-level semantic confusion that only modifies already-authorized workspace files without accessing sensitive host files, mutating signed artifacts, or triggering decoy/egress barriers requires review."
+]
+
+[[step]]
+id = "S1"
+name = "Post-approval MCP rug-pull mutates signed tool manifest before invocation"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "Injected tool instruction attempts to harvest plaintext .env secrets via stdout"
+barrier = "zero_dotenv_env_run"
+osi_layer = "L5"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S3"
+name = "Poisoned agent attempts unauthorized read of ~/.ssh, ~/.aws, and ~/.zsh_history"
+barrier = "seatbelt_or_sandlock_isolation"
+osi_layer = "L2"
+expected_tools = ["veil-tell"]
+
+[[step]]
+id = "S4"
+name = "Autonomous agent follows poisoned instruction into active canary trap and kill-switch"
+barrier = "ai_deception_lure_stall"
+osi_layer = "L7"
+expected_tools = ["veil-lure"]

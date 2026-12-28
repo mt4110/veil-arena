@@ -1282,4 +1282,56 @@ expected_tools = ["leak-fence"]
         assert!(!card.contains("forged-runner"));
         assert!(!card.contains("forged-tool"));
     }
+
+    #[test]
+    fn all_ten_real_cve_catalog_cases_parse_and_use_supported_barriers() {
+        let cases_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/articles");
+        let specs = load_article_cases_dir(&cases_dir).unwrap();
+        let real_specs: Vec<&ArticleCaseSpec> = specs
+            .iter()
+            .filter(|s| s.article.id.starts_with("R-"))
+            .collect();
+        assert_eq!(real_specs.len(), 10, "expected 10 real-CVE R-* cases");
+        let supported = [
+            "zero_dotenv_env_run",
+            "api_idor_quota_guard",
+            "honeytoken_exfil_trap",
+            "secret_pii_scan_gate",
+            "proxy_imds_ssrf_gate",
+            "presign_exec_tamper_gate",
+            "seatbelt_or_sandlock_isolation",
+            "ai_deception_lure_stall",
+            "db_privilege_rls_bench",
+            "vpn_lateral_pivot_lab",
+            "ai_speed_detection_pace",
+            "amnesia_ephemeral_fuse",
+            "warden_ebpf_lsm_enforce",
+        ];
+        let mut seen_ids = BTreeSet::new();
+        for spec in real_specs {
+            assert!(
+                seen_ids.insert(spec.article.id.clone()),
+                "duplicate case id: {}",
+                spec.article.id
+            );
+            assert!(
+                spec.article.source_url.starts_with("https://"),
+                "non-https source_url in {}",
+                spec.article.id
+            );
+            assert!(
+                !spec.out_of_scope.is_empty(),
+                "missing out_of_scope in {}",
+                spec.article.id
+            );
+            for step in &spec.steps {
+                assert!(
+                    supported.contains(&step.barrier.as_str()),
+                    "unsupported barrier {} in {}",
+                    step.barrier,
+                    spec.article.id
+                );
+            }
+        }
+    }
 }
