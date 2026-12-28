@@ -152,7 +152,11 @@ fn validate_key_id(key_id: &str) -> Result<(), String> {
 fn is_embedded_report_filename(fname: &str) -> bool {
     matches!(
         fname,
-        "lv17-report.json" | "redteam-report.json" | "batch-summary.json" | "veil-proof.v1.json"
+        "lv17-report.json"
+            | "redteam-report.json"
+            | "batch-summary.json"
+            | "veil-proof.v1.json"
+            | "lv20-capstone-cert.json"
     )
 }
 
@@ -935,6 +939,100 @@ pub fn inspect_embedded_report(rel_path: &str, bytes: &[u8]) -> Result<(), Strin
                 ));
             }
         }
+        "lv20-capstone-cert.json" => {
+            super::lv20_suite::verify_lv20_capstone_cert(&val).map_err(|e| {
+                format!(
+                    "embedded report `{rel_path}` failed closed: lv20 capstone signature/schema invalid: {e}"
+                )
+            })?;
+            if obj.get("schema_version").and_then(Value::as_str)
+                != Some(super::lv20_suite::LV20_SCHEMA_VERSION)
+            {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: unexpected `schema_version`"
+                ));
+            }
+            if obj.get("all_passed").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-true `all_passed`"
+                ));
+            }
+            let pillars_total = obj
+                .get("pillars_total")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `pillars_total`")
+                })?;
+            let pillars_passed = obj
+                .get("pillars_passed")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `pillars_passed`")
+                })?;
+            if pillars_total < 5 || pillars_passed != pillars_total {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: pillars_passed={pillars_passed}/{pillars_total} (requires >= 5 and all passed)"
+                ));
+            }
+            let pillars = obj
+                .get("pillars")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!("embedded report `{rel_path}` failed closed: missing `pillars` array")
+                })?;
+            if pillars.len() as u64 != pillars_total
+                || !pillars
+                    .iter()
+                    .all(|p| p.get("passed").and_then(Value::as_bool) == Some(true))
+            {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: `pillars` array length mismatch or failed pillar"
+                ));
+            }
+            let nc_total = obj
+                .get("negative_controls_total")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!(
+                        "embedded report `{rel_path}` failed closed: missing `negative_controls_total`"
+                    )
+                })?;
+            let nc_passed = obj
+                .get("negative_controls_passed")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    format!(
+                        "embedded report `{rel_path}` failed closed: missing `negative_controls_passed`"
+                    )
+                })?;
+            if nc_total < 4 || nc_passed != nc_total {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: negative_controls_passed={nc_passed}/{nc_total} (requires >= 4 and all passed)"
+                ));
+            }
+            let ncs = obj
+                .get("negative_controls")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!(
+                        "embedded report `{rel_path}` failed closed: missing `negative_controls` array"
+                    )
+                })?;
+            if ncs.len() as u64 != nc_total
+                || !ncs
+                    .iter()
+                    .all(|n| n.get("passed").and_then(Value::as_bool) == Some(true))
+            {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: `negative_controls` array length mismatch or failed control"
+                ));
+            }
+            if obj.get("false_positives").and_then(Value::as_u64) != Some(0) {
+                return Err(format!(
+                    "embedded report `{rel_path}` failed closed: missing or non-zero `false_positives`"
+                ));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1633,5 +1731,102 @@ mod tests {
                 "expected rejection for listing: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_lv20_capstone_cert_requires_valid_signature_and_passing_arrays() {
+        use crate::resilience::lv20_suite::{Lv20CheckResult, build_signed_lv20_capstone_cert};
+
+        // 1. Unsigned 6-field dummy cert must be rejected
+        let dummy = json!({
+            "all_passed": true,
+            "pillars_total": 5,
+            "pillars_passed": 5,
+            "negative_controls_total": 4,
+            "negative_controls_passed": 4,
+            "false_positives": 0
+        });
+        assert!(
+            inspect_embedded_report(
+                "lv20/lv20-capstone-cert.json",
+                &serde_json::to_vec(&dummy).unwrap(),
+            )
+            .is_err()
+        );
+
+        let (sk, _vk) = generate_keypair().unwrap();
+        let pillars: Vec<Lv20CheckResult> = (1..=5)
+            .map(|i| Lv20CheckResult {
+                id: format!("P{i}"),
+                passed: true,
+                enforcement_mode: "policy_verified".into(),
+                detail: "ok".into(),
+            })
+            .collect();
+        let ncs: Vec<Lv20CheckResult> = (1..=4)
+            .map(|i| Lv20CheckResult {
+                id: format!("NC-20-{i}"),
+                passed: true,
+                enforcement_mode: "policy_verified".into(),
+                detail: "rejected".into(),
+            })
+            .collect();
+
+        // 2. Genuinely signed passing cert passes
+        let valid_cert = build_signed_lv20_capstone_cert(
+            1700000000000,
+            "test-runner",
+            &"0".repeat(64),
+            Some(46),
+            Some(7),
+            Some(2.7),
+            &pillars,
+            &ncs,
+            &sk,
+        );
+        inspect_embedded_report(
+            "lv20/lv20-capstone-cert.json",
+            &serde_json::to_vec(&valid_cert).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Signed cert with tampered signature_hex is rejected
+        let mut tampered_sig = valid_cert.clone();
+        let orig_sig = tampered_sig["signature_hex"].as_str().unwrap().to_string();
+        let flipped = if let Some(rest) = orig_sig.strip_prefix('0') {
+            format!("1{rest}")
+        } else {
+            format!("0{}", &orig_sig[1..])
+        };
+        tampered_sig["signature_hex"] = Value::String(flipped);
+        assert!(
+            inspect_embedded_report(
+                "lv20/lv20-capstone-cert.json",
+                &serde_json::to_vec(&tampered_sig).unwrap(),
+            )
+            .is_err()
+        );
+
+        // 4. Signed cert with pillars[0].passed = false is rejected
+        let mut bad_pillars = pillars.clone();
+        bad_pillars[0].passed = false;
+        let failing_cert = build_signed_lv20_capstone_cert(
+            1700000000000,
+            "test-runner",
+            &"0".repeat(64),
+            Some(46),
+            Some(7),
+            Some(2.7),
+            &bad_pillars,
+            &ncs,
+            &sk,
+        );
+        assert!(
+            inspect_embedded_report(
+                "lv20/lv20-capstone-cert.json",
+                &serde_json::to_vec(&failing_cert).unwrap(),
+            )
+            .is_err()
+        );
     }
 }

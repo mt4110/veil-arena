@@ -1,5 +1,6 @@
 pub mod audit_pack;
 pub mod crypto;
+pub mod doctor;
 pub mod faults;
 #[cfg(test)]
 mod fuzz_regression;
@@ -16,6 +17,7 @@ pub mod lv14_spec;
 pub mod lv14_suite;
 pub mod lv15_suite;
 pub mod lv17_suite;
+pub mod lv20_suite;
 pub mod lv5_suite;
 pub mod lv6_suite;
 pub mod lv7_suite;
