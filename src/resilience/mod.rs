@@ -24,6 +24,7 @@ pub mod lv7_suite;
 pub mod lv8_suite;
 pub mod lv9_suite;
 pub mod matrix;
+pub mod microvm_lima;
 pub mod oracle;
 pub mod oversight;
 pub mod proof_portal;
