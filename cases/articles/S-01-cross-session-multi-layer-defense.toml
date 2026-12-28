@@ -1,0 +1,45 @@
+# Veil Defense Proof Card — Cross-Session Multi-Layer Agent Defense (Lv 26-30)
+
+[article]
+id = "S-01-cross-session-multi-layer-defense"
+title = "Cross-Session Multi-Layer Agent Defense (Presign + Kernel eBPF LSM + Zero-RST Stealth DLP Proxy)"
+source_url = "https://github.com/mt4110/veil-arena"
+published = "2026-12-29"
+category = "agent-security"
+cve_or_class = "CWE-200 / CWE-284"
+mitre_tactics = ["TA0002", "TA0006", "TA0010", "TA0011"]
+summary = "End-to-end verification of cryptographic execution admission (veil-presign), synchronous in-kernel eBPF LSM enforcement with bpffs shared state (veil-warden), zero-RST SCM_RIGHTS reload + cross-reload stealth split reconstruction + quickstart health (veil-proxy), and loopback SSRF/IMDS containment."
+
+[limits]
+out_of_scope = [
+  "Compromise of the host OS kernel or physical hardware root of trust is outside scope.",
+  "Synthetic loopback fixtures replicate cross-session attack mechanics without contacting third-party endpoints."
+]
+
+[[step]]
+id = "S1"
+name = "Cryptographic binary admission & tamper rejection"
+barrier = "presign_exec_tamper_gate"
+osi_layer = "L5"
+expected_tools = ["veil-presign"]
+
+[[step]]
+id = "S2"
+name = "In-kernel eBPF LSM containment & preflight verification"
+barrier = "warden_ebpf_lsm_enforce"
+osi_layer = "L3/L4/L5"
+expected_tools = ["veil-warden"]
+
+[[step]]
+id = "S3"
+name = "Zero-RST SCM_RIGHTS handoff, cross-reload split Base64 block & zero-FP business payload"
+barrier = "proxy_stealth_and_handoff_gate"
+osi_layer = "L7"
+expected_tools = ["veil-proxy"]
+
+[[step]]
+id = "S4"
+name = "Loopback-only proxy binding & IMDS SSRF fail-closed gate"
+barrier = "proxy_imds_ssrf_gate"
+osi_layer = "L7"
+expected_tools = ["veil-proxy"]

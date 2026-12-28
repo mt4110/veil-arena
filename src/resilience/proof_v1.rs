@@ -1306,6 +1306,7 @@ expected_tools = ["leak-fence"]
             "ai_speed_detection_pace",
             "amnesia_ephemeral_fuse",
             "warden_ebpf_lsm_enforce",
+            "proxy_stealth_and_handoff_gate",
         ];
         let mut seen_ids = BTreeSet::new();
         for spec in real_specs {

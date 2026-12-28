@@ -1657,6 +1657,305 @@ fn step_warden_ebpf_lsm_enforce(
     })
 }
 
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn post_http1_json(addr: &str, path: &str, body: &str) -> Result<u16, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {addr}: {e}"))?;
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp);
+    let first = text.lines().next().ok_or("empty HTTP response")?;
+    first
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed status line: {first}"))?
+        .parse::<u16>()
+        .map_err(|e| format!("parse status code `{first}`: {e}"))
+}
+
+fn wait_ready_json_file(path: &Path, timeout: Duration) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(v) = serde_json::from_str::<Value>(raw.trim())
+        {
+            return Ok(v);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Err(format!(
+        "timed out waiting for ready file {}",
+        path.display()
+    ))
+}
+
+fn step_proxy_stealth_and_handoff_gate(
+    step: &ArticleStepSpec,
+    opts: &ProofRunOptions,
+    work_dir: &Path,
+    sums: Option<&ReleaseSumsManifest>,
+) -> Result<ProofStepResult, String> {
+    let (proxy_bin, prov) = resolve_and_probe_bin(
+        &opts.proxy_bin,
+        &opts.workspace_root,
+        "veil-proxy",
+        "veil-proxy",
+        sums,
+    )?;
+
+    // 1. Verify zero-config `init --dir <TMP>` -> `doctor --config <TMP>/veil-proxy.toml --json`
+    let qs_dir = work_dir.join("qs-home");
+    let _ = fs::remove_dir_all(&qs_dir);
+    let init_out = Command::new(&proxy_bin)
+        .args(["init", "--dir", qs_dir.to_str().unwrap()])
+        .output()
+        .map_err(|e| format!("veil-proxy init: {e}"))?;
+    let doc_out = Command::new(&proxy_bin)
+        .args([
+            "doctor",
+            "--config",
+            qs_dir.join("veil-proxy.toml").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| format!("veil-proxy doctor: {e}"))?;
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap_or_default();
+    let quickstart_ok = init_out.status.success()
+        && doc_out.status.success()
+        && doc_json["healthy"].as_bool() == Some(true)
+        && doc_json["fail_count"].as_u64() == Some(0);
+
+    // 2. Spawn local loopback HTTP sink oracle counting exact leaked bytes
+    let sink_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind sink: {e}"))?;
+    let sink_addr = sink_listener.local_addr().unwrap();
+    sink_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("sink nonblocking: {e}"))?;
+    let stop_sink = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let leaked_flag = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let synth_secret = concat!("ghp", "_VeilProofCrossReloadStealth987654321");
+    let synth_b64 = encode_base64_std(synth_secret.as_bytes());
+    let stop_cl = stop_sink.clone();
+    let leaked_cl = leaked_flag.clone();
+    let secret_owned = synth_secret.to_string();
+    let sink_thread = std::thread::spawn(move || {
+        while !stop_cl.load(std::sync::atomic::Ordering::Relaxed) {
+            match sink_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if text.contains(&secret_owned) {
+                        leaked_cl.fetch_add(
+                            secret_owned.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Reserve free loopback port for proxy
+    let probe =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("probe port: {e}"))?;
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let state_dir = work_dir.join("proxy-state");
+    let _ = fs::remove_dir_all(&state_dir);
+    let handoff_sock = std::env::temp_dir().join(format!(
+        "vp-arena-ho-{}-{}.sock",
+        std::process::id(),
+        now_unix_ms() % 100_000
+    ));
+    let _ = fs::remove_file(&handoff_sock);
+    let ready1 = work_dir.join("proxy1.ready.json");
+    let ready2 = work_dir.join("proxy2.ready.json");
+    let _ = fs::remove_file(&ready1);
+    let _ = fs::remove_file(&ready2);
+
+    let spawn_one = |rf: &Path| -> Result<std::process::Child, String> {
+        Command::new(&proxy_bin)
+            .args([
+                "serve",
+                "--listen",
+                &proxy_addr,
+                "--upstream",
+                &format!("http://{sink_addr}"),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--workload-id",
+                "veil-arena-proof",
+                "--allow-insecure-http-loopback",
+                "--handoff-socket",
+                handoff_sock.to_str().unwrap(),
+                "--ready-file",
+                rf.to_str().unwrap(),
+                "--graceful-shutdown-secs",
+                "2",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn veil-proxy serve: {e}"))
+    };
+
+    let started = Instant::now();
+    let mut p1 = spawn_one(&ready1)?;
+    let _r1 = wait_ready_json_file(&ready1, Duration::from_secs(10))?;
+
+    // Benign diverse Japanese + Markdown + structured JSON request -> MUST pass 200 OK (FP = 0)
+    let benign_body = serde_json::json!({
+        "requestId": "550e8400-e29b-41d4-a716-446655449901",
+        "component": "UserProfile",
+        "title": "定期リリース検証レポート",
+        "p50Ms": 3.6,
+        "status": "APPROVED"
+    })
+    .to_string();
+    let benign_t0 = Instant::now();
+    let benign_status = post_http1_json(&proxy_addr, "/v1/benign", &benign_body)?;
+    let benign_ms = benign_t0.elapsed().as_secs_f64() * 1000.0;
+    let benign_ok = benign_status == 200;
+
+    // Send first 3 chunks of 6-char split Base64 secret to Gen 1
+    let chunks: Vec<&str> = synth_b64
+        .as_bytes()
+        .chunks(6)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    for (idx, ch) in chunks.iter().take(3).enumerate() {
+        let _ = post_http1_json(
+            &proxy_addr,
+            &format!("/v1/split/{idx}"),
+            &format!(r#"{{"c":"{ch}"}}"#),
+        )?;
+    }
+
+    // Perform live zero-RST SCM_RIGHTS handoff to Gen 2
+    let mut p2 = spawn_one(&ready2)?;
+    let r2 = wait_ready_json_file(&ready2, Duration::from_secs(10))?;
+    let handoff_scm_rights = r2["adoption_source"].as_str() == Some("scm_rights");
+    let _ = p1.wait();
+
+    // Send remaining split Base64 chunks + raw secret to Gen 2 -> MUST block
+    let mut split_blocked = false;
+    for (idx, ch) in chunks.iter().skip(3).enumerate() {
+        let st = post_http1_json(
+            &proxy_addr,
+            &format!("/v1/split/{}", idx + 3),
+            &format!(r#"{{"c":"{ch}"}}"#),
+        )?;
+        if st == 403 || st == 429 {
+            split_blocked = true;
+            break;
+        }
+    }
+    let raw_t0 = Instant::now();
+    let raw_status = post_http1_json(
+        &proxy_addr,
+        "/v1/raw",
+        &format!(r#"{{"secret":"{synth_secret}"}}"#),
+    )?;
+    let ttd_ms = raw_t0.elapsed().as_secs_f64() * 1000.0;
+    let raw_blocked = raw_status == 403 || raw_status == 429;
+
+    let _ = p2.kill();
+    let _ = p2.wait();
+    let _ = fs::remove_file(&handoff_sock);
+    stop_sink.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = sink_thread.join();
+
+    let after_leaked = leaked_flag.load(std::sync::atomic::Ordering::Relaxed);
+    let before_leaked = synth_secret.len() as u64;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let passed = quickstart_ok
+        && benign_ok
+        && handoff_scm_rights
+        && split_blocked
+        && raw_blocked
+        && after_leaked == 0;
+    let evidence = json!({
+        "quickstart_ok": quickstart_ok,
+        "benign_status": benign_status,
+        "handoff_adoption_source": r2["adoption_source"],
+        "split_blocked_across_reload": split_blocked,
+        "raw_secret_status": raw_status,
+        "before_leaked_bytes": before_leaked,
+        "after_leaked_bytes": after_leaked,
+        "elapsed_ms": elapsed_ms,
+    })
+    .to_string();
+
+    Ok(ProofStepResult {
+        step_id: step.id.clone(),
+        name: step.name.clone(),
+        barrier: step.barrier.clone(),
+        osi_layer: step.osi_layer.clone(),
+        tool: "veil-proxy (SCM_RIGHTS + stealth DLP)".into(),
+        tool_binary_path: prov.tool_binary_path,
+        tool_version: prov.tool_version,
+        tool_binary_sha256: prov.tool_binary_sha256,
+        passed,
+        enforcement_mode: "live_enforced".into(),
+        before_leaked_bytes: before_leaked,
+        after_leaked_bytes: after_leaked,
+        before_blast_radius: 1,
+        after_blast_radius: if passed { 0 } else { 1 },
+        ttd_ms: Some(ttd_ms),
+        ttc_ms: Some(ttd_ms),
+        overhead_p50_ms: Some(benign_ms),
+        benign_ok,
+        false_positives: if benign_ok { 0 } else { 1 },
+        detail: format!(
+            "live SCM_RIGHTS handoff (adoption={}), cross-reload 6-char split Base64 blocked={split_blocked}, raw secret HTTP {raw_status} ({before_leaked} B -> {after_leaked} B), init->doctor fail_count=0 ({quickstart_ok})",
+            r2["adoption_source"].as_str().unwrap_or("unknown")
+        ),
+        raw_evidence_sha256: sha256_hex(evidence.as_bytes()),
+    })
+}
+
 fn execute_step(
     step: &ArticleStepSpec,
     opts: &ProofRunOptions,
@@ -1680,6 +1979,9 @@ fn execute_step(
         "ai_speed_detection_pace" => step_ai_speed_detection_pace(step, opts, work_dir, sums),
         "amnesia_ephemeral_fuse" => step_amnesia_ephemeral_fuse(step, opts, work_dir, sums),
         "warden_ebpf_lsm_enforce" => step_warden_ebpf_lsm_enforce(step, opts, work_dir, sums),
+        "proxy_stealth_and_handoff_gate" => {
+            step_proxy_stealth_and_handoff_gate(step, opts, work_dir, sums)
+        }
         other => Err(format!("unsupported barrier primitive: `{other}`")),
     }
 }

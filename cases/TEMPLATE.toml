@@ -18,6 +18,8 @@
 #   - vpn_lateral_pivot_lab          (veil-pivot plan: flat VPN vs per-app Zero-Trust reach & backup)
 #   - ai_speed_detection_pace        (veil-pace dry-run: Human vs AI burst/sustained TTD & lead time)
 #   - amnesia_ephemeral_fuse         (veil-amnesia: Linux /dev/fuse ciphertext-only + key erasure)
+#   - warden_ebpf_lsm_enforce        (veil-warden: Linux eBPF LSM benchmark / preflight fail-closed)
+#   - proxy_stealth_and_handoff_gate (veil-proxy: SCM_RIGHTS zero-RST reload + cross-reload split Base64 + 0-FP + init/doctor)
 
 [article]
 id = "A-00-template"
