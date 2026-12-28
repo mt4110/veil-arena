@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VEIL_PROOF_SCHEMA_VERSION: &str = "veil-proof.v1";
+pub const VEIL_PROOF_SCHEMA_VERSION_V1: &str = "veil-proof.v1";
+pub const VEIL_PROOF_SCHEMA_VERSION: &str = "veil-proof.v1.1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArticleMeta {
@@ -53,6 +54,9 @@ pub struct ProofStepResult {
     pub barrier: String,
     pub osi_layer: String,
     pub tool: String,
+    pub tool_binary_path: String,
+    pub tool_version: String,
+    pub tool_binary_sha256: String,
     pub passed: bool,
     pub enforcement_mode: String,
     pub before_leaked_bytes: u64,
@@ -66,6 +70,13 @@ pub struct ProofStepResult {
     pub false_positives: u64,
     pub detail: String,
     pub raw_evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerProvenance {
+    pub runner_version: String,
+    pub runner_binary_sha256: String,
+    pub release_tag_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +100,9 @@ pub struct ProofSummary {
 pub struct VeilProofV1 {
     pub schema_version: String,
     pub generated_at_ms: u64,
+    pub runner_version: String,
+    pub runner_binary_sha256: String,
+    pub release_tag_verified: bool,
     pub host: ProofHostInfo,
     pub article: ArticleMeta,
     pub summary: ProofSummary,
@@ -165,35 +179,71 @@ impl ProofHostInfo {
 }
 
 impl ProofStepResult {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "step_id": self.step_id,
-            "name": self.name,
-            "barrier": self.barrier,
-            "osi_layer": self.osi_layer,
-            "tool": self.tool,
-            "passed": self.passed,
-            "enforcement_mode": self.enforcement_mode,
-            "before_leaked_bytes": self.before_leaked_bytes,
-            "after_leaked_bytes": self.after_leaked_bytes,
-            "before_blast_radius": self.before_blast_radius,
-            "after_blast_radius": self.after_blast_radius,
-            "ttd_ms": self.ttd_ms,
-            "ttc_ms": self.ttc_ms,
-            "overhead_p50_ms": self.overhead_p50_ms,
-            "benign_ok": self.benign_ok,
-            "false_positives": self.false_positives,
-            "detail": self.detail,
-            "raw_evidence_sha256": self.raw_evidence_sha256,
-        })
+    pub fn to_json_for_schema(&self, include_provenance: bool) -> Value {
+        if include_provenance {
+            json!({
+                "step_id": self.step_id,
+                "name": self.name,
+                "barrier": self.barrier,
+                "osi_layer": self.osi_layer,
+                "tool": self.tool,
+                "tool_binary_path": self.tool_binary_path,
+                "tool_version": self.tool_version,
+                "tool_binary_sha256": self.tool_binary_sha256,
+                "passed": self.passed,
+                "enforcement_mode": self.enforcement_mode,
+                "before_leaked_bytes": self.before_leaked_bytes,
+                "after_leaked_bytes": self.after_leaked_bytes,
+                "before_blast_radius": self.before_blast_radius,
+                "after_blast_radius": self.after_blast_radius,
+                "ttd_ms": self.ttd_ms,
+                "ttc_ms": self.ttc_ms,
+                "overhead_p50_ms": self.overhead_p50_ms,
+                "benign_ok": self.benign_ok,
+                "false_positives": self.false_positives,
+                "detail": self.detail,
+                "raw_evidence_sha256": self.raw_evidence_sha256,
+            })
+        } else {
+            json!({
+                "step_id": self.step_id,
+                "name": self.name,
+                "barrier": self.barrier,
+                "osi_layer": self.osi_layer,
+                "tool": self.tool,
+                "passed": self.passed,
+                "enforcement_mode": self.enforcement_mode,
+                "before_leaked_bytes": self.before_leaked_bytes,
+                "after_leaked_bytes": self.after_leaked_bytes,
+                "before_blast_radius": self.before_blast_radius,
+                "after_blast_radius": self.after_blast_radius,
+                "ttd_ms": self.ttd_ms,
+                "ttc_ms": self.ttc_ms,
+                "overhead_p50_ms": self.overhead_p50_ms,
+                "benign_ok": self.benign_ok,
+                "false_positives": self.false_positives,
+                "detail": self.detail,
+                "raw_evidence_sha256": self.raw_evidence_sha256,
+            })
+        }
     }
 
-    pub fn from_json(v: &Value) -> Result<Self, String> {
+    pub fn from_json_for_schema(v: &Value, require_provenance: bool) -> Result<Self, String> {
         let s = |k: &str| {
             v.get(k)
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or_else(|| format!("missing step.{k}"))
+        };
+        let (tool_binary_path, tool_version, tool_binary_sha256) = if require_provenance {
+            (
+                s("tool_binary_path")?,
+                s("tool_version")?,
+                s("tool_binary_sha256")?,
+            )
+        } else {
+            // Legacy v1.0 does not bind provenance into the signed payload; ignore unsigned claims.
+            (String::new(), String::new(), String::new())
         };
         Ok(Self {
             step_id: s("step_id")?,
@@ -201,6 +251,9 @@ impl ProofStepResult {
             barrier: s("barrier")?,
             osi_layer: s("osi_layer")?,
             tool: s("tool")?,
+            tool_binary_path,
+            tool_version,
+            tool_binary_sha256,
             passed: v.get("passed").and_then(Value::as_bool).unwrap_or(false),
             enforcement_mode: s("enforcement_mode")?,
             before_leaked_bytes: v
@@ -307,33 +360,74 @@ impl ProofSummary {
 }
 
 impl VeilProofV1 {
+    pub fn has_provenance_schema(&self) -> bool {
+        self.schema_version != VEIL_PROOF_SCHEMA_VERSION_V1
+    }
+
     pub fn unsigned_json(&self) -> Value {
-        json!({
-            "schema_version": self.schema_version,
-            "generated_at_ms": self.generated_at_ms,
-            "host": self.host.to_json(),
-            "article": self.article.to_json(),
-            "summary": self.summary.to_json(),
-            "steps": self.steps.iter().map(ProofStepResult::to_json).collect::<Vec<_>>(),
-            "out_of_scope_limits": self.out_of_scope_limits,
-            "case_spec_sha256": self.case_spec_sha256,
-        })
+        let include_prov = self.has_provenance_schema();
+        if include_prov {
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_ms": self.generated_at_ms,
+                "runner_version": self.runner_version,
+                "runner_binary_sha256": self.runner_binary_sha256,
+                "release_tag_verified": self.release_tag_verified,
+                "host": self.host.to_json(),
+                "article": self.article.to_json(),
+                "summary": self.summary.to_json(),
+                "steps": self.steps.iter().map(|s| s.to_json_for_schema(true)).collect::<Vec<_>>(),
+                "out_of_scope_limits": self.out_of_scope_limits,
+                "case_spec_sha256": self.case_spec_sha256,
+            })
+        } else {
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_ms": self.generated_at_ms,
+                "host": self.host.to_json(),
+                "article": self.article.to_json(),
+                "summary": self.summary.to_json(),
+                "steps": self.steps.iter().map(|s| s.to_json_for_schema(false)).collect::<Vec<_>>(),
+                "out_of_scope_limits": self.out_of_scope_limits,
+                "case_spec_sha256": self.case_spec_sha256,
+            })
+        }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "schema_version": self.schema_version,
-            "generated_at_ms": self.generated_at_ms,
-            "host": self.host.to_json(),
-            "article": self.article.to_json(),
-            "summary": self.summary.to_json(),
-            "steps": self.steps.iter().map(ProofStepResult::to_json).collect::<Vec<_>>(),
-            "out_of_scope_limits": self.out_of_scope_limits,
-            "case_spec_sha256": self.case_spec_sha256,
-            "bundle_sha256": self.bundle_sha256,
-            "public_key_hex": self.public_key_hex,
-            "signature_hex": self.signature_hex,
-        })
+        let include_prov = self.has_provenance_schema();
+        if include_prov {
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_ms": self.generated_at_ms,
+                "runner_version": self.runner_version,
+                "runner_binary_sha256": self.runner_binary_sha256,
+                "release_tag_verified": self.release_tag_verified,
+                "host": self.host.to_json(),
+                "article": self.article.to_json(),
+                "summary": self.summary.to_json(),
+                "steps": self.steps.iter().map(|s| s.to_json_for_schema(true)).collect::<Vec<_>>(),
+                "out_of_scope_limits": self.out_of_scope_limits,
+                "case_spec_sha256": self.case_spec_sha256,
+                "bundle_sha256": self.bundle_sha256,
+                "public_key_hex": self.public_key_hex,
+                "signature_hex": self.signature_hex,
+            })
+        } else {
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_ms": self.generated_at_ms,
+                "host": self.host.to_json(),
+                "article": self.article.to_json(),
+                "summary": self.summary.to_json(),
+                "steps": self.steps.iter().map(|s| s.to_json_for_schema(false)).collect::<Vec<_>>(),
+                "out_of_scope_limits": self.out_of_scope_limits,
+                "case_spec_sha256": self.case_spec_sha256,
+                "bundle_sha256": self.bundle_sha256,
+                "public_key_hex": self.public_key_hex,
+                "signature_hex": self.signature_hex,
+            })
+        }
     }
 
     pub fn from_json(v: &Value) -> Result<Self, String> {
@@ -343,13 +437,31 @@ impl VeilProofV1 {
                 .map(str::to_string)
                 .ok_or_else(|| format!("missing {k}"))
         };
+        let schema_version = s("schema_version")?;
+        let require_prov = match schema_version.as_str() {
+            VEIL_PROOF_SCHEMA_VERSION => true,
+            VEIL_PROOF_SCHEMA_VERSION_V1 => false,
+            other => return Err(format!("unsupported schema_version: `{other}`")),
+        };
+        let (runner_version, runner_binary_sha256, release_tag_verified) = if require_prov {
+            (
+                s("runner_version")?,
+                s("runner_binary_sha256")?,
+                v.get("release_tag_verified")
+                    .and_then(Value::as_bool)
+                    .ok_or("missing release_tag_verified")?,
+            )
+        } else {
+            // Legacy v1.0 does not bind runner provenance into the signed payload; ignore unsigned claims.
+            (String::new(), String::new(), false)
+        };
         let steps_arr = v
             .get("steps")
             .and_then(Value::as_array)
             .ok_or("missing steps array")?;
         let mut steps = Vec::with_capacity(steps_arr.len());
         for item in steps_arr {
-            steps.push(ProofStepResult::from_json(item)?);
+            steps.push(ProofStepResult::from_json_for_schema(item, require_prov)?);
         }
         let limits = v
             .get("out_of_scope_limits")
@@ -362,11 +474,14 @@ impl VeilProofV1 {
             })
             .unwrap_or_default();
         Ok(Self {
-            schema_version: s("schema_version")?,
+            schema_version,
             generated_at_ms: v
                 .get("generated_at_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            runner_version,
+            runner_binary_sha256,
+            release_tag_verified,
             host: ProofHostInfo::from_json(v.get("host").ok_or("missing host")?)?,
             article: ArticleMeta::from_json(v.get("article").ok_or("missing article")?)?,
             summary: ProofSummary::from_json(v.get("summary").ok_or("missing summary")?)?,
@@ -717,9 +832,28 @@ fn round_ms(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[cfg(test)]
 pub fn seal_proof(
     generated_at_ms: u64,
     host: ProofHostInfo,
+    spec: &ArticleCaseSpec,
+    steps: Vec<ProofStepResult>,
+) -> Result<VeilProofV1, String> {
+    let runner_prov = RunnerProvenance {
+        runner_version: super::provenance::version_string("veil-arena-resilience"),
+        runner_binary_sha256: std::env::current_exe()
+            .ok()
+            .and_then(|p| super::provenance::sha256_file_hex(&p).ok())
+            .unwrap_or_default(),
+        release_tag_verified: false,
+    };
+    seal_proof_with_provenance(generated_at_ms, host, runner_prov, spec, steps)
+}
+
+pub fn seal_proof_with_provenance(
+    generated_at_ms: u64,
+    host: ProofHostInfo,
+    runner: RunnerProvenance,
     spec: &ArticleCaseSpec,
     mut steps: Vec<ProofStepResult>,
 ) -> Result<VeilProofV1, String> {
@@ -735,10 +869,13 @@ pub fn seal_proof(
     let unsigned_payload = json!({
         "schema_version": VEIL_PROOF_SCHEMA_VERSION,
         "generated_at_ms": generated_at_ms,
+        "runner_version": &runner.runner_version,
+        "runner_binary_sha256": &runner.runner_binary_sha256,
+        "release_tag_verified": runner.release_tag_verified,
         "host": host.to_json(),
         "article": spec.article.to_json(),
         "summary": summary.to_json(),
-        "steps": steps.iter().map(ProofStepResult::to_json).collect::<Vec<_>>(),
+        "steps": steps.iter().map(|s| s.to_json_for_schema(true)).collect::<Vec<_>>(),
         "out_of_scope_limits": &spec.out_of_scope,
         "case_spec_sha256": &case_spec_sha256,
     });
@@ -752,6 +889,9 @@ pub fn seal_proof(
     Ok(VeilProofV1 {
         schema_version: VEIL_PROOF_SCHEMA_VERSION.to_string(),
         generated_at_ms,
+        runner_version: runner.runner_version,
+        runner_binary_sha256: runner.runner_binary_sha256,
+        release_tag_verified: runner.release_tag_verified,
         host,
         article: spec.article.clone(),
         summary,
@@ -801,6 +941,20 @@ pub fn render_proof_card(proof: &VeilProofV1) -> String {
         "- **Measured Host**: `{}` / `{}` (`{}`)\n",
         proof.host.os, proof.host.arch, proof.host.kernel
     ));
+    if !proof.runner_version.is_empty() {
+        let runner_sha_short =
+            &proof.runner_binary_sha256[..16.min(proof.runner_binary_sha256.len())];
+        md.push_str(&format!(
+            "- **Runner Version**: `{}` (sha256: `{}`, release_tag_verified: `{}`)\n",
+            proof.runner_version,
+            if runner_sha_short.is_empty() {
+                "-"
+            } else {
+                runner_sha_short
+            },
+            proof.release_tag_verified
+        ));
+    }
     md.push_str(&format!(
         "- **Total Secret / Sensitive Leakage**: Before **`{} B`** → After **`{} B`** (False Positives: **`{}`**)\n",
         proof.summary.before_total_leaked_bytes,
@@ -880,6 +1034,31 @@ pub fn render_proof_card(proof: &VeilProofV1) -> String {
             ttd_str,
             step.false_positives,
             st
+        ));
+    }
+
+    md.push_str("\n## Binary Provenance\n\n");
+    md.push_str("| Step | Veil Component | Binary | `--version` | Binary SHA-256 (prefix) |\n");
+    md.push_str("| :---: | --- | --- | --- | :---: |\n");
+    for step in &proof.steps {
+        let bin = if step.tool_binary_path.is_empty() {
+            "-"
+        } else {
+            step.tool_binary_path.as_str()
+        };
+        let ver = if step.tool_version.is_empty() {
+            "-"
+        } else {
+            step.tool_version.as_str()
+        };
+        let sha_prefix = if step.tool_binary_sha256.is_empty() {
+            "-"
+        } else {
+            &step.tool_binary_sha256[..16.min(step.tool_binary_sha256.len())]
+        };
+        md.push_str(&format!(
+            "| **{}** | `{}` | `{}` | `{}` | `{}` |\n",
+            step.step_id, step.tool, bin, ver, sha_prefix
         ));
     }
 
@@ -979,6 +1158,9 @@ expected_tools = ["leak-fence"]
             barrier: "api_idor_quota_guard".into(),
             osi_layer: "L7".into(),
             tool: "leak-fence".into(),
+            tool_binary_path: "leak-fence".into(),
+            tool_version: "leak-fence 0.1.2 (commit c942f7a)".into(),
+            tool_binary_sha256: sha256_hex(b"mock-binary"),
             passed: true,
             enforcement_mode: "live_enforced".into(),
             before_leaked_bytes: 240,
@@ -1004,6 +1186,7 @@ expected_tools = ["leak-fence"]
             vec![step],
         )
         .unwrap();
+        assert_eq!(proof.schema_version, VEIL_PROOF_SCHEMA_VERSION);
         assert!(proof.summary.all_passed);
         verify_proof_signature(&proof).unwrap();
         let serialized = serde_json::to_string_pretty(&proof.to_json()).unwrap();
@@ -1012,7 +1195,91 @@ expected_tools = ["leak-fence"]
         verify_proof_signature(&roundtripped).unwrap();
         let card = render_proof_card(&roundtripped);
         assert!(card.contains("Veil Defense Proof Card"));
+        assert!(card.contains("## Binary Provenance"));
+        assert!(card.contains("leak-fence 0.1.2"));
         assert!(card.contains("flowchart LR"));
         assert!(card.contains("240"));
+
+        // NC-15-4: 1-char tamper in tool_version must fail Ed25519 signature verification
+        let mut tampered = roundtripped.clone();
+        tampered.steps[0].tool_version = "leak-fence 0.1.3 (commit c942f7a)".into();
+        assert!(verify_proof_signature(&tampered).is_err());
+    }
+
+    #[test]
+    fn verifies_legacy_v1_0_proof_without_provenance_fields() {
+        let legacy_unsigned = json!({
+            "schema_version": VEIL_PROOF_SCHEMA_VERSION_V1,
+            "generated_at_ms": 1700000000000u64,
+            "host": { "os": "macos", "arch": "aarch64", "kernel": "24.0.0" },
+            "article": {
+                "id": "LEGACY-1",
+                "title": "Legacy Proof",
+                "source_url": "https://example.invalid/legacy",
+                "published": "2026-01-01",
+                "category": "api",
+                "cve_or_class": "CWE-200",
+                "mitre_tactics": ["TA0009"],
+                "summary": "Legacy v1.0 proof without binary provenance."
+            },
+            "summary": {
+                "all_passed": true,
+                "steps_total": 1,
+                "steps_passed": 1,
+                "live_enforced_steps": 1,
+                "isolated_lab_steps": 0,
+                "policy_verified_steps": 0,
+                "os_not_applicable_steps": 0,
+                "before_total_leaked_bytes": 32,
+                "after_total_leaked_bytes": 0,
+                "min_ttd_ms": 1.0,
+                "total_false_positives": 0,
+                "tools_exercised": ["veil-tell"],
+                "osi_layers_covered": ["L7"]
+            },
+            "steps": [{
+                "step_id": "S1",
+                "name": "Legacy Step",
+                "barrier": "zero_dotenv_env_run",
+                "osi_layer": "L7",
+                "tool": "veil-tell",
+                "passed": true,
+                "enforcement_mode": "live_enforced",
+                "before_leaked_bytes": 32,
+                "after_leaked_bytes": 0,
+                "before_blast_radius": 1,
+                "after_blast_radius": 0,
+                "ttd_ms": 1.0,
+                "ttc_ms": 1.0,
+                "overhead_p50_ms": 1.0,
+                "benign_ok": true,
+                "false_positives": 0,
+                "detail": "ok",
+                "raw_evidence_sha256": sha256_hex(b"legacy")
+            }],
+            "out_of_scope_limits": [],
+            "case_spec_sha256": sha256_hex(b"spec")
+        });
+        let bundle_sha256 = sha256_hex(canonical_json(&legacy_unsigned).as_bytes());
+        let (sk, vk) = generate_keypair().unwrap();
+        let sig = sk.sign(format!("VEIL-PROOF-V1:{bundle_sha256}").as_bytes());
+        let mut legacy_signed = legacy_unsigned;
+        legacy_signed["bundle_sha256"] = json!(bundle_sha256);
+        legacy_signed["public_key_hex"] = json!(hex_encode(vk.as_bytes()));
+        legacy_signed["signature_hex"] = json!(hex_encode(&sig.to_bytes()));
+        // Smuggled unsigned provenance claims on a legacy v1.0 proof must be ignored.
+        legacy_signed["runner_version"] = json!("forged-runner 9.9.9");
+        legacy_signed["release_tag_verified"] = json!(true);
+        legacy_signed["steps"][0]["tool_version"] = json!("forged-tool 9.9.9");
+
+        let parsed = VeilProofV1::from_json(&legacy_signed).unwrap();
+        assert_eq!(parsed.schema_version, VEIL_PROOF_SCHEMA_VERSION_V1);
+        assert!(parsed.runner_version.is_empty());
+        assert!(!parsed.release_tag_verified);
+        assert!(parsed.steps[0].tool_version.is_empty());
+        verify_proof_signature(&parsed).unwrap();
+        let card = render_proof_card(&parsed);
+        assert!(!card.contains("forged-runner"));
+        assert!(!card.contains("forged-tool"));
     }
 }
