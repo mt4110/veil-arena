@@ -558,7 +558,7 @@ fn run_rt2_secret_chunk_obfuscation(
     scratch: &Path,
 ) -> Result<RedteamCheckResult, String> {
     let long_secret = "veil_rt_chunk_boundary_secret_9a8b7c6d";
-    let short_secret = "REDACT";
+    let short_secret = "Z9K4Q7";
     let env_stdin = format!("LONG_SECRET={long_secret}\nSHORT_SECRET={short_secret}\n");
 
     let ev_attack = scratch.join("rt2-attack-evidence.json");

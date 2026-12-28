@@ -290,8 +290,10 @@ fn validate_safe_rel_path(path: &str) -> Result<String, String> {
     if path.starts_with('/') || path.starts_with('\\') {
         return Err(format!("absolute path rejected: `{path}`"));
     }
-    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(format!("control character in path rejected: `{path}`"));
+    if path.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return Err(format!(
+            "non-ASCII or control character in path rejected: `{path}`"
+        ));
     }
     if path.contains('\\') {
         return Err(format!("backslash in path rejected: `{path}`"));
@@ -522,13 +524,26 @@ pub fn execute_pack(opts: &PackOptions) -> Result<Value, String> {
         "signature_hex": hex_encode(&sig.to_bytes()),
     });
 
+    let sig_json = format!("{}\n", serde_json::to_string_pretty(&sig_val).unwrap());
+    let total_with_meta = total_bytes
+        .saturating_add(manifest_bytes.len() as u64)
+        .saturating_add(sig_json.len() as u64);
+    if total_with_meta > MAX_PACK_TOTAL_UNPACKED_BYTES {
+        return Err(format!(
+            "total unpacked pack size ({total_with_meta} bytes including manifest/sig) exceeds limit {MAX_PACK_TOTAL_UNPACKED_BYTES}"
+        ));
+    }
+    if entries.len() + 2 > MAX_PACK_ENTRIES {
+        return Err(format!(
+            "total pack entry count ({}) exceeds limit {MAX_PACK_ENTRIES}",
+            entries.len() + 2
+        ));
+    }
+
     fs::write(stage.path().join(AUDIT_MANIFEST_FILENAME), manifest_bytes)
         .map_err(|e| format!("write {AUDIT_MANIFEST_FILENAME}: {e}"))?;
-    fs::write(
-        stage.path().join(AUDIT_SIG_FILENAME),
-        format!("{}\n", serde_json::to_string_pretty(&sig_val).unwrap()),
-    )
-    .map_err(|e| format!("write {AUDIT_SIG_FILENAME}: {e}"))?;
+    fs::write(stage.path().join(AUDIT_SIG_FILENAME), &sig_json)
+        .map_err(|e| format!("write {AUDIT_SIG_FILENAME}: {e}"))?;
 
     let out_pack_abs = resolve_abs_path(&opts.out_pack)?;
     if let Some(parent) = out_pack_abs.parent() {
