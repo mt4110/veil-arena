@@ -12,6 +12,7 @@ pub mod lv14_probes;
 pub mod lv14_spec;
 pub mod lv14_suite;
 pub mod lv15_suite;
+pub mod lv17_suite;
 pub mod lv5_suite;
 pub mod lv6_suite;
 pub mod lv7_suite;
