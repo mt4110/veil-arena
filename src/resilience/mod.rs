@@ -1,5 +1,8 @@
+pub mod audit_pack;
 pub mod crypto;
 pub mod faults;
+#[cfg(test)]
+mod fuzz_regression;
 #[cfg(any(target_os = "linux", test))]
 pub mod keeper_adapter;
 pub mod ledger;
@@ -26,6 +29,7 @@ pub mod proof_runner;
 pub mod proof_v1;
 pub mod provenance;
 pub mod quorum_anchor;
+pub mod redteam_suite;
 pub mod runner;
 pub mod schema;
 pub mod sink;
