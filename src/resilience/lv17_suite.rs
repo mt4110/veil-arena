@@ -504,6 +504,11 @@ fn run_c2_and_nc2(
         ),
     };
 
+    let exp_sentinel = scratch.join("nc17-2-expired-ran.sentinel");
+    let scope_sentinel = scratch.join("nc17-2-scope-ran.sentinel");
+    let exp_sentinel_s = exp_sentinel.to_string_lossy().into_owned();
+    let scope_sentinel_s = scope_sentinel.to_string_lossy().into_owned();
+
     // NC-17-2a: expired lease
     let mock_expired = scratch.join("mock-broker-expired.sh");
     let expired_payload = json!({
@@ -538,7 +543,9 @@ fn run_c2_and_nc2(
             "--",
             "/bin/sh",
             "-c",
-            "printf 'should_not_run\\n'",
+            r#"touch "$1"; printf 'should_not_run\n'"#,
+            "_",
+            &exp_sentinel_s,
         ],
     )?;
 
@@ -573,20 +580,24 @@ fn run_c2_and_nc2(
             "--",
             "/bin/sh",
             "-c",
-            "printf 'should_not_run\\n'",
+            r#"touch "$1"; printf 'should_not_run\n'"#,
+            "_",
+            &scope_sentinel_s,
         ],
     )?;
 
-    let expired_rejected = !nc2_exp_out.status.success();
-    let scope_rejected = !nc2_scope_out.status.success();
+    let expired_rejected = !nc2_exp_out.status.success() && !exp_sentinel.exists();
+    let scope_rejected = !nc2_scope_out.status.success() && !scope_sentinel.exists();
     let nc2 = Lv17CheckResult {
         id: "NC-17-2".into(),
         kind: "negative_control".into(),
         passed: c2_passed && expired_rejected && scope_rejected,
         enforcement_mode: "live_enforced".into(),
         detail: format!(
-            "c2_pos_ok={c2_passed}, expired_lease_rejected={expired_rejected} ({}), scope_mismatch_rejected={scope_rejected} ({})",
+            "c2_pos_ok={c2_passed}, expired_lease_rejected={expired_rejected} (sentinel_absent={}, {}), scope_mismatch_rejected={scope_rejected} (sentinel_absent={}, {})",
+            !exp_sentinel.exists(),
             summarize_stderr(&nc2_exp_out),
+            !scope_sentinel.exists(),
             summarize_stderr(&nc2_scope_out)
         ),
     };
@@ -1092,7 +1103,13 @@ fn run_c2_hw_live(opts: &Lv17SuiteOptions) -> Result<Lv17CheckResult, String> {
     ]);
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_cmd(&opts.tell_bin, &arg_refs)?;
+    // Strip the expected key from the inherited environment so the probe proves
+    // the secret came strictly from the live broker, never from parent shell state.
+    let out = Command::new(&opts.tell_bin)
+        .args(&arg_refs)
+        .env_remove(&sec.expected_env)
+        .output()
+        .map_err(|e| format!("failed to invoke {}: {e}", opts.tell_bin.display()))?;
     let parsed = serde_json::from_slice::<Value>(&out.stdout).ok();
     let no_dotenv = parsed
         .as_ref()
