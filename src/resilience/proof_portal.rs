@@ -51,36 +51,88 @@ fn load_verified_proofs(batch_dir: &Path) -> Result<Vec<(String, VeilProofV1)>, 
             batch_dir.display()
         ));
     }
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    let entries =
-        fs::read_dir(batch_dir).map_err(|e| format!("read_dir {}: {e}", batch_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry in {}: {e}", batch_dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            let proof_file = path.join("veil-proof.v1.json");
-            if proof_file.is_file() {
-                let dir_name = entry.file_name().to_string_lossy().into_owned();
-                candidates.push((dir_name, proof_file));
-            }
-        }
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    if candidates.is_empty() {
+    // Fail-closed completeness check: require completed `batch-summary.json` written at the end of `proof-batch`.
+    let summary_path = batch_dir.join("batch-summary.json");
+    let summary_raw = fs::read_to_string(&summary_path).map_err(|e| {
+        format!(
+            "incomplete batch: missing or unreadable {} ({e})",
+            summary_path.display()
+        )
+    })?;
+    let summary_val: Value = serde_json::from_str(&summary_raw)
+        .map_err(|e| format!("parse {}: {e}", summary_path.display()))?;
+    if summary_val.get("schema_version").and_then(Value::as_str) != Some("veil-proof-batch.v1") {
         return Err(format!(
-            "no */veil-proof.v1.json bundles found in {}",
-            batch_dir.display()
+            "unsupported batch summary schema in {}",
+            summary_path.display()
+        ));
+    }
+    let expected_cases = summary_val
+        .get("cases")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("missing cases array in {}", summary_path.display()))?;
+    let declared_total = summary_val
+        .get("cases_total")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("missing cases_total in {}", summary_path.display()))?
+        as usize;
+    if expected_cases.is_empty() || expected_cases.len() != declared_total {
+        return Err(format!(
+            "incomplete batch summary: cases_total={declared_total}, cases.len()={}",
+            expected_cases.len()
         ));
     }
 
-    let mut proofs = Vec::with_capacity(candidates.len());
-    for (dir_name, proof_path) in candidates {
-        let raw = fs::read_to_string(&proof_path)
-            .map_err(|e| format!("read {}: {e}", proof_path.display()))?;
+    let mut expected_entries: Vec<(String, String)> = Vec::with_capacity(expected_cases.len());
+    let mut expected_ids = BTreeSet::new();
+    for item in expected_cases {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+            .ok_or("invalid or missing case id in batch-summary.json")?
+            .to_string();
+        let bundle_sha = item
+            .get("bundle_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64)
+            .ok_or_else(|| {
+                format!("invalid or missing bundle_sha256 for `{id}` in batch-summary.json")
+            })?
+            .to_string();
+        if !expected_ids.insert(id.clone()) {
+            return Err(format!("duplicate case id `{id}` in batch-summary.json"));
+        }
+        expected_entries.push((id, bundle_sha));
+    }
+    expected_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut proofs = Vec::with_capacity(expected_entries.len());
+    for (dir_name, expected_bundle_sha) in expected_entries {
+        let proof_path = batch_dir.join(&dir_name).join("veil-proof.v1.json");
+        let raw = fs::read_to_string(&proof_path).map_err(|e| {
+            format!(
+                "incomplete batch: missing proof bundle {}: {e}",
+                proof_path.display()
+            )
+        })?;
         let val: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("parse {}: {e}", proof_path.display()))?;
         let proof = VeilProofV1::from_json(&val)
             .map_err(|e| format!("schema {}: {e}", proof_path.display()))?;
+        if proof.article.id != dir_name {
+            return Err(format!(
+                "case id mismatch in {}: expected `{dir_name}`, got `{}`",
+                proof_path.display(),
+                proof.article.id
+            ));
+        }
+        if proof.bundle_sha256 != expected_bundle_sha {
+            return Err(format!(
+                "bundle_sha256 mismatch vs batch-summary.json for `{dir_name}`: expected {expected_bundle_sha}, got {}",
+                proof.bundle_sha256
+            ));
+        }
         verify_proof_signature(&proof).map_err(|e| {
             format!(
                 "fail-closed signature verification failed for {}: {e}",
@@ -536,6 +588,43 @@ pub fn generate_proof_portal(opts: &ProofPortalOptions) -> Result<Value, String>
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("mkdir {}: {e}", opts.out_dir.display()))?;
 
+    // If `--out` is distinct from `--batch-dir`, copy verified case bundles and proof cards
+    // so `./<case>/proof-card.md` links and the offline verification command remain self-contained.
+    let same_dir = match (
+        fs::canonicalize(&opts.batch_dir),
+        fs::canonicalize(&opts.out_dir),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => opts.batch_dir == opts.out_dir,
+    };
+    if !same_dir {
+        fs::copy(
+            opts.batch_dir.join("batch-summary.json"),
+            opts.out_dir.join("batch-summary.json"),
+        )
+        .map_err(|e| format!("copy batch-summary.json: {e}"))?;
+        for (dir_name, proof) in &proofs {
+            let src_dir = opts.batch_dir.join(dir_name);
+            let dst_dir = opts.out_dir.join(dir_name);
+            fs::create_dir_all(&dst_dir)
+                .map_err(|e| format!("mkdir {}: {e}", dst_dir.display()))?;
+            fs::copy(
+                src_dir.join("veil-proof.v1.json"),
+                dst_dir.join("veil-proof.v1.json"),
+            )
+            .map_err(|e| format!("copy {dir_name}/veil-proof.v1.json: {e}"))?;
+            let src_card = src_dir.join("proof-card.md");
+            let dst_card = dst_dir.join("proof-card.md");
+            if src_card.is_file() {
+                fs::copy(&src_card, &dst_card)
+                    .map_err(|e| format!("copy {dir_name}/proof-card.md: {e}"))?;
+            } else {
+                fs::write(&dst_card, super::proof_v1::render_proof_card(proof))
+                    .map_err(|e| format!("write {dir_name}/proof-card.md: {e}"))?;
+            }
+        }
+    }
+
     let readme = render_portal_markdown(&opts.title, &proofs);
     let html = render_portal_html(&opts.title, &proofs);
 
@@ -566,7 +655,7 @@ mod tests {
         RunnerProvenance, seal_proof_with_provenance,
     };
 
-    fn make_sample_proof(id: &str, title: &str, out_case_dir: &Path) {
+    fn make_sample_proof(id: &str, title: &str, out_case_dir: &Path) -> String {
         fs::create_dir_all(out_case_dir).unwrap();
         let spec_path = out_case_dir.join("case.toml");
         fs::write(&spec_path, format!("[article]\nid = \"{id}\"\n")).unwrap();
@@ -635,33 +724,73 @@ mod tests {
             serde_json::to_string_pretty(&proof.to_json()).unwrap(),
         )
         .unwrap();
+        fs::write(
+            out_case_dir.join("proof-card.md"),
+            super::super::proof_v1::render_proof_card(&proof),
+        )
+        .unwrap();
+        proof.bundle_sha256
     }
 
     #[test]
-    fn generates_portal_with_inline_svgs_and_rejects_tampered_proof() {
+    fn generates_portal_with_inline_svgs_and_rejects_incomplete_or_tampered_batch() {
         let tmp =
             std::env::temp_dir().join(format!("veil-arena-portal-test-{}", std::process::id()));
+        let separate_out =
+            std::env::temp_dir().join(format!("veil-arena-portal-out-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&separate_out);
         let case_dir = tmp.join("R-TEST-1");
-        make_sample_proof("R-TEST-1", "Sample <script>Advisory</script>", &case_dir);
+        let bundle_sha =
+            make_sample_proof("R-TEST-1", "Sample <script>Advisory</script>", &case_dir);
+
+        // Incomplete batch (no batch-summary.json) must fail closed
+        assert!(
+            generate_proof_portal(&ProofPortalOptions {
+                batch_dir: tmp.clone(),
+                out_dir: tmp.clone(),
+                title: "Veil Defense Proof Portal".into(),
+            })
+            .is_err()
+        );
+
+        let batch_summary = json!({
+            "schema_version": "veil-proof-batch.v1",
+            "cases_total": 1,
+            "cases_passed": 1,
+            "all_passed": true,
+            "cases": [{
+                "id": "R-TEST-1",
+                "title": "Sample <script>Advisory</script>",
+                "all_passed": true,
+                "bundle_sha256": bundle_sha,
+            }]
+        });
+        fs::write(
+            tmp.join("batch-summary.json"),
+            serde_json::to_string_pretty(&batch_summary).unwrap(),
+        )
+        .unwrap();
 
         let res = generate_proof_portal(&ProofPortalOptions {
             batch_dir: tmp.clone(),
-            out_dir: tmp.clone(),
+            out_dir: separate_out.clone(),
             title: "Veil Defense Proof Portal".into(),
         })
         .unwrap();
         assert_eq!(res["cases_verified"].as_u64(), Some(1));
         assert_eq!(res["all_passed"].as_bool(), Some(true));
+        assert!(separate_out.join("R-TEST-1/veil-proof.v1.json").is_file());
+        assert!(separate_out.join("R-TEST-1/proof-card.md").is_file());
 
-        let html = fs::read_to_string(tmp.join("index.html")).unwrap();
+        let html = fs::read_to_string(separate_out.join("index.html")).unwrap();
         assert!(html.contains("<svg"));
         assert!(html.contains("OSI L1–L7 Defense Heatmap"));
         assert!(html.contains("128 B → 0 B"));
         assert!(!html.contains("<script>Advisory</script>"));
         assert!(html.contains("&lt;script&gt;Advisory&lt;/script&gt;"));
 
-        let readme = fs::read_to_string(tmp.join("README.md")).unwrap();
+        let readme = fs::read_to_string(separate_out.join("README.md")).unwrap();
         assert!(readme.contains("R-TEST-1"));
         assert!(readme.contains("proof-card --proof"));
 
@@ -680,5 +809,6 @@ mod tests {
         assert!(err.contains("signature verification failed"));
 
         let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&separate_out);
     }
 }
