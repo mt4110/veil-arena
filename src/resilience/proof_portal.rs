@@ -413,7 +413,7 @@ pub fn render_portal_markdown(title: &str, proofs: &[(String, VeilProofV1)]) -> 
     }
 
     md.push_str("\n## Offline Signature Verification (1 Command)\n\n```sh\n");
-    md.push_str("for f in ./*/veil-proof.v1.json; do\n  veil-arena-resilience proof-card --proof \"$f\" --verify >/dev/null && echo \"OK $f\"\ndone\n```\n");
+    md.push_str("set -e\nfor f in ./*/veil-proof.v1.json; do\n  veil-arena-resilience proof-card --proof \"$f\" --verify >/dev/null\n  echo \"OK $f\"\ndone\n```\n");
     md
 }
 
@@ -570,7 +570,7 @@ pre{{background:var(--bg);border:1px solid var(--border);border-radius:8px;paddi
 <h2>Explicit Boundaries &amp; Out-of-Scope Limits</h2>\n\
 <div class=\"panel\"><ul>\n{limits_html}</ul></div>\n\
 <h2>Offline Verification (1 Command)</h2>\n\
-<pre><code>for f in ./*/veil-proof.v1.json; do\n  veil-arena-resilience proof-card --proof &quot;$f&quot; --verify &gt;/dev/null &amp;&amp; echo &quot;OK $f&quot;\ndone</code></pre>\n\
+<pre><code>set -e\nfor f in ./*/veil-proof.v1.json; do\n  veil-arena-resilience proof-card --proof &quot;$f&quot; --verify &gt;/dev/null\n  echo &quot;OK $f&quot;\ndone</code></pre>\n\
 </main>\n\
 </body>\n\
 </html>\n",
