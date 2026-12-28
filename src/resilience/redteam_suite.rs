@@ -693,7 +693,12 @@ fn run_rt3_fs_toctou_symlink_race(
             sentinel_path.display()
         ),
     )?;
-    symlink(&good_path, &link_path).map_err(|e| format!("symlink link.sh: {e}"))?;
+    symlink("good.sh", &link_path).map_err(|e| format!("symlink link.sh: {e}"))?;
+    let resolved_meta = fs::metadata(&link_path)
+        .map_err(|e| format!("symlink fixture link.sh must resolve to good.sh: {e}"))?;
+    if !resolved_meta.is_file() {
+        return Err("symlink fixture link.sh did not resolve to regular file".into());
+    }
 
     let good_s = good_path.to_string_lossy().into_owned();
     let link_s = link_path.to_string_lossy().into_owned();
