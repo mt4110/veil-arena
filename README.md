@@ -40,6 +40,8 @@ bash scripts/blackhole-workflow.sh --project ../veil-blackhole
 
 v0.5.0では、`veil-tell`・`veil-warden`・`veil-keeper` を横断する完全 Rust の **多層防御障害注入ラボ（`veil-arena-resilience`）** を追加しました。[v0.5.0リリース情報](https://github.com/mt4110/veil-arena/releases/tag/v0.5.0)・[リリースノート](docs/releases/v0.5.0.md)・[統合ガイド](docs/RESILIENCE_V0_5_GUIDE.md)・[契約仕様](docs/RESILIENCE_CONTRACT.md)を参照してください。合成データ・loopback 限定で、8 構成 × 障害注入（S0〜S4）・独立 Ed25519 署名証跡・独立 Sink 実状態照合・`NETLINK_AUDIT` 直接購読・`s3-burst` 実 RingBuf 溢れ検証を 1 コマンドで実行できます。Lv 6 全 8 コアシナリオ（`C-01`〜`C-08`）の生ログ×JSON 突合・ホスト前後 diff 0・Python 0 ファイル確認・BFT クォーラムアンカー締結を行う `lv6-suite` 監査ハーネスについては [Lv 6 統合監査ガイド](docs/LV6_SUITE.md) を参照してください。
 
+また、日常運用向けの軽量統合ステータス CLI **`veil-status`**（L1〜L7 全層の健全性・BFT 同期・鍵期限・TTL 付き一時例外管理）、[Mac mini / MacBook 運用プロファイル](docs/LV37_MACOS_HUB_AGENT_PROFILES.md)、[実エージェント／DB／MCP 統合プロファイル](docs/LV45_AGENT_DB_MCP_PROFILES.md)、および [供給網監査・Cosign 検証手順](docs/LV48_SUPPLY_CHAIN_AND_PACKAGING.md)（`scripts/verify-release-cosign.sh`）を同梱しています。
+
 v0.4.0では、1 VM標準に加え、Mac／Linuxの2 VM統合・server側checkpoint中断／期限検出後の復帰、Wardenの隔離試験入口をまとめています。[v0.4.0リリース情報](https://github.com/mt4110/veil-arena/releases/tag/v0.4.0)と[リリースノート](docs/releases/v0.4.0.md)、[公開確認手順](docs/V0_4_0_READINESS.md)を参照してください。追加の必須機能を増やさず、他のVeilの開発を支える検証基盤として区切ります。
 
 v0.3.0は、1 VM標準の到達点として公開済みです。

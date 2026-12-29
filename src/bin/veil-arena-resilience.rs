@@ -132,6 +132,8 @@ USAGE:
                                    [--tell-bin PATH] [--warden-bin PATH] [--warden-object PATH]
                                    [--iterations N] [--s2-stops K]
                                    [--workload-profile standard|realistic]
+  veil-arena-resilience microvm-bench [--vm NAME] [--warden-tarball PATH]
+                                      [--warden-tarball-sha256 HEX64] [--no-stop] [--out PATH]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
