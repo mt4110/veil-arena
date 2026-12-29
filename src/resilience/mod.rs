@@ -1,11 +1,15 @@
 pub mod audit_pack;
 pub mod crypto;
+#[allow(dead_code)]
+pub mod deadman_ops;
 pub mod doctor;
 pub mod faults;
 #[cfg(test)]
 mod fuzz_regression;
 #[allow(dead_code)]
 pub mod home_bridge;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(any(target_os = "linux", test))]
 pub mod keeper_adapter;
 pub mod lan_boundary;

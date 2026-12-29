@@ -154,14 +154,29 @@ impl Default for LanBoundarySpec {
     }
 }
 
+/// Pure byte-level Linux interface name validator (`IFNAMSIZ - 1 == 15` max bytes).
+/// Rejects empty names, `> 15` bytes, `"lo"`, `"."`, `".."`, NUL/control bytes,
+/// whitespace, shell metacharacters, and any byte outside `[A-Za-z0-9_.-]`.
+pub fn validate_ifname_bytes(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    if matches!(name, b"lo" | b"." | b"..") {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        let b = name[i];
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn validate_ifname(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name.len() > 15
-        || matches!(name, "lo" | "." | "..")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
+    if !validate_ifname_bytes(name.as_bytes()) {
         return Err(format!("invalid Linux interface name: {name}"));
     }
     Ok(())
@@ -250,6 +265,276 @@ fn zone_iface(spec: &LanBoundarySpec, zone: SecurityZone) -> &str {
         .unwrap_or("invalid")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRulePhase {
+    AcceptLoopback,
+    AcceptEstablishedRelated,
+    AcceptIpv6NdpStateless,
+    AcceptIpv6NdpDmzRa,
+    DropCtInvalid,
+    AcceptIcmpPmtuAndDiag,
+    AcceptMgmtSsh,
+    DropUntrustedMgmtPorts,
+    AcceptInternalDns,
+    FinalCounterDrop,
+}
+
+pub const MAX_INPUT_RULE_PHASES: usize = 10;
+
+const fn input_phase_bit(p: InputRulePhase) -> u16 {
+    match p {
+        InputRulePhase::AcceptLoopback => 1 << 0,
+        InputRulePhase::AcceptEstablishedRelated => 1 << 1,
+        InputRulePhase::AcceptIpv6NdpStateless => 1 << 2,
+        InputRulePhase::AcceptIpv6NdpDmzRa => 1 << 3,
+        InputRulePhase::DropCtInvalid => 1 << 4,
+        InputRulePhase::AcceptIcmpPmtuAndDiag => 1 << 5,
+        InputRulePhase::AcceptMgmtSsh => 1 << 6,
+        InputRulePhase::DropUntrustedMgmtPorts => 1 << 7,
+        InputRulePhase::AcceptInternalDns => 1 << 8,
+        InputRulePhase::FinalCounterDrop => 1 << 9,
+    }
+}
+
+/// Pure deterministic `chain input` rule phase schedule used directly by `render_home_gateway_nftables`.
+pub const fn input_chain_schedule(
+    allow_dns_to_gateway: bool,
+) -> ([InputRulePhase; MAX_INPUT_RULE_PHASES], usize) {
+    let mut phases = [InputRulePhase::FinalCounterDrop; MAX_INPUT_RULE_PHASES];
+    phases[0] = InputRulePhase::AcceptLoopback;
+    phases[1] = InputRulePhase::AcceptEstablishedRelated;
+    phases[2] = InputRulePhase::AcceptIpv6NdpStateless;
+    phases[3] = InputRulePhase::AcceptIpv6NdpDmzRa;
+    phases[4] = InputRulePhase::DropCtInvalid;
+    phases[5] = InputRulePhase::AcceptIcmpPmtuAndDiag;
+    phases[6] = InputRulePhase::AcceptMgmtSsh;
+    phases[7] = InputRulePhase::DropUntrustedMgmtPorts;
+    if allow_dns_to_gateway {
+        phases[8] = InputRulePhase::AcceptInternalDns;
+        phases[9] = InputRulePhase::FinalCounterDrop;
+        (phases, 10)
+    } else {
+        phases[8] = InputRulePhase::FinalCounterDrop;
+        (phases, 9)
+    }
+}
+
+/// Verifies `chain input` rule-ordering invariants:
+/// - No duplicate phases and `FinalCounterDrop` is strictly last.
+/// - Stateless IPv6 NDP (`hoplimit 255` RS/NS/NA) and DMZ-only RA strictly precede `ct state invalid drop`.
+/// - Service/diagnostic accepts strictly follow `ct state invalid drop`, and internal DNS accept follows
+///   explicit untrusted management-port drops.
+pub fn verify_input_phase_order(phases: &[InputRulePhase]) -> bool {
+    if phases.is_empty() || phases[phases.len() - 1] != InputRulePhase::FinalCounterDrop {
+        return false;
+    }
+    let mut seen_mask: u16 = 0;
+    let mut ndp_stateless_idx: Option<usize> = None;
+    let mut ndp_dmz_ra_idx: Option<usize> = None;
+    let mut ct_invalid_idx: Option<usize> = None;
+    let mut untrusted_mgmt_drop_idx: Option<usize> = None;
+    let mut first_post_invalid_accept_idx: Option<usize> = None;
+    let mut dns_idx: Option<usize> = None;
+
+    let mut i = 0;
+    while i < phases.len() {
+        let p = phases[i];
+        let bit = input_phase_bit(p);
+        if (seen_mask & bit) != 0 {
+            return false;
+        }
+        seen_mask |= bit;
+        match p {
+            InputRulePhase::AcceptLoopback | InputRulePhase::AcceptEstablishedRelated => {}
+            InputRulePhase::AcceptIpv6NdpStateless => ndp_stateless_idx = Some(i),
+            InputRulePhase::AcceptIpv6NdpDmzRa => ndp_dmz_ra_idx = Some(i),
+            InputRulePhase::DropCtInvalid => ct_invalid_idx = Some(i),
+            InputRulePhase::DropUntrustedMgmtPorts => untrusted_mgmt_drop_idx = Some(i),
+            InputRulePhase::AcceptIcmpPmtuAndDiag | InputRulePhase::AcceptMgmtSsh => {
+                if first_post_invalid_accept_idx.is_none() {
+                    first_post_invalid_accept_idx = Some(i);
+                }
+            }
+            InputRulePhase::AcceptInternalDns => {
+                if first_post_invalid_accept_idx.is_none() {
+                    first_post_invalid_accept_idx = Some(i);
+                }
+                dns_idx = Some(i);
+            }
+            InputRulePhase::FinalCounterDrop => {}
+        }
+        i += 1;
+    }
+
+    let (Some(ndp_s), Some(ndp_ra), Some(ct_inv), Some(untrusted_drop)) = (
+        ndp_stateless_idx,
+        ndp_dmz_ra_idx,
+        ct_invalid_idx,
+        untrusted_mgmt_drop_idx,
+    ) else {
+        return false;
+    };
+
+    if !(ndp_s < ct_inv && ndp_ra < ct_inv) {
+        return false;
+    }
+    if let Some(first_acc) = first_post_invalid_accept_idx
+        && ct_inv >= first_acc
+    {
+        return false;
+    }
+    if let Some(dns) = dns_idx
+        && untrusted_drop >= dns
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardRulePhase {
+    AcceptEstablishedRelated,
+    DropCtInvalid,
+    DropUntrustedToProtected,
+    DropNonMgmtToMgmt,
+    DropNonMgmtLateralMgmtPorts,
+    AcceptProtectedPmtu,
+    AcceptMgmtToLabSshK3s,
+    AcceptHomeToLabHttps,
+    AcceptIotGuestHttpsEgress,
+    AcceptHomeWebEgress,
+    FinalCounterDrop,
+}
+
+pub const MAX_FORWARD_RULE_PHASES: usize = 11;
+
+const fn forward_phase_bit(p: ForwardRulePhase) -> u16 {
+    match p {
+        ForwardRulePhase::AcceptEstablishedRelated => 1 << 0,
+        ForwardRulePhase::DropCtInvalid => 1 << 1,
+        ForwardRulePhase::DropUntrustedToProtected => 1 << 2,
+        ForwardRulePhase::DropNonMgmtToMgmt => 1 << 3,
+        ForwardRulePhase::DropNonMgmtLateralMgmtPorts => 1 << 4,
+        ForwardRulePhase::AcceptProtectedPmtu => 1 << 5,
+        ForwardRulePhase::AcceptMgmtToLabSshK3s => 1 << 6,
+        ForwardRulePhase::AcceptHomeToLabHttps => 1 << 7,
+        ForwardRulePhase::AcceptIotGuestHttpsEgress => 1 << 8,
+        ForwardRulePhase::AcceptHomeWebEgress => 1 << 9,
+        ForwardRulePhase::FinalCounterDrop => 1 << 10,
+    }
+}
+
+/// Pure deterministic `chain forward` rule phase schedule used directly by `render_home_gateway_nftables`.
+pub const fn forward_chain_schedule(
+    allow_mgmt_to_lab_ssh_k3s: bool,
+    allow_home_to_lab_https: bool,
+    allow_https_egress_from_iot_guest: bool,
+) -> ([ForwardRulePhase; MAX_FORWARD_RULE_PHASES], usize) {
+    let mut phases = [ForwardRulePhase::FinalCounterDrop; MAX_FORWARD_RULE_PHASES];
+    phases[0] = ForwardRulePhase::AcceptEstablishedRelated;
+    phases[1] = ForwardRulePhase::DropCtInvalid;
+    phases[2] = ForwardRulePhase::DropUntrustedToProtected;
+    phases[3] = ForwardRulePhase::DropNonMgmtToMgmt;
+    phases[4] = ForwardRulePhase::DropNonMgmtLateralMgmtPorts;
+    phases[5] = ForwardRulePhase::AcceptProtectedPmtu;
+    let mut len = 6;
+    if allow_mgmt_to_lab_ssh_k3s {
+        phases[len] = ForwardRulePhase::AcceptMgmtToLabSshK3s;
+        len += 1;
+    }
+    if allow_home_to_lab_https {
+        phases[len] = ForwardRulePhase::AcceptHomeToLabHttps;
+        len += 1;
+    }
+    if allow_https_egress_from_iot_guest {
+        phases[len] = ForwardRulePhase::AcceptIotGuestHttpsEgress;
+        len += 1;
+    }
+    phases[len] = ForwardRulePhase::AcceptHomeWebEgress;
+    len += 1;
+    phases[len] = ForwardRulePhase::FinalCounterDrop;
+    len += 1;
+    (phases, len)
+}
+
+/// Verifies `chain forward` rule-ordering invariants:
+/// - No duplicate phases and `FinalCounterDrop` is strictly last.
+/// - `ct state invalid drop` precedes zone boundary drops.
+/// - `untrusted -> protected`, `!= mgmt -> mgmt`, and lateral management-port drops strictly precede
+///   forwarded PMTU accepts and all application/egress accepts.
+pub fn verify_forward_phase_order(phases: &[ForwardRulePhase]) -> bool {
+    if phases.is_empty() || phases[phases.len() - 1] != ForwardRulePhase::FinalCounterDrop {
+        return false;
+    }
+    let mut seen_mask: u16 = 0;
+    let mut ct_invalid_idx: Option<usize> = None;
+    let mut untrusted_drop_idx: Option<usize> = None;
+    let mut mgmt_drop_idx: Option<usize> = None;
+    let mut lateral_mgmt_drop_idx: Option<usize> = None;
+    let mut pmtu_idx: Option<usize> = None;
+    let mut first_forward_accept_idx: Option<usize> = None;
+
+    let mut i = 0;
+    while i < phases.len() {
+        let p = phases[i];
+        let bit = forward_phase_bit(p);
+        if (seen_mask & bit) != 0 {
+            return false;
+        }
+        seen_mask |= bit;
+        match p {
+            ForwardRulePhase::AcceptEstablishedRelated => {}
+            ForwardRulePhase::DropCtInvalid => ct_invalid_idx = Some(i),
+            ForwardRulePhase::DropUntrustedToProtected => untrusted_drop_idx = Some(i),
+            ForwardRulePhase::DropNonMgmtToMgmt => mgmt_drop_idx = Some(i),
+            ForwardRulePhase::DropNonMgmtLateralMgmtPorts => lateral_mgmt_drop_idx = Some(i),
+            ForwardRulePhase::AcceptProtectedPmtu => {
+                pmtu_idx = Some(i);
+                if first_forward_accept_idx.is_none() {
+                    first_forward_accept_idx = Some(i);
+                }
+            }
+            ForwardRulePhase::AcceptMgmtToLabSshK3s
+            | ForwardRulePhase::AcceptHomeToLabHttps
+            | ForwardRulePhase::AcceptIotGuestHttpsEgress
+            | ForwardRulePhase::AcceptHomeWebEgress => {
+                if first_forward_accept_idx.is_none() {
+                    first_forward_accept_idx = Some(i);
+                }
+            }
+            ForwardRulePhase::FinalCounterDrop => {}
+        }
+        i += 1;
+    }
+
+    let (Some(ct_inv), Some(untrusted_drop), Some(mgmt_drop), Some(lateral_drop), Some(pmtu)) = (
+        ct_invalid_idx,
+        untrusted_drop_idx,
+        mgmt_drop_idx,
+        lateral_mgmt_drop_idx,
+        pmtu_idx,
+    ) else {
+        return false;
+    };
+
+    if !(ct_inv < untrusted_drop
+        && untrusted_drop < pmtu
+        && mgmt_drop < pmtu
+        && lateral_drop < pmtu)
+    {
+        return false;
+    }
+    if let Some(first_acc) = first_forward_accept_idx
+        && (ct_inv >= first_acc
+            || untrusted_drop >= first_acc
+            || mgmt_drop >= first_acc
+            || lateral_drop >= first_acc)
+    {
+        return false;
+    }
+    true
+}
+
 /// Render a declarative, dual-stack (`inet`: IPv4 + IPv6) Linux `nftables` ruleset
 /// scoped strictly to `table inet veil_home_boundary`.
 ///
@@ -262,6 +547,19 @@ fn zone_iface(spec: &LanBoundarySpec, zone: SecurityZone) -> &str {
 /// - Zero mutations outside `table inet veil_home_boundary`
 pub fn render_home_gateway_nftables(spec: &LanBoundarySpec) -> Result<String, String> {
     validate_lan_boundary_spec(spec)?;
+
+    let (in_phases, in_len) = input_chain_schedule(spec.allow_dns_to_gateway);
+    if !verify_input_phase_order(&in_phases[..in_len]) {
+        return Err("internal invariant failure: invalid input chain phase order".to_owned());
+    }
+    let (fwd_phases, fwd_len) = forward_chain_schedule(
+        spec.allow_mgmt_to_lab_ssh_k3s,
+        spec.allow_home_to_lab_https,
+        spec.allow_https_egress_from_iot_guest,
+    );
+    if !verify_forward_phase_order(&fwd_phases[..fwd_len]) {
+        return Err("internal invariant failure: invalid forward chain phase order".to_owned());
+    }
 
     let dmz_if = zone_iface(spec, SecurityZone::PublicDmz);
     let iot_if = zone_iface(spec, SecurityZone::Iot);
@@ -288,90 +586,161 @@ pub fn render_home_gateway_nftables(spec: &LanBoundarySpec) -> Result<String, St
     out.push_str(&format!("table inet {NFT_TABLE_NAME} {{\n"));
     out.push_str("    chain input {\n");
     out.push_str("        type filter hook input priority 0; policy drop;\n");
-    out.push_str("        iifname \"lo\" accept\n");
-    out.push_str("        ct state established,related accept\n");
-    out.push_str("        # Accept stateless/multicast IPv6 NDP (hoplimit=255) BEFORE ct state invalid drop\n");
-    out.push_str("        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
-    out.push_str(&format!(
-        "        iifname \"{dmz_if}\" ip6 hoplimit 255 icmpv6 type nd-router-advert accept\n"
-    ));
-    out.push_str("        ct state invalid drop\n");
-    out.push_str(
-        "        icmpv6 type { packet-too-big, time-exceeded, parameter-problem } accept\n",
-    );
-    out.push_str(
-        "        icmp type { destination-unreachable, time-exceeded, echo-request } accept\n",
-    );
-    out.push_str(&format!(
-        "        iifname \"{mgmt_if}\" tcp dport 22 accept\n"
-    ));
-    out.push_str(&format!(
-        "        iifname {untrusted_set} tcp dport {{ {mgmt_ports} }} counter drop\n"
-    ));
-    out.push_str(&format!(
-        "        iifname {untrusted_set} udp dport {{ {mgmt_ports} }} counter drop\n"
-    ));
-    if spec.allow_dns_to_gateway {
-        out.push_str(&format!(
-            "        iifname {internal_dns_set} udp dport 53 accept\n"
-        ));
-        out.push_str(&format!(
-            "        iifname {internal_dns_set} tcp dport 53 accept\n"
-        ));
+    for &phase in &in_phases[..in_len] {
+        match phase {
+            InputRulePhase::AcceptLoopback => {
+                out.push_str("        iifname \"lo\" accept\n");
+            }
+            InputRulePhase::AcceptEstablishedRelated => {
+                out.push_str("        ct state established,related accept\n");
+            }
+            InputRulePhase::AcceptIpv6NdpStateless => {
+                out.push_str("        # Accept stateless/multicast IPv6 NDP (hoplimit=255) BEFORE ct state invalid drop\n");
+                out.push_str("        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
+            }
+            InputRulePhase::AcceptIpv6NdpDmzRa => {
+                out.push_str(&format!(
+                    "        iifname \"{dmz_if}\" ip6 hoplimit 255 icmpv6 type nd-router-advert accept\n"
+                ));
+            }
+            InputRulePhase::DropCtInvalid => {
+                out.push_str("        ct state invalid drop\n");
+            }
+            InputRulePhase::AcceptIcmpPmtuAndDiag => {
+                out.push_str(
+                    "        icmpv6 type { packet-too-big, time-exceeded, parameter-problem } accept\n",
+                );
+                out.push_str(
+                    "        icmp type { destination-unreachable, time-exceeded, echo-request } accept\n",
+                );
+            }
+            InputRulePhase::AcceptMgmtSsh => {
+                out.push_str(&format!(
+                    "        iifname \"{mgmt_if}\" tcp dport 22 accept\n"
+                ));
+            }
+            InputRulePhase::DropUntrustedMgmtPorts => {
+                out.push_str(&format!(
+                    "        iifname {untrusted_set} tcp dport {{ {mgmt_ports} }} counter drop\n"
+                ));
+                out.push_str(&format!(
+                    "        iifname {untrusted_set} udp dport {{ {mgmt_ports} }} counter drop\n"
+                ));
+            }
+            InputRulePhase::AcceptInternalDns => {
+                out.push_str(&format!(
+                    "        iifname {internal_dns_set} udp dport 53 accept\n"
+                ));
+                out.push_str(&format!(
+                    "        iifname {internal_dns_set} tcp dport 53 accept\n"
+                ));
+            }
+            InputRulePhase::FinalCounterDrop => {
+                out.push_str("        counter drop\n");
+            }
+        }
     }
-    out.push_str("        counter drop\n");
     out.push_str("    }\n\n");
 
     out.push_str("    chain forward {\n");
     out.push_str("        type filter hook forward priority 0; policy drop;\n");
-    out.push_str("        ct state established,related accept\n");
-    out.push_str("        ct state invalid drop\n");
-    out.push_str("        # Hard deny untrusted zones (Public/IoT/Guest) -> Protected zones (Home/Lab/Mgmt)\n");
-    out.push_str(&format!(
-        "        iifname {untrusted_set} oifname {protected_set} counter drop\n"
-    ));
-    out.push_str(&format!(
-        "        iifname != \"{mgmt_if}\" oifname \"{mgmt_if}\" counter drop\n"
-    ));
-    out.push_str(
-        "        # Explicit lateral management port block across non-management zones (IPv4 & IPv6)\n",
-    );
-    out.push_str(&format!(
-        "        iifname != \"{mgmt_if}\" oifname \"{lab_if}\" tcp dport {{ {mgmt_ports} }} counter drop\n"
-    ));
-    out.push_str(&format!(
-        "        iifname != \"{mgmt_if}\" oifname \"{lab_if}\" udp dport {{ {mgmt_ports} }} counter drop\n"
-    ));
-    out.push_str("        # Preserve IPv6/IPv4 PMTU for protected zones (excluding unsolicited traffic into mgmt)\n");
-    out.push_str(&format!(
-        "        iifname {protected_set} oifname != \"{mgmt_if}\" icmpv6 type {{ packet-too-big, time-exceeded, parameter-problem }} accept\n"
-    ));
-    out.push_str(&format!(
-        "        iifname {protected_set} oifname != \"{mgmt_if}\" icmp type {{ destination-unreachable, time-exceeded }} accept\n"
-    ));
-    if spec.allow_mgmt_to_lab_ssh_k3s {
-        out.push_str(&format!(
-            "        iifname \"{mgmt_if}\" oifname \"{lab_if}\" tcp dport {{ 22, 6443 }} counter accept\n"
-        ));
+    for &phase in &fwd_phases[..fwd_len] {
+        match phase {
+            ForwardRulePhase::AcceptEstablishedRelated => {
+                out.push_str("        ct state established,related accept\n");
+            }
+            ForwardRulePhase::DropCtInvalid => {
+                out.push_str("        ct state invalid drop\n");
+            }
+            ForwardRulePhase::DropUntrustedToProtected => {
+                out.push_str("        # Hard deny untrusted zones (Public/IoT/Guest) -> Protected zones (Home/Lab/Mgmt)\n");
+                out.push_str(&format!(
+                    "        iifname {untrusted_set} oifname {protected_set} counter drop\n"
+                ));
+            }
+            ForwardRulePhase::DropNonMgmtToMgmt => {
+                out.push_str(&format!(
+                    "        iifname != \"{mgmt_if}\" oifname \"{mgmt_if}\" counter drop\n"
+                ));
+            }
+            ForwardRulePhase::DropNonMgmtLateralMgmtPorts => {
+                out.push_str(
+                    "        # Explicit lateral management port block across non-management zones (IPv4 & IPv6)\n",
+                );
+                out.push_str(&format!(
+                    "        iifname != \"{mgmt_if}\" oifname \"{lab_if}\" tcp dport {{ {mgmt_ports} }} counter drop\n"
+                ));
+                out.push_str(&format!(
+                    "        iifname != \"{mgmt_if}\" oifname \"{lab_if}\" udp dport {{ {mgmt_ports} }} counter drop\n"
+                ));
+            }
+            ForwardRulePhase::AcceptProtectedPmtu => {
+                out.push_str("        # Preserve IPv6/IPv4 PMTU for protected zones (excluding unsolicited traffic into mgmt)\n");
+                out.push_str(&format!(
+                    "        iifname {protected_set} oifname != \"{mgmt_if}\" icmpv6 type {{ packet-too-big, time-exceeded, parameter-problem }} accept\n"
+                ));
+                out.push_str(&format!(
+                    "        iifname {protected_set} oifname != \"{mgmt_if}\" icmp type {{ destination-unreachable, time-exceeded }} accept\n"
+                ));
+            }
+            ForwardRulePhase::AcceptMgmtToLabSshK3s => {
+                out.push_str(&format!(
+                    "        iifname \"{mgmt_if}\" oifname \"{lab_if}\" tcp dport {{ 22, 6443 }} counter accept\n"
+                ));
+            }
+            ForwardRulePhase::AcceptHomeToLabHttps => {
+                out.push_str(&format!(
+                    "        iifname \"{home_if}\" oifname \"{lab_if}\" tcp dport 443 counter accept\n"
+                ));
+            }
+            ForwardRulePhase::AcceptIotGuestHttpsEgress => {
+                out.push_str(&format!(
+                    "        iifname {{ \"{iot_if}\", \"{guest_if}\" }} oifname \"{dmz_if}\" tcp dport 443 counter accept\n"
+                ));
+            }
+            ForwardRulePhase::AcceptHomeWebEgress => {
+                out.push_str(&format!(
+                    "        iifname \"{home_if}\" oifname \"{dmz_if}\" tcp dport {{ 80, 443 }} counter accept\n"
+                ));
+            }
+            ForwardRulePhase::FinalCounterDrop => {
+                out.push_str("        counter drop\n");
+            }
+        }
     }
-    if spec.allow_home_to_lab_https {
-        out.push_str(&format!(
-            "        iifname \"{home_if}\" oifname \"{lab_if}\" tcp dport 443 counter accept\n"
-        ));
-    }
-    if spec.allow_https_egress_from_iot_guest {
-        out.push_str(&format!(
-            "        iifname {{ \"{iot_if}\", \"{guest_if}\" }} oifname \"{dmz_if}\" tcp dport 443 counter accept\n"
-        ));
-    }
-    out.push_str(&format!(
-        "        iifname \"{home_if}\" oifname \"{dmz_if}\" tcp dport {{ 80, 443 }} counter accept\n"
-    ));
-    out.push_str("        counter drop\n");
     out.push_str("    }\n");
     out.push_str("}\n");
 
     Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadmanRollbackAction {
+    /// Pre-apply snapshot exists (`backup_snapshot_bytes > 0`): flush and reload snapshot atomically.
+    RestoreSnapshot,
+    /// No prior table existed (`backup_snapshot_bytes == 0`): delete the newly created table (never fail-open on empty flush).
+    DeleteTable,
+}
+
+/// Pure deadman rollback decision selector: restores prior snapshot whenever non-empty and deletes
+/// the table only when no prior table existed, never leaving an empty flushed table in place.
+pub const fn decide_deadman_rollback_action(backup_snapshot_bytes: u64) -> DeadmanRollbackAction {
+    if backup_snapshot_bytes > 0 {
+        DeadmanRollbackAction::RestoreSnapshot
+    } else {
+        DeadmanRollbackAction::DeleteTable
+    }
+}
+
+fn render_deadman_rollback_branch_cmd(action: DeadmanRollbackAction) -> String {
+    match action {
+        DeadmanRollbackAction::RestoreSnapshot => {
+            format!("nft flush table inet {NFT_TABLE_NAME} && nft -f <backup.nft>")
+        }
+        DeadmanRollbackAction::DeleteTable => {
+            format!("nft delete table inet {NFT_TABLE_NAME}")
+        }
+    }
 }
 
 /// Render a non-destructive deadman auto-restore plan that snapshots any pre-existing table,
@@ -379,6 +748,8 @@ pub fn render_home_gateway_nftables(spec: &LanBoundarySpec) -> Result<String, St
 /// confirmation (deleting the table only if no prior table existed, avoiding fail-open).
 pub fn render_deadman_restore_plan(spec: &LanBoundarySpec) -> Result<Value, String> {
     validate_lan_boundary_spec(spec)?;
+    let non_empty_cmd = render_deadman_rollback_branch_cmd(decide_deadman_rollback_action(1));
+    let empty_cmd = render_deadman_rollback_branch_cmd(decide_deadman_rollback_action(0));
     Ok(json!({
         "schema_version": LAN_BOUNDARY_SCHEMA_V1,
         "table": format!("inet {NFT_TABLE_NAME}"),
@@ -387,7 +758,7 @@ pub fn render_deadman_restore_plan(spec: &LanBoundarySpec) -> Result<Value, Stri
         "apply_cmd": "nft -f <ruleset.nft>",
         "deadman_timeout_secs": spec.deadman_restore_secs,
         "rollback_cmd": format!(
-            "if [ -s <backup.nft> ]; then nft flush table inet {NFT_TABLE_NAME} && nft -f <backup.nft>; else nft delete table inet {NFT_TABLE_NAME}; fi"
+            "if [ -s <backup.nft> ]; then {non_empty_cmd}; else {empty_cmd}; fi"
         ),
         "touches_host_ufw": false,
         "touches_physical_router": false,
@@ -807,59 +1178,91 @@ pub fn default_home_reachability_matrix() -> Vec<ReachabilityCase> {
         .collect()
 }
 
-/// Deterministic pure-Rust policy model evaluation strictly aligned with `render_home_gateway_nftables`.
-pub fn policy_allows_case(spec: &LanBoundarySpec, c: &ReachabilityCase) -> bool {
-    if c.proto == TransportProto::Icmpv6Ndp {
+/// Allocation-free pure policy decision kernel invoked directly by `policy_allows_case`
+/// and formally verified via Kani across all zones, IP families, protocols, and ports.
+#[allow(clippy::too_many_arguments)]
+pub fn policy_allows_flow(
+    protected_mgmt_ports: &[u16],
+    allow_mgmt_to_lab_ssh_k3s: bool,
+    allow_home_to_lab_https: bool,
+    allow_https_egress_from_iot_guest: bool,
+    src: SecurityZone,
+    dst: SecurityZone,
+    family: IpFamily,
+    proto: TransportProto,
+    dst_port: u16,
+) -> bool {
+    if proto == TransportProto::Icmpv6Ndp {
         // NDP is strictly link-local (same segment / gateway input, never routed across zones).
-        return c.family == IpFamily::Ipv6 && c.src == c.dst;
+        return family == IpFamily::Ipv6 && src == dst;
     }
-    if c.proto == TransportProto::Icmpv6Pmtu {
+    if proto == TransportProto::Icmpv6Pmtu {
         // Forwarded PMTU allowed only from protected zones to non-management zones (matching nft forward).
-        return c.family == IpFamily::Ipv6
-            && c.src.is_protected()
-            && c.dst != SecurityZone::Management;
+        return family == IpFamily::Ipv6 && src.is_protected() && dst != SecurityZone::Management;
     }
-    if c.src.is_untrusted() && c.dst.is_protected() {
+    if src.is_untrusted() && dst.is_protected() {
         return false;
     }
-    if c.src != SecurityZone::Management && c.dst == SecurityZone::Management {
+    if src != SecurityZone::Management && dst == SecurityZone::Management {
         return false;
     }
-    if c.src != SecurityZone::Management
-        && c.dst == SecurityZone::LabCluster
-        && spec.protected_mgmt_ports.contains(&c.dst_port)
+    let mut is_protected_mgmt_port = false;
+    let mut i = 0;
+    while i < protected_mgmt_ports.len() {
+        if protected_mgmt_ports[i] == dst_port {
+            is_protected_mgmt_port = true;
+            break;
+        }
+        i += 1;
+    }
+    if src != SecurityZone::Management && dst == SecurityZone::LabCluster && is_protected_mgmt_port
     {
         return false;
     }
-    if c.src == SecurityZone::Management
-        && c.dst == SecurityZone::LabCluster
-        && c.proto == TransportProto::Tcp
-        && matches!(c.dst_port, 22 | 6443)
+    if src == SecurityZone::Management
+        && dst == SecurityZone::LabCluster
+        && proto == TransportProto::Tcp
+        && matches!(dst_port, 22 | 6443)
     {
-        return spec.allow_mgmt_to_lab_ssh_k3s;
+        return allow_mgmt_to_lab_ssh_k3s;
     }
-    if c.src == SecurityZone::HomeLan
-        && c.dst == SecurityZone::LabCluster
-        && c.proto == TransportProto::Tcp
-        && c.dst_port == 443
+    if src == SecurityZone::HomeLan
+        && dst == SecurityZone::LabCluster
+        && proto == TransportProto::Tcp
+        && dst_port == 443
     {
-        return spec.allow_home_to_lab_https;
+        return allow_home_to_lab_https;
     }
-    if matches!(c.src, SecurityZone::Iot | SecurityZone::Guest)
-        && c.dst == SecurityZone::PublicDmz
-        && c.proto == TransportProto::Tcp
-        && c.dst_port == 443
+    if matches!(src, SecurityZone::Iot | SecurityZone::Guest)
+        && dst == SecurityZone::PublicDmz
+        && proto == TransportProto::Tcp
+        && dst_port == 443
     {
-        return spec.allow_https_egress_from_iot_guest;
+        return allow_https_egress_from_iot_guest;
     }
-    if c.src == SecurityZone::HomeLan
-        && c.dst == SecurityZone::PublicDmz
-        && c.proto == TransportProto::Tcp
-        && matches!(c.dst_port, 80 | 443)
+    if src == SecurityZone::HomeLan
+        && dst == SecurityZone::PublicDmz
+        && proto == TransportProto::Tcp
+        && matches!(dst_port, 80 | 443)
     {
         return true;
     }
     false
+}
+
+/// Deterministic pure-Rust policy model evaluation strictly aligned with `render_home_gateway_nftables`.
+pub fn policy_allows_case(spec: &LanBoundarySpec, c: &ReachabilityCase) -> bool {
+    policy_allows_flow(
+        &spec.protected_mgmt_ports,
+        spec.allow_mgmt_to_lab_ssh_k3s,
+        spec.allow_home_to_lab_https,
+        spec.allow_https_egress_from_iot_guest,
+        c.src,
+        c.dst,
+        c.family,
+        c.proto,
+        c.dst_port,
+    )
 }
 
 pub fn evaluate_reachability_matrix(
