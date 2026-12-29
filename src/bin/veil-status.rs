@@ -1,14 +1,21 @@
 //! Lightweight Pure-Rust unified L1-L7 observability & short-TTL exception CLI (`veil-status`).
 
+#[allow(dead_code)]
+#[path = "../resilience/ab_deploy_ops.rs"]
+mod ab_deploy_ops;
 #[path = "../resilience/breakglass_ops.rs"]
 mod breakglass_ops;
 #[path = "../resilience/deadman_ops.rs"]
 mod deadman_ops;
+#[allow(dead_code)]
+#[path = "../resilience/dr_ops.rs"]
+mod dr_ops;
 #[path = "../resilience/home_bridge.rs"]
 mod home_bridge;
 #[path = "../resilience/status_ops.rs"]
 mod status_ops;
 
+use ab_deploy_ops::AbDeployStateV1;
 use breakglass_ops::{
     BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
     BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state,
@@ -19,10 +26,12 @@ use deadman_ops::{
     build_zero_secret_alert, evaluate_deadman_heartbeat, issue_deadman_heartbeat,
     post_webhook_alert,
 };
+use dr_ops::DrDrillReportV1;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use home_bridge::{
-    HomeBridgeExportOptions, HomeBridgeSnapshotV1, export_home_bridge_snapshot,
-    validate_home_bridge_snapshot,
+    BridgeAbDeploySummary, BridgeBreakGlassSummary, BridgeDrSummary, BridgeSlaSummary,
+    HomeBridgeExportOptions, HomeBridgeSnapshotV1, HomeBridgeTelemetryV1_1,
+    export_home_bridge_snapshot, export_home_bridge_snapshot_v1_1, validate_home_bridge_snapshot,
 };
 use status_ops::{
     LayerHealth, MAX_STATE_FILE_BYTES, TempExceptionGrant, TempExceptionIssueRequest,
@@ -51,6 +60,8 @@ Usage:
   veil-status --version | -V
   veil-status check --state-dir PATH [--json] [--now-unix TS]
   veil-status bridge export --state-dir PATH --host-id ID --release-version VER --binary-sha256 HEX
+                        [--schema-v1-1] [--breakglass-ledger PATH] [--breakglass-public-hex-file PATH]
+                        [--ab-state PATH] [--dr-report PATH] [--sla-json PATH]
                         [--secret-hex-file PATH] [--out PATH] [--now-unix TS]
   veil-status bridge validate --input PATH (--public-hex-file PATH | --allow-unsigned)
                         [--max-age-secs SECS] [--now-unix TS] [--json]
@@ -312,6 +323,12 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let mut release_version: Option<String> = None;
                     let mut binary_sha256: Option<String> = None;
                     let mut secret_hex_file: Option<PathBuf> = None;
+                    let mut schema_v1_1 = false;
+                    let mut breakglass_ledger: Option<PathBuf> = None;
+                    let mut breakglass_pub_file: Option<PathBuf> = None;
+                    let mut ab_state_file: Option<PathBuf> = None;
+                    let mut dr_report_file: Option<PathBuf> = None;
+                    let mut sla_json_file: Option<PathBuf> = None;
                     let mut out: Option<PathBuf> = None;
                     let mut now_unix: Option<u64> = None;
                     let mut i = 2;
@@ -336,6 +353,33 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                     "--secret-hex-file",
                                 )?));
                             }
+                            "--schema-v1-1" => schema_v1_1 = true,
+                            "--breakglass-ledger" => {
+                                breakglass_ledger = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-ledger",
+                                )?));
+                            }
+                            "--breakglass-public-hex-file" => {
+                                breakglass_pub_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-public-hex-file",
+                                )?));
+                            }
+                            "--ab-state" => {
+                                ab_state_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--ab-state")?));
+                            }
+                            "--dr-report" => {
+                                dr_report_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--dr-report")?));
+                            }
+                            "--sla-json" => {
+                                sla_json_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--sla-json")?));
+                            }
                             "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
                             "--now-unix" => {
                                 now_unix = Some(
@@ -348,6 +392,18 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         }
                         i += 1;
                     }
+                    if !schema_v1_1
+                        && (breakglass_ledger.is_some()
+                            || breakglass_pub_file.is_some()
+                            || ab_state_file.is_some()
+                            || dr_report_file.is_some()
+                            || sla_json_file.is_some())
+                    {
+                        return Err(
+                            "v1.1 telemetry flags (--breakglass-ledger, --ab-state, --dr-report, --sla-json) require --schema-v1-1"
+                                .to_owned(),
+                        );
+                    }
                     let dir = state_dir.ok_or_else(|| "--state-dir is required".to_owned())?;
                     let now = now_unix.unwrap_or_else(now_unix_secs);
                     let summary = inspect_stack_status(&dir, now)?;
@@ -355,19 +411,110 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         Some(p) => Some(load_secret_signing_key(&p)?),
                         None => None,
                     };
-                    let snap = export_home_bridge_snapshot(
-                        &summary,
-                        HomeBridgeExportOptions {
-                            host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
-                            host_os: env::consts::OS.to_owned(),
-                            host_arch: env::consts::ARCH.to_owned(),
-                            release_version: release_version
-                                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
-                            binary_sha256: binary_sha256
-                                .ok_or_else(|| "--binary-sha256 is required".to_owned())?,
-                        },
-                        sk.as_ref(),
-                    )?;
+                    let export_opts = HomeBridgeExportOptions {
+                        host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
+                        host_os: env::consts::OS.to_owned(),
+                        host_arch: env::consts::ARCH.to_owned(),
+                        release_version: release_version
+                            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+                        binary_sha256: binary_sha256
+                            .ok_or_else(|| "--binary-sha256 is required".to_owned())?,
+                    };
+                    let snap = if schema_v1_1 {
+                        let breakglass = match breakglass_ledger {
+                            Some(bg_path) => {
+                                // Ensure regular non-symlink file exists first.
+                                let _ = read_regular_string_strict(&bg_path, MAX_STATE_FILE_BYTES)?;
+                                let bg_vk = match &breakglass_pub_file {
+                                    Some(pp) => {
+                                        let pk_raw =
+                                            read_regular_string_strict(pp, MAX_KEY_FILE_BYTES)?;
+                                        VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                                            .map_err(|_| "invalid Ed25519 public key".to_owned())?
+                                    }
+                                    None => sk.as_ref().map(SigningKey::verifying_key).ok_or_else(
+                                        || {
+                                            "--breakglass-ledger requires --breakglass-public-hex-file or --secret-hex-file"
+                                                .to_owned()
+                                        },
+                                    )?,
+                                };
+                                match load_breakglass_ledger(&bg_path, false).and_then(|entries| {
+                                    evaluate_breakglass_state(&entries, &bg_vk, now)
+                                }) {
+                                    Ok(st) => Some(BridgeBreakGlassSummary {
+                                        active_count: st.active_count,
+                                        expired_count: st.expired_count,
+                                        revoked_count: st.revoked_count,
+                                        chain_valid: true,
+                                    }),
+                                    Err(_) => Some(BridgeBreakGlassSummary {
+                                        active_count: 0,
+                                        expired_count: 0,
+                                        revoked_count: 0,
+                                        chain_valid: false,
+                                    }),
+                                }
+                            }
+                            None => None,
+                        };
+                        let ab_deploy = match ab_state_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --ab-state JSON: {e}"))?;
+                                let st = AbDeployStateV1::from_json_value(&val)?;
+                                Some(BridgeAbDeploySummary {
+                                    active_slot: st.active_slot.as_str().to_owned(),
+                                    active_version: st.active_version,
+                                    rollback_count: st.rollback_count,
+                                    last_rollback_ms: st.last_rollback_ms,
+                                    boot_loop_guarded: st.max_consecutive_rollbacks > 0
+                                        && !st.boot_loop_tripped,
+                                })
+                            }
+                            None => None,
+                        };
+                        let dr = match dr_report_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --dr-report JSON: {e}"))?;
+                                let rep = DrDrillReportV1::from_json_value(&val)?;
+                                Some(BridgeDrSummary {
+                                    last_verified_unix: rep.verified_at_unix,
+                                    rpo_secs: rep.rpo_secs,
+                                    rto_ms: rep.rto_ms,
+                                    revoked_lost_key_rejected: rep.lost_key_rejected
+                                        && rep.restored_ok,
+                                })
+                            }
+                            None => None,
+                        };
+                        let sla = match sla_json_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --sla-json: {e}"))?;
+                                Some(BridgeSlaSummary::from_input_json_value(&val)?)
+                            }
+                            None => None,
+                        };
+                        export_home_bridge_snapshot_v1_1(
+                            &summary,
+                            export_opts,
+                            HomeBridgeTelemetryV1_1 {
+                                breakglass,
+                                ab_deploy,
+                                dr,
+                                sla,
+                                recovery_guide: None,
+                            },
+                            sk.as_ref(),
+                        )?
+                    } else {
+                        export_home_bridge_snapshot(&summary, export_opts, sk.as_ref())?
+                    };
                     let serialized = serde_json::to_string_pretty(&snap.to_json_value())
                         .map_err(|e| e.to_string())?;
                     if let Some(out_path) = out {
@@ -452,7 +599,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                             "{}",
                             serde_json::json!({
                                 "valid": res.is_ok(),
-                                "schema_version": home_bridge::BRIDGE_SCHEMA_V1,
+                                "schema_version": res
+                                    .as_ref()
+                                    .ok()
+                                    .map(|s| s.schema_version.as_str())
+                                    .unwrap_or(home_bridge::BRIDGE_SCHEMA_V1),
                                 "host_id": res.as_ref().ok().map(|s| s.host_id.as_str()),
                                 "overall_health": res.as_ref().ok().map(|s| s.overall_health.as_str()),
                                 "error": res.as_ref().err(),
@@ -1850,6 +2001,193 @@ mod tests {
                 "--now-unix".into(),
                 "1800000400".into(),
                 "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+
+        // Lv 67: Bridge v1.1 export & validate CLI roundtrip with breakglass, ab-state, dr-report, sla-json.
+        let bg_v11_ledger = base.join("bg-v11.jsonl");
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-v11-1".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.diag".into(),
+                "--reason".into(),
+                "emergency latency inspection".into(),
+                "--ttl-secs".into(),
+                "300".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let ab_state_json = base.join("ab-state.json");
+        fs::write(
+            &ab_state_json,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "veil-ab-deploy-state.v1",
+                "bin_name": "veil-proxy",
+                "active_slot": "slot_b",
+                "active_version": "0.24.0",
+                "active_sha256": "a".repeat(64),
+                "previous_slot": "slot_a",
+                "previous_version": "0.23.0",
+                "previous_sha256": "b".repeat(64),
+                "rollback_count": 1,
+                "consecutive_rollbacks": 0,
+                "max_consecutive_rollbacks": 3,
+                "last_rollback_ms": 95,
+                "boot_loop_tripped": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dr_rep_json = base.join("dr-report.json");
+        fs::write(
+            &dr_rep_json,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "veil-dr-drill-report.v1",
+                "bundle_id": "dr-01",
+                "source_host_id": "mac-mini-hub",
+                "target_host_id": "linux-standby",
+                "verified_at_unix": 1799999950u64,
+                "restored_trust_epoch": 4,
+                "revoked_device_id": "lost-mb",
+                "revoked_key_id": "lost-k1",
+                "replacement_key_id": "standby-k2",
+                "policy_sha256": "c".repeat(64),
+                "audit_chain_tip_sha256": "d".repeat(64),
+                "audit_chain_seq": 19,
+                "audit_entries_lost": 0,
+                "restored_ok": true,
+                "lost_key_rejected": true,
+                "new_key_accepted": true,
+                "audit_chain_intact": true,
+                "secret_leaked_bytes": 0,
+                "rpo_secs": 10,
+                "rto_ms": 12
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sla_file = base.join("sla.json");
+        fs::write(
+            &sla_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "p50_latency_ms": 0.45,
+                "p99_latency_ms": 1.92,
+                "fp_rate_ppm": 0,
+                "rss_slope_kib_per_hour": -0.5,
+                "disk_usage_pct": 28.75
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Passing v1.1 flags without --schema-v1-1 must fail closed so v1 stays untouched.
+        assert!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--ab-state".into(),
+                ab_state_json.display().to_string(),
+            ])
+            .is_err()
+        );
+
+        let bridge_v11_out = base.join("bridge-v11.json");
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--ab-state".into(),
+                ab_state_json.display().to_string(),
+                "--dr-report".into(),
+                dr_rep_json.display().to_string(),
+                "--sla-json".into(),
+                sla_file.display().to_string(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_v11_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "validate".into(),
+                "--input".into(),
+                bridge_v11_out.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--max-age-secs".into(),
+                "300".into(),
+                "--now-unix".into(),
+                "1800000030".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let raw_v11 = fs::read_to_string(&bridge_v11_out).unwrap();
+        let parsed_v11: serde_json::Value = serde_json::from_str(&raw_v11).unwrap();
+        assert_eq!(parsed_v11["schema_version"], "veil-home-bridge.v1.1");
+        assert_eq!(parsed_v11["breakglass"]["active_count"], 1);
+        assert_eq!(parsed_v11["ab_deploy"]["active_slot"], "slot_b");
+        assert_eq!(parsed_v11["dr"]["revoked_lost_key_rejected"], true);
+        assert_eq!(parsed_v11["sla"]["p99_latency_ms_x1000"], 1920);
+
+        // 1-byte tamper in v1.1 SLA telemetry must fail validation (exit code 3).
+        let tampered_v11 = base.join("bridge-v11-tampered.json");
+        fs::write(
+            &tampered_v11,
+            raw_v11.replacen("\"rollback_count\": 1", "\"rollback_count\": 0", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "validate".into(),
+                "--input".into(),
+                tampered_v11.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
             ])
             .unwrap(),
             3

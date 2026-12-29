@@ -148,6 +148,20 @@ USAGE:
                                       [--bridge-public-hex-file PATH] [--allow-unsigned-bridge]
                                       [--inject-fault none|btf_missing|seatbelt_broken|key_expired|signature_mismatch|openssl_too_old|bridge_tampered]
                                       [--now-unix TS] [--json]
+  veil-arena-resilience ab-deploy init --root DIR --name BIN --binary PATH --version VER --expected-sha256 HEX64 [--json]
+  veil-arena-resilience ab-deploy apply --root DIR --name BIN --binary PATH --version VER --expected-sha256 HEX64
+                                        [--health-arg ARG]... [--timeout-ms MS] [--clear-boot-loop] [--json]
+  veil-arena-resilience ab-deploy status --root DIR [--json]
+  veil-arena-resilience dr create-bundle --bundle-id ID --source-host-id HOST --policy-sha256 HEX64
+                                         --audit-tip-sha256 HEX64 --audit-seq N --trust-epoch N
+                                         --lost-device-id DEV --lost-key-id KEY
+                                         (--lost-public-hex-file PATH | --lost-public-hex HEX64)
+                                         --authority-key-id AUTH_KEY --authority-secret-hex-file PATH
+                                         --out PATH [--now-unix TS] [--json]
+  veil-arena-resilience dr execute-drill --bundle PATH --authority-public-hex-file PATH
+                                         --target-host-id HOST --target-state-dir DIR
+                                         --new-key-id KEY --new-secret-hex-file PATH
+                                         --lost-secret-hex-file PATH [--out PATH] [--now-unix TS] [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -3422,6 +3436,703 @@ fn cmd_systemd(args: &[String]) -> i32 {
     }
 }
 
+fn load_secret_key_0600_safe(path: &Path) -> Result<ed25519_dalek::SigningKey, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular secret key file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    if (fmeta.permissions().mode() & 0o777) != 0o600 {
+        return Err(format!(
+            "secret key file {} must have 0600 permissions (got {:04o})",
+            path.display(),
+            fmeta.permissions().mode() & 0o777
+        ));
+    }
+    if fmeta.len() > 1024 {
+        return Err(format!(
+            "secret key file {} exceeds 1024 B limit",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(1025)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > 1024 {
+        buf.fill(0);
+        std::hint::black_box(&mut buf);
+        return Err(format!(
+            "secret key file {} exceeds 1024 B limit",
+            path.display()
+        ));
+    }
+    let decoded = std::str::from_utf8(&buf)
+        .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
+        .and_then(|s| hex_decode(s.trim()));
+    buf.fill(0);
+    std::hint::black_box(&mut buf);
+    let mut raw = decoded?;
+    if raw.len() != 32 {
+        raw.fill(0);
+        std::hint::black_box(&mut raw);
+        return Err("expected 32-byte (64-hex) Ed25519 secret seed".to_owned());
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    raw.fill(0);
+    std::hint::black_box(&mut raw);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&arr);
+    arr.fill(0);
+    std::hint::black_box(&mut arr);
+    Ok(sk)
+}
+
+fn load_public_key_regular(path: &Path) -> Result<ed25519_dalek::VerifyingKey, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular public key file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !fmeta.is_file() || fmeta.len() > 1024 {
+        return Err(format!("invalid public key file {}", path.display()));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(1025)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > 1024 {
+        return Err(format!("public key file {} exceeds 1024 B", path.display()));
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("UTF-8 {}: {e}", path.display()))?;
+    let raw = hex_decode(text.trim())?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "expected 32-byte (64-hex) Ed25519 public key".to_owned())?;
+    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+        .map_err(|_| "invalid Ed25519 public key".to_owned())
+}
+
+fn cmd_ab_deploy(args: &[String]) -> i32 {
+    use resilience::ab_deploy_ops::{
+        DEFAULT_HEALTH_TIMEOUT_MS, deploy_candidate, init_ab_root, load_ab_deploy_state,
+        reset_boot_loop_breaker,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("ab-deploy subcommand required: init | apply | status");
+        return 2;
+    };
+
+    match sub {
+        "init" => {
+            let mut root: Option<PathBuf> = None;
+            let mut bin_name: Option<String> = None;
+            let mut binary: Option<PathBuf> = None;
+            let mut version: Option<String> = None;
+            let mut expected_sha256: Option<String> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--root" | "--name" | "--binary" | "--version"
+                    | "--expected-sha256") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--root" => root = Some(PathBuf::from(val)),
+                            "--name" => bin_name = Some(val.clone()),
+                            "--binary" => binary = Some(PathBuf::from(val)),
+                            "--version" => version = Some(val.clone()),
+                            "--expected-sha256" => expected_sha256 = Some(val.clone()),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy init option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(root), Some(name), Some(bin), Some(ver), Some(sha)) =
+                (root, bin_name, binary, version, expected_sha256)
+            else {
+                eprintln!(
+                    "ab-deploy init requires --root, --name, --binary, --version, and --expected-sha256"
+                );
+                return 2;
+            };
+            match init_ab_root(&root, &name, &bin, &ver, &sha) {
+                Ok(state) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&state.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "AB_DEPLOY_INIT slot={} version={} sha256={}",
+                            state.active_slot.as_str(),
+                            state.active_version,
+                            state.active_sha256
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy init error: {e}");
+                    3
+                }
+            }
+        }
+        "apply" => {
+            let mut root: Option<PathBuf> = None;
+            let mut bin_name: Option<String> = None;
+            let mut binary: Option<PathBuf> = None;
+            let mut version: Option<String> = None;
+            let mut expected_sha256: Option<String> = None;
+            let mut health_args: Vec<String> = Vec::new();
+            let mut timeout_ms: u64 = DEFAULT_HEALTH_TIMEOUT_MS;
+            let mut clear_boot_loop = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--clear-boot-loop" => {
+                        clear_boot_loop = true;
+                        i += 1;
+                    }
+                    flag @ ("--root" | "--name" | "--binary" | "--version"
+                    | "--expected-sha256" | "--health-arg" | "--timeout-ms") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--root" => root = Some(PathBuf::from(val)),
+                            "--name" => bin_name = Some(val.clone()),
+                            "--binary" => binary = Some(PathBuf::from(val)),
+                            "--version" => version = Some(val.clone()),
+                            "--expected-sha256" => expected_sha256 = Some(val.clone()),
+                            "--health-arg" => health_args.push(val.clone()),
+                            "--timeout-ms" => match val.parse::<u64>() {
+                                Ok(ms) => timeout_ms = ms,
+                                Err(_) => {
+                                    eprintln!("invalid --timeout-ms: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy apply option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(root), Some(name), Some(bin), Some(ver), Some(sha)) =
+                (root, bin_name, binary, version, expected_sha256)
+            else {
+                eprintln!(
+                    "ab-deploy apply requires --root, --name, --binary, --version, and --expected-sha256"
+                );
+                return 2;
+            };
+            if health_args.is_empty() {
+                health_args.push("--version".to_owned());
+            }
+            if clear_boot_loop && let Err(e) = reset_boot_loop_breaker(&root) {
+                eprintln!("ab-deploy clear-boot-loop error: {e}");
+                return 3;
+            }
+            match deploy_candidate(&root, &name, &bin, &ver, &sha, &health_args, timeout_ms) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json_value()).unwrap()
+                        );
+                    } else if report.deployed {
+                        println!(
+                            "AB_DEPLOY_APPLIED slot={} version={} duration_ms={}",
+                            report.active_slot.as_str(),
+                            report.active_version,
+                            report.total_duration_ms
+                        );
+                    } else {
+                        eprintln!(
+                            "AB_DEPLOY_ROLLED_BACK active_slot={} active_version={} rollback_ms={} reason={}",
+                            report.active_slot.as_str(),
+                            report.active_version,
+                            report.rollback_duration_ms.unwrap_or(0),
+                            report.failure_reason.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    if report.deployed && !report.rolled_back {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy apply error: {e}");
+                    if e.contains("boot_loop_circuit_breaker_tripped") {
+                        1
+                    } else {
+                        3
+                    }
+                }
+            }
+        }
+        "status" => {
+            let mut root: Option<PathBuf> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--root" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for --root");
+                            return 2;
+                        };
+                        root = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy status option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(root) = root else {
+                eprintln!("ab-deploy status requires --root DIR");
+                return 2;
+            };
+            match load_ab_deploy_state(&root) {
+                Ok(state) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&state.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "AB_DEPLOY_STATUS slot={} version={} rollbacks={} consecutive={} boot_loop_tripped={}",
+                            state.active_slot.as_str(),
+                            state.active_version,
+                            state.rollback_count,
+                            state.consecutive_rollbacks,
+                            state.boot_loop_tripped
+                        );
+                    }
+                    if state.boot_loop_tripped { 1 } else { 0 }
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy status error: {e}");
+                    3
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown ab-deploy subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn cmd_dr(args: &[String]) -> i32 {
+    use resilience::dr_ops::{
+        DrBundleCreateRequest, create_dr_bundle, execute_dr_drill, write_dr_atomic_0600,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("dr subcommand required: create-bundle | execute-drill");
+        return 2;
+    };
+
+    let default_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    match sub {
+        "create-bundle" => {
+            let mut bundle_id: Option<String> = None;
+            let mut source_host_id: Option<String> = None;
+            let mut policy_sha256: Option<String> = None;
+            let mut audit_tip_sha256: Option<String> = None;
+            let mut audit_seq: Option<u64> = None;
+            let mut trust_epoch: Option<u64> = None;
+            let mut lost_device_id: Option<String> = None;
+            let mut lost_key_id: Option<String> = None;
+            let mut lost_public_hex_file: Option<PathBuf> = None;
+            let mut lost_public_hex: Option<String> = None;
+            let mut authority_key_id: Option<String> = None;
+            let mut authority_secret_file: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--bundle-id"
+                    | "--source-host-id"
+                    | "--policy-sha256"
+                    | "--audit-tip-sha256"
+                    | "--audit-seq"
+                    | "--trust-epoch"
+                    | "--lost-device-id"
+                    | "--lost-key-id"
+                    | "--lost-public-hex-file"
+                    | "--lost-public-hex"
+                    | "--authority-key-id"
+                    | "--authority-secret-hex-file"
+                    | "--out"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--bundle-id" => bundle_id = Some(val.clone()),
+                            "--source-host-id" => source_host_id = Some(val.clone()),
+                            "--policy-sha256" => policy_sha256 = Some(val.clone()),
+                            "--audit-tip-sha256" => audit_tip_sha256 = Some(val.clone()),
+                            "--audit-seq" => match val.parse::<u64>() {
+                                Ok(n) => audit_seq = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --audit-seq: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--trust-epoch" => match val.parse::<u64>() {
+                                Ok(n) => trust_epoch = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --trust-epoch: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--lost-device-id" => lost_device_id = Some(val.clone()),
+                            "--lost-key-id" => lost_key_id = Some(val.clone()),
+                            "--lost-public-hex-file" => {
+                                lost_public_hex_file = Some(PathBuf::from(val));
+                            }
+                            "--lost-public-hex" => lost_public_hex = Some(val.clone()),
+                            "--authority-key-id" => authority_key_id = Some(val.clone()),
+                            "--authority-secret-hex-file" => {
+                                authority_secret_file = Some(PathBuf::from(val));
+                            }
+                            "--out" => out = Some(PathBuf::from(val)),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr create-bundle option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let lost_pk = match (lost_public_hex, lost_public_hex_file) {
+                (Some(h), None) => h.trim().to_owned(),
+                (None, Some(p)) => match load_public_key_regular(&p) {
+                    Ok(vk) => hex_encode(vk.as_bytes()),
+                    Err(e) => {
+                        eprintln!("dr create-bundle error: {e}");
+                        return 3;
+                    }
+                },
+                _ => {
+                    eprintln!(
+                        "dr create-bundle requires exactly one of --lost-public-hex-file or --lost-public-hex"
+                    );
+                    return 2;
+                }
+            };
+            let (
+                Some(bundle_id),
+                Some(source_host_id),
+                Some(policy_sha256),
+                Some(audit_tip_sha256),
+                Some(audit_seq),
+                Some(trust_epoch),
+                Some(lost_device_id),
+                Some(lost_key_id),
+                Some(authority_key_id),
+                Some(auth_sk_path),
+                Some(out_path),
+            ) = (
+                bundle_id,
+                source_host_id,
+                policy_sha256,
+                audit_tip_sha256,
+                audit_seq,
+                trust_epoch,
+                lost_device_id,
+                lost_key_id,
+                authority_key_id,
+                authority_secret_file,
+                out,
+            )
+            else {
+                eprintln!("missing required arguments for `dr create-bundle`");
+                return 2;
+            };
+
+            let auth_sk = match load_secret_key_0600_safe(&auth_sk_path) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr create-bundle key error: {e}");
+                    return 3;
+                }
+            };
+            let req = DrBundleCreateRequest {
+                bundle_id,
+                created_at_unix: now_unix.unwrap_or_else(default_now),
+                source_host_id,
+                policy_sha256,
+                audit_chain_tip_sha256: audit_tip_sha256,
+                audit_chain_seq: audit_seq,
+                trust_bundle_epoch: trust_epoch,
+                lost_device_id,
+                lost_key_id,
+                lost_public_key_hex: lost_pk,
+                authority_key_id,
+            };
+            match create_dr_bundle(req, &auth_sk, &out_path) {
+                Ok(bundle) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&bundle.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DR_BUNDLE_CREATED id={} source_host={} epoch={} lost_key={}",
+                            bundle.bundle_id,
+                            bundle.source_host_id,
+                            bundle.trust_bundle_epoch,
+                            bundle.lost_key_id
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("dr create-bundle error: {e}");
+                    3
+                }
+            }
+        }
+        "execute-drill" => {
+            let mut bundle_path: Option<PathBuf> = None;
+            let mut auth_pub_file: Option<PathBuf> = None;
+            let mut target_host_id: Option<String> = None;
+            let mut target_state_dir: Option<PathBuf> = None;
+            let mut new_key_id: Option<String> = None;
+            let mut new_secret_file: Option<PathBuf> = None;
+            let mut lost_secret_file: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--bundle"
+                    | "--authority-public-hex-file"
+                    | "--target-host-id"
+                    | "--target-state-dir"
+                    | "--new-key-id"
+                    | "--new-secret-hex-file"
+                    | "--lost-secret-hex-file"
+                    | "--out"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--bundle" => bundle_path = Some(PathBuf::from(val)),
+                            "--authority-public-hex-file" => {
+                                auth_pub_file = Some(PathBuf::from(val));
+                            }
+                            "--target-host-id" => target_host_id = Some(val.clone()),
+                            "--target-state-dir" => target_state_dir = Some(PathBuf::from(val)),
+                            "--new-key-id" => new_key_id = Some(val.clone()),
+                            "--new-secret-hex-file" => new_secret_file = Some(PathBuf::from(val)),
+                            "--lost-secret-hex-file" => lost_secret_file = Some(PathBuf::from(val)),
+                            "--out" => out = Some(PathBuf::from(val)),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr execute-drill option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let (
+                Some(bundle_path),
+                Some(auth_pub_file),
+                Some(target_host_id),
+                Some(target_state_dir),
+                Some(new_key_id),
+                Some(new_secret_file),
+                Some(lost_secret_file),
+            ) = (
+                bundle_path,
+                auth_pub_file,
+                target_host_id,
+                target_state_dir,
+                new_key_id,
+                new_secret_file,
+                lost_secret_file,
+            )
+            else {
+                eprintln!("missing required arguments for `dr execute-drill`");
+                return 2;
+            };
+
+            let auth_vk = match load_public_key_regular(&auth_pub_file) {
+                Ok(vk) => vk,
+                Err(e) => {
+                    eprintln!("dr execute-drill authority key error: {e}");
+                    return 3;
+                }
+            };
+            let new_sk = match load_secret_key_0600_safe(&new_secret_file) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr execute-drill replacement key error: {e}");
+                    return 3;
+                }
+            };
+            let lost_sk = match load_secret_key_0600_safe(&lost_secret_file) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr execute-drill lost key probe error: {e}");
+                    return 3;
+                }
+            };
+
+            match execute_dr_drill(
+                &bundle_path,
+                &auth_vk,
+                &target_host_id,
+                &target_state_dir,
+                &new_key_id,
+                &new_sk,
+                &lost_sk,
+                now_unix.unwrap_or_else(default_now),
+            ) {
+                Ok(report) => {
+                    let serialized = serde_json::to_string_pretty(&report.to_json_value()).unwrap();
+                    if let Some(out_path) = out
+                        && let Err(e) =
+                            write_dr_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())
+                    {
+                        eprintln!("dr execute-drill write --out error: {e}");
+                        return 3;
+                    }
+                    if json_out {
+                        println!("{serialized}");
+                    } else {
+                        println!(
+                            "DR_DRILL_PASS target={} epoch={} lost_rejected={} new_accepted={} rpo_secs={} rto_ms={}",
+                            report.target_host_id,
+                            report.restored_trust_epoch,
+                            report.lost_key_rejected,
+                            report.new_key_accepted,
+                            report.rpo_secs,
+                            report.rto_ms
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("dr execute-drill failed: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown dr subcommand: {other}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -3464,6 +4175,8 @@ fn main() {
         Some("lan-boundary") => cmd_lan_boundary(&args[1..]),
         Some("systemd") => cmd_systemd(&args[1..]),
         Some("upgrade-check") => cmd_upgrade_check(&args[1..]),
+        Some("ab-deploy") => cmd_ab_deploy(&args[1..]),
+        Some("dr") => cmd_dr(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
@@ -3574,5 +4287,228 @@ mod cli_systemd_tests {
         assert_eq!(&buf[..n], b"READY=1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cli_lv66_ab_deploy_and_dr_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &[u8]) -> String {
+        let tmp = path.with_extension("tmp");
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(&tmp)
+            .unwrap();
+        f.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        f.write_all(body).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        fs::rename(&tmp, path).unwrap();
+        sha256_hex(body)
+    }
+
+    #[test]
+    fn cli_ab_deploy_and_dr_drill_end_to_end() {
+        let base = std::env::temp_dir().join(format!("veil-lv66-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Part 1: A/B deploy CLI init -> apply -> rollback -> status -> clear-boot-loop.
+        let ab_root = base.join("ab-root");
+        let bin_v1 = base.join("svc-v1");
+        let sha_v1 = write_exec(&bin_v1, b"#!/bin/sh\nexit 0\n");
+        let bin_v2 = base.join("svc-v2");
+        let sha_v2 = write_exec(&bin_v2, b"#!/bin/sh\nexit 0\n");
+        let bin_bad = base.join("svc-bad");
+        let sha_bad = write_exec(&bin_bad, b"#!/bin/sh\nexit 1\n");
+
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "init".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v1.display().to_string(),
+                "--version".into(),
+                "0.24.0".into(),
+                "--expected-sha256".into(),
+                sha_v1,
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "apply".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v2.display().to_string(),
+                "--version".into(),
+                "0.24.1".into(),
+                "--expected-sha256".into(),
+                sha_v2.clone(),
+                "--timeout-ms".into(),
+                "1000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // 3 consecutive failed deploys trip the boot-loop circuit breaker (exit code 1).
+        for attempt in 1..=3 {
+            assert_eq!(
+                cmd_ab_deploy(&[
+                    "apply".into(),
+                    "--root".into(),
+                    ab_root.display().to_string(),
+                    "--name".into(),
+                    "veil-svc".into(),
+                    "--binary".into(),
+                    bin_bad.display().to_string(),
+                    "--version".into(),
+                    format!("0.24.2-bad{attempt}"),
+                    "--expected-sha256".into(),
+                    sha_bad.clone(),
+                    "--timeout-ms".into(),
+                    "1000".into(),
+                    "--json".into(),
+                ]),
+                1
+            );
+        }
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "status".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--json".into(),
+            ]),
+            1
+        );
+        // Clear boot-loop and redeploy clean binary.
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "apply".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v2.display().to_string(),
+                "--version".into(),
+                "0.24.3".into(),
+                "--expected-sha256".into(),
+                sha_v2,
+                "--clear-boot-loop".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        // Part 2: DR CLI create-bundle -> execute-drill + tamper failure.
+        let auth_sk_file = base.join("auth.sk");
+        let auth_pk_file = base.join("auth.pk");
+        let lost_sk_file = base.join("lost.sk");
+        let lost_pk_file = base.join("lost.pk");
+        let new_sk_file = base.join("new.sk");
+        let new_pk_file = base.join("new.pk");
+
+        for (sk_p, pk_p) in [
+            (&auth_sk_file, &auth_pk_file),
+            (&lost_sk_file, &lost_pk_file),
+            (&new_sk_file, &new_pk_file),
+        ] {
+            assert_eq!(
+                cmd_keygen(&[
+                    "--seed-out".into(),
+                    sk_p.display().to_string(),
+                    "--pub-out".into(),
+                    pk_p.display().to_string(),
+                ]),
+                0
+            );
+        }
+
+        let bundle_out = base.join("dr-bundle.json");
+        assert_eq!(
+            cmd_dr(&[
+                "create-bundle".into(),
+                "--bundle-id".into(),
+                "dr-cli-01".into(),
+                "--source-host-id".into(),
+                "mac-mini-hub".into(),
+                "--policy-sha256".into(),
+                "a".repeat(64),
+                "--audit-tip-sha256".into(),
+                "b".repeat(64),
+                "--audit-seq".into(),
+                "108".into(),
+                "--trust-epoch".into(),
+                "4".into(),
+                "--lost-device-id".into(),
+                "lost-laptop-1".into(),
+                "--lost-key-id".into(),
+                "lost-k4".into(),
+                "--lost-public-hex-file".into(),
+                lost_pk_file.display().to_string(),
+                "--authority-key-id".into(),
+                "hub-auth-1".into(),
+                "--authority-secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--out".into(),
+                bundle_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        let restored_dir = base.join("dr-restored");
+        let drill_report_out = base.join("dr-report.json");
+        assert_eq!(
+            cmd_dr(&[
+                "execute-drill".into(),
+                "--bundle".into(),
+                bundle_out.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--target-host-id".into(),
+                "linux-standby-1".into(),
+                "--target-state-dir".into(),
+                restored_dir.display().to_string(),
+                "--new-key-id".into(),
+                "standby-k5".into(),
+                "--new-secret-hex-file".into(),
+                new_sk_file.display().to_string(),
+                "--lost-secret-hex-file".into(),
+                lost_sk_file.display().to_string(),
+                "--out".into(),
+                drill_report_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000020".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let rep_val = read_json(&drill_report_out).unwrap();
+        assert_eq!(rep_val["restored_ok"], json!(true));
+        assert_eq!(rep_val["lost_key_rejected"], json!(true));
+        assert_eq!(rep_val["new_key_accepted"], json!(true));
+        assert_eq!(rep_val["audit_chain_intact"], json!(true));
+        assert_eq!(rep_val["secret_leaked_bytes"], json!(0));
+        assert_eq!(rep_val["rpo_secs"], json!(20));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

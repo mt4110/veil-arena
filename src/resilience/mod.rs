@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+pub mod ab_deploy_ops;
 pub mod audit_pack;
 #[allow(dead_code)]
 pub mod breakglass_ops;
@@ -5,6 +7,8 @@ pub mod crypto;
 #[allow(dead_code)]
 pub mod deadman_ops;
 pub mod doctor;
+#[allow(dead_code)]
+pub mod dr_ops;
 pub mod faults;
 #[cfg(test)]
 mod fuzz_regression;

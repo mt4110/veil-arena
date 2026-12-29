@@ -1,8 +1,10 @@
-//! Read-only, zero-secret, versioned JSON contract (`veil-home-bridge.v1`) bridging
-//! `veil-status` L1-L7 operational summaries to external read-only dashboards (`Veil Home`).
+//! Read-only, zero-secret, versioned JSON contract (`veil-home-bridge.v1` and backward-compatible
+//! `veil-home-bridge.v1.1`) bridging `veil-status` L1-L7 operational summaries and Lv 64-67
+//! resilience telemetry to external read-only dashboards (`Veil Home`).
 //!
 //! Pure Rust, zero extra dependencies, fail-closed on schema drift, missing/duplicate layers,
-//! consistency mismatch, tampering, clock rollback, staleness, local path leaks, or secret tokens.
+//! consistency mismatch, tampering, clock rollback, staleness, local path leaks, shell injection,
+//! or secret tokens.
 
 use super::status_ops::{
     LayerHealth, StackStatusSummary, combine_health, contains_secret_like_token, decode_hex_fixed,
@@ -14,7 +16,12 @@ use sha2::{Digest, Sha256};
 
 pub const BRIDGE_SCHEMA_V1: &str = "veil-home-bridge.v1";
 pub const BRIDGE_DOMAIN_V1: &[u8] = b"VEIL_HOME_BRIDGE_V1\0";
+
+pub const BRIDGE_SCHEMA_V1_1: &str = "veil-home-bridge.v1.1";
+pub const BRIDGE_DOMAIN_V1_1: &[u8] = b"VEIL_HOME_BRIDGE_V1_1\0";
+
 pub const EXPECTED_LAYERS: [&str; 7] = ["L1", "L2", "L3", "L4", "L5", "L6", "L7"];
+pub const MAX_RECOVERY_GUIDE_ITEMS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeBridgeLayerItem {
@@ -34,6 +41,394 @@ pub struct HomeBridgeExportOptions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeBreakGlassSummary {
+    pub active_count: usize,
+    pub expired_count: usize,
+    pub revoked_count: usize,
+    pub chain_valid: bool,
+}
+
+impl BridgeBreakGlassSummary {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "active_count": self.active_count,
+            "expired_count": self.expired_count,
+            "revoked_count": self.revoked_count,
+            "chain_valid": self.chain_valid,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "breakglass summary must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "active_count" | "expired_count" | "revoked_count" | "chain_valid"
+            ) {
+                return Err(format!("unexpected breakglass summary field `{k}`"));
+            }
+        }
+        let get_usize = |k: &str| -> Result<usize, String> {
+            let n = obj
+                .get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 breakglass.{k}"))?;
+            usize::try_from(n).map_err(|_| format!("breakglass.{k} overflow"))
+        };
+        let chain_valid = obj
+            .get("chain_valid")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "missing or non-bool breakglass.chain_valid".to_owned())?;
+        Ok(Self {
+            active_count: get_usize("active_count")?,
+            expired_count: get_usize("expired_count")?,
+            revoked_count: get_usize("revoked_count")?,
+            chain_valid,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeAbDeploySummary {
+    pub active_slot: String,
+    pub active_version: String,
+    pub rollback_count: u64,
+    pub last_rollback_ms: Option<u64>,
+    pub boot_loop_guarded: bool,
+}
+
+impl BridgeAbDeploySummary {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "active_slot": self.active_slot,
+            "active_version": self.active_version,
+            "rollback_count": self.rollback_count,
+            "last_rollback_ms": self.last_rollback_ms,
+            "boot_loop_guarded": self.boot_loop_guarded,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "ab_deploy summary must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "active_slot"
+                    | "active_version"
+                    | "rollback_count"
+                    | "last_rollback_ms"
+                    | "boot_loop_guarded"
+            ) {
+                return Err(format!("unexpected ab_deploy summary field `{k}`"));
+            }
+        }
+        let active_slot = obj
+            .get("active_slot")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "missing or non-string ab_deploy.active_slot".to_owned())?;
+        let active_version = obj
+            .get("active_version")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "missing or non-string ab_deploy.active_version".to_owned())?;
+        let rollback_count = obj
+            .get("rollback_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing or non-u64 ab_deploy.rollback_count".to_owned())?;
+        let last_rollback_ms = match obj.get("last_rollback_ms") {
+            Some(Value::Null) | None => None,
+            Some(val) => Some(
+                val.as_u64()
+                    .ok_or_else(|| "ab_deploy.last_rollback_ms must be u64 or null".to_owned())?,
+            ),
+        };
+        let boot_loop_guarded = obj
+            .get("boot_loop_guarded")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "missing or non-bool ab_deploy.boot_loop_guarded".to_owned())?;
+        Ok(Self {
+            active_slot,
+            active_version,
+            rollback_count,
+            last_rollback_ms,
+            boot_loop_guarded,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeDrSummary {
+    pub last_verified_unix: u64,
+    pub rpo_secs: u64,
+    pub rto_ms: u64,
+    pub revoked_lost_key_rejected: bool,
+}
+
+impl BridgeDrSummary {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "last_verified_unix": self.last_verified_unix,
+            "rpo_secs": self.rpo_secs,
+            "rto_ms": self.rto_ms,
+            "revoked_lost_key_rejected": self.revoked_lost_key_rejected,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "dr summary must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "last_verified_unix" | "rpo_secs" | "rto_ms" | "revoked_lost_key_rejected"
+            ) {
+                return Err(format!("unexpected dr summary field `{k}`"));
+            }
+        }
+        let get_u64 = |k: &str| -> Result<u64, String> {
+            obj.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 dr.{k}"))
+        };
+        let revoked_lost_key_rejected = obj
+            .get("revoked_lost_key_rejected")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "missing or non-bool dr.revoked_lost_key_rejected".to_owned())?;
+        Ok(Self {
+            last_verified_unix: get_u64("last_verified_unix")?,
+            rpo_secs: get_u64("rpo_secs")?,
+            rto_ms: get_u64("rto_ms")?,
+            revoked_lost_key_rejected,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeSlaSummary {
+    pub p50_latency_ms_x1000: u64,
+    pub p99_latency_ms_x1000: u64,
+    pub fp_rate_ppm: u64,
+    pub rss_slope_kib_per_hour_x100: i64,
+    pub disk_usage_pct_x100: u64,
+}
+
+impl BridgeSlaSummary {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "p50_latency_ms_x1000": self.p50_latency_ms_x1000,
+            "p99_latency_ms_x1000": self.p99_latency_ms_x1000,
+            "fp_rate_ppm": self.fp_rate_ppm,
+            "rss_slope_kib_per_hour_x100": self.rss_slope_kib_per_hour_x100,
+            "disk_usage_pct_x100": self.disk_usage_pct_x100,
+            "p50_latency_ms": (self.p50_latency_ms_x1000 as f64) / 1000.0,
+            "p99_latency_ms": (self.p99_latency_ms_x1000 as f64) / 1000.0,
+            "rss_slope_kib_per_hour": (self.rss_slope_kib_per_hour_x100 as f64) / 100.0,
+            "disk_usage_pct": (self.disk_usage_pct_x100 as f64) / 100.0,
+        })
+    }
+
+    /// Strict parser for `veil-home-bridge.v1.1` payloads: requires canonical fixed-point integers
+    /// and verifies any companion float display fields match exact fixed-point rounding.
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "sla summary must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "p50_latency_ms_x1000"
+                    | "p99_latency_ms_x1000"
+                    | "fp_rate_ppm"
+                    | "rss_slope_kib_per_hour_x100"
+                    | "disk_usage_pct_x100"
+                    | "p50_latency_ms"
+                    | "p99_latency_ms"
+                    | "rss_slope_kib_per_hour"
+                    | "disk_usage_pct"
+            ) {
+                return Err(format!("unexpected sla summary field `{k}`"));
+            }
+        }
+        let get_u64 = |k: &str| -> Result<u64, String> {
+            obj.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 sla.{k}"))
+        };
+        let p50 = get_u64("p50_latency_ms_x1000")?;
+        let p99 = get_u64("p99_latency_ms_x1000")?;
+        let fp_rate_ppm = get_u64("fp_rate_ppm")?;
+        let rss_slope = obj
+            .get("rss_slope_kib_per_hour_x100")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "missing or non-i64 sla.rss_slope_kib_per_hour_x100".to_owned())?;
+        let disk_pct = get_u64("disk_usage_pct_x100")?;
+
+        let verify_opt_u64_float = |fk: &str, scale: f64, expected: u64| -> Result<(), String> {
+            if let Some(fv) = obj.get(fk) {
+                let f = fv
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| format!("invalid float sla.{fk}"))?;
+                let scaled = (f * scale).round() as u64;
+                if scaled != expected {
+                    return Err(format!(
+                        "sla.{fk} ({f}) mismatches canonical fixed-point value ({expected})"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        verify_opt_u64_float("p50_latency_ms", 1000.0, p50)?;
+        verify_opt_u64_float("p99_latency_ms", 1000.0, p99)?;
+        verify_opt_u64_float("disk_usage_pct", 100.0, disk_pct)?;
+        if let Some(fv) = obj.get("rss_slope_kib_per_hour") {
+            let f = fv
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "invalid float sla.rss_slope_kib_per_hour".to_owned())?;
+            let scaled = (f * 100.0).round() as i64;
+            if scaled != rss_slope {
+                return Err(format!(
+                    "sla.rss_slope_kib_per_hour ({f}) mismatches canonical fixed-point value ({rss_slope})"
+                ));
+            }
+        }
+
+        Ok(Self {
+            p50_latency_ms_x1000: p50,
+            p99_latency_ms_x1000: p99,
+            fp_rate_ppm,
+            rss_slope_kib_per_hour_x100: rss_slope,
+            disk_usage_pct_x100: disk_pct,
+        })
+    }
+
+    /// Flexible parser for `--sla-json` CLI input: accepts either canonical fixed-point integers
+    /// (`*_x1000`, `*_x100`) or float metrics (`p50_latency_ms`, `p99_latency_ms`, etc.).
+    pub fn from_input_json_value(v: &Value) -> Result<Self, String> {
+        if let Ok(exact) = Self::from_json_value(v) {
+            return Ok(exact);
+        }
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "SLA input JSON must be an object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "p50_latency_ms_x1000"
+                    | "p99_latency_ms_x1000"
+                    | "fp_rate_ppm"
+                    | "rss_slope_kib_per_hour_x100"
+                    | "disk_usage_pct_x100"
+                    | "p50_latency_ms"
+                    | "p99_latency_ms"
+                    | "rss_slope_kib_per_hour"
+                    | "disk_usage_pct"
+            ) {
+                return Err(format!("unexpected SLA input field `{k}`"));
+            }
+        }
+        let read_scaled_u64 = |int_k: &str, float_k: &str, scale: f64| -> Result<u64, String> {
+            if let Some(iv) = obj.get(int_k) {
+                return iv.as_u64().ok_or_else(|| format!("invalid u64 `{int_k}`"));
+            }
+            let f = obj
+                .get(float_k)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| format!("missing `{int_k}` or `{float_k}`"))?;
+            Ok((f * scale).round() as u64)
+        };
+        let rss_slope = if let Some(iv) = obj.get("rss_slope_kib_per_hour_x100") {
+            iv.as_i64()
+                .ok_or_else(|| "invalid i64 `rss_slope_kib_per_hour_x100`".to_owned())?
+        } else {
+            let f = obj
+                .get("rss_slope_kib_per_hour")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    "missing `rss_slope_kib_per_hour_x100` or `rss_slope_kib_per_hour`".to_owned()
+                })?;
+            (f * 100.0).round() as i64
+        };
+        let fp_rate_ppm = obj
+            .get("fp_rate_ppm")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing or non-u64 `fp_rate_ppm`".to_owned())?;
+        Ok(Self {
+            p50_latency_ms_x1000: read_scaled_u64(
+                "p50_latency_ms_x1000",
+                "p50_latency_ms",
+                1000.0,
+            )?,
+            p99_latency_ms_x1000: read_scaled_u64(
+                "p99_latency_ms_x1000",
+                "p99_latency_ms",
+                1000.0,
+            )?,
+            fp_rate_ppm,
+            rss_slope_kib_per_hour_x100: rss_slope,
+            disk_usage_pct_x100: read_scaled_u64("disk_usage_pct_x100", "disk_usage_pct", 100.0)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeRecoveryGuideItem {
+    pub layer: String,
+    pub reason_code: String,
+    pub one_action_cmd: String,
+}
+
+impl BridgeRecoveryGuideItem {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "layer": self.layer,
+            "reason_code": self.reason_code,
+            "one_action_cmd": self.one_action_cmd,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "recovery_guide item must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "layer" | "reason_code" | "one_action_cmd") {
+                return Err(format!("unexpected recovery_guide field `{k}`"));
+            }
+        }
+        let get_str = |k: &str| -> Result<String, String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("missing or non-string recovery_guide.{k}"))
+        };
+        Ok(Self {
+            layer: get_str("layer")?,
+            reason_code: get_str("reason_code")?,
+            one_action_cmd: get_str("one_action_cmd")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeBridgeTelemetryV1_1 {
+    pub breakglass: Option<BridgeBreakGlassSummary>,
+    pub ab_deploy: Option<BridgeAbDeploySummary>,
+    pub dr: Option<BridgeDrSummary>,
+    pub sla: Option<BridgeSlaSummary>,
+    pub recovery_guide: Option<Vec<BridgeRecoveryGuideItem>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeBridgeSnapshotV1 {
     pub schema_version: String,
     pub generated_at_unix: u64,
@@ -49,6 +444,11 @@ pub struct HomeBridgeSnapshotV1 {
     pub active_exceptions: usize,
     pub expired_exceptions: usize,
     pub layers: Vec<HomeBridgeLayerItem>,
+    pub breakglass: Option<BridgeBreakGlassSummary>,
+    pub ab_deploy: Option<BridgeAbDeploySummary>,
+    pub dr: Option<BridgeDrSummary>,
+    pub sla: Option<BridgeSlaSummary>,
+    pub recovery_guide: Vec<BridgeRecoveryGuideItem>,
     pub payload_sha256: String,
     pub signature_hex: Option<String>,
 }
@@ -85,6 +485,135 @@ pub fn contains_local_path_leak(text: &str) -> bool {
     ]
     .iter()
     .any(|prefix| lower.contains(prefix))
+}
+
+fn validate_recovery_one_action_cmd(cmd: &str) -> Result<(), String> {
+    if cmd.is_empty() || cmd.len() > 160 || cmd != cmd.trim() {
+        return Err("recovery_guide.one_action_cmd must be 1..=160 trimmed ASCII chars".to_owned());
+    }
+    if cmd.chars().any(|c| c.is_control() || !c.is_ascii()) {
+        return Err(
+            "recovery_guide.one_action_cmd must be printable ASCII without control chars"
+                .to_owned(),
+        );
+    }
+    if cmd.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b';'
+                | b'&'
+                | b'`'
+                | b'$'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+                | b'\\'
+                | b'\''
+                | b'"'
+                | b'*'
+                | b'?'
+                | b'~'
+                | b'/'
+        )
+    }) || cmd.contains("..")
+    {
+        return Err(
+            "recovery_guide.one_action_cmd forbids shell chaining/injection metacharacters and filesystem paths"
+                .to_owned(),
+        );
+    }
+    if contains_local_path_leak(cmd) || contains_secret_like_token(cmd) {
+        return Err(
+            "recovery_guide.one_action_cmd must not contain local paths or secret tokens"
+                .to_owned(),
+        );
+    }
+    let first_tok = cmd.split_whitespace().next().unwrap_or("");
+    if !first_tok.starts_with("veil-")
+        || !first_tok
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(
+            "recovery_guide.one_action_cmd must invoke an allowlisted `veil-*` CLI binary"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn default_recovery_guide_for_layers(
+    layers: &[HomeBridgeLayerItem],
+    breakglass: Option<&BridgeBreakGlassSummary>,
+    ab_deploy: Option<&BridgeAbDeploySummary>,
+) -> Vec<BridgeRecoveryGuideItem> {
+    let mut guide = Vec::new();
+    for item in layers {
+        if item.health == LayerHealth::Healthy {
+            continue;
+        }
+        let (reason_code, cmd) = match item.layer.as_str() {
+            "L1" => (
+                "l1_trust_key_attention",
+                "veil-status check --state-dir STATE_DIR --json",
+            ),
+            "L2" => (
+                "l2_dns_alert_attention",
+                "veil-status check --state-dir STATE_DIR --json",
+            ),
+            "L3" => (
+                "l3_lan_boundary_attention",
+                "veil-arena-resilience lan-boundary verify-matrix --json",
+            ),
+            "L4" => (
+                "l4_service_readiness_attention",
+                "veil-arena-resilience upgrade-check --json",
+            ),
+            "L5" => (
+                "l5_runtime_isolation_attention",
+                "veil-arena-resilience upgrade-check --json",
+            ),
+            "L6" => (
+                "l6_state_hygiene_attention",
+                "veil-status check --state-dir STATE_DIR --json",
+            ),
+            "L7" => (
+                "l7_bft_quorum_attention",
+                "veil-status check --state-dir STATE_DIR --json",
+            ),
+            _ => continue,
+        };
+        guide.push(BridgeRecoveryGuideItem {
+            layer: item.layer.clone(),
+            reason_code: reason_code.to_owned(),
+            one_action_cmd: cmd.to_owned(),
+        });
+    }
+    if let Some(bg) = breakglass
+        && !bg.chain_valid
+        && guide.len() < MAX_RECOVERY_GUIDE_ITEMS
+    {
+        guide.push(BridgeRecoveryGuideItem {
+            layer: "L7".to_owned(),
+            reason_code: "breakglass_audit_chain_invalid".to_owned(),
+            one_action_cmd:
+                "veil-status breakglass audit --ledger LEDGER_FILE --public-hex-file PUB_KEY --json"
+                    .to_owned(),
+        });
+    }
+    if let Some(ab) = ab_deploy
+        && !ab.boot_loop_guarded
+        && guide.len() < MAX_RECOVERY_GUIDE_ITEMS
+    {
+        guide.push(BridgeRecoveryGuideItem {
+            layer: "L4".to_owned(),
+            reason_code: "ab_deploy_boot_loop_attention".to_owned(),
+            one_action_cmd: "veil-arena-resilience ab-deploy status --root DEPLOY_ROOT --json"
+                .to_owned(),
+        });
+    }
+    guide
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -136,8 +665,13 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 pub fn canonical_bridge_bytes(snapshot: &HomeBridgeSnapshotV1) -> Vec<u8> {
-    let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(BRIDGE_DOMAIN_V1);
+    let is_v1_1 = snapshot.schema_version == BRIDGE_SCHEMA_V1_1;
+    let mut out = Vec::with_capacity(if is_v1_1 { 1024 } else { 512 });
+    if is_v1_1 {
+        out.extend_from_slice(BRIDGE_DOMAIN_V1_1);
+    } else {
+        out.extend_from_slice(BRIDGE_DOMAIN_V1);
+    }
     push_len_prefixed(&mut out, snapshot.schema_version.as_bytes());
     out.extend_from_slice(&snapshot.generated_at_unix.to_be_bytes());
     push_len_prefixed(&mut out, snapshot.host_id.as_bytes());
@@ -168,6 +702,66 @@ pub fn canonical_bridge_bytes(snapshot: &HomeBridgeSnapshotV1) -> Vec<u8> {
         push_len_prefixed(&mut out, layer.health.as_str().as_bytes());
         push_len_prefixed(&mut out, layer.detail.as_bytes());
     }
+
+    // For `veil-home-bridge.v1`, return immediately so canonical bytes remain 100% byte-identical.
+    if !is_v1_1 {
+        return out;
+    }
+
+    match &snapshot.breakglass {
+        Some(bg) => {
+            out.push(1);
+            out.extend_from_slice(&(bg.active_count as u64).to_be_bytes());
+            out.extend_from_slice(&(bg.expired_count as u64).to_be_bytes());
+            out.extend_from_slice(&(bg.revoked_count as u64).to_be_bytes());
+            out.push(u8::from(bg.chain_valid));
+        }
+        None => out.push(0),
+    }
+    match &snapshot.ab_deploy {
+        Some(ab) => {
+            out.push(1);
+            push_len_prefixed(&mut out, ab.active_slot.as_bytes());
+            push_len_prefixed(&mut out, ab.active_version.as_bytes());
+            out.extend_from_slice(&ab.rollback_count.to_be_bytes());
+            match ab.last_rollback_ms {
+                Some(ms) => {
+                    out.push(1);
+                    out.extend_from_slice(&ms.to_be_bytes());
+                }
+                None => out.push(0),
+            }
+            out.push(u8::from(ab.boot_loop_guarded));
+        }
+        None => out.push(0),
+    }
+    match &snapshot.dr {
+        Some(dr) => {
+            out.push(1);
+            out.extend_from_slice(&dr.last_verified_unix.to_be_bytes());
+            out.extend_from_slice(&dr.rpo_secs.to_be_bytes());
+            out.extend_from_slice(&dr.rto_ms.to_be_bytes());
+            out.push(u8::from(dr.revoked_lost_key_rejected));
+        }
+        None => out.push(0),
+    }
+    match &snapshot.sla {
+        Some(sla) => {
+            out.push(1);
+            out.extend_from_slice(&sla.p50_latency_ms_x1000.to_be_bytes());
+            out.extend_from_slice(&sla.p99_latency_ms_x1000.to_be_bytes());
+            out.extend_from_slice(&sla.fp_rate_ppm.to_be_bytes());
+            out.extend_from_slice(&sla.rss_slope_kib_per_hour_x100.to_be_bytes());
+            out.extend_from_slice(&sla.disk_usage_pct_x100.to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(snapshot.recovery_guide.len() as u32).to_be_bytes());
+    for item in &snapshot.recovery_guide {
+        push_len_prefixed(&mut out, item.layer.as_bytes());
+        push_len_prefixed(&mut out, item.reason_code.as_bytes());
+        push_len_prefixed(&mut out, item.one_action_cmd.as_bytes());
+    }
     out
 }
 
@@ -175,12 +769,8 @@ pub fn compute_bridge_payload_sha256(snapshot: &HomeBridgeSnapshotV1) -> String 
     encode_hex_lower(&Sha256::digest(canonical_bridge_bytes(snapshot)))
 }
 
-pub fn export_home_bridge_snapshot(
-    summary: &StackStatusSummary,
-    opts: HomeBridgeExportOptions,
-    signing_key: Option<&SigningKey>,
-) -> Result<HomeBridgeSnapshotV1, String> {
-    let layers: Vec<HomeBridgeLayerItem> = summary
+fn build_sanitized_layers(summary: &StackStatusSummary) -> Vec<HomeBridgeLayerItem> {
+    summary
         .layers
         .iter()
         .map(|l| {
@@ -197,7 +787,15 @@ pub fn export_home_bridge_snapshot(
                 detail: sanitize_bridge_detail(&pre_scrubbed),
             }
         })
-        .collect();
+        .collect()
+}
+
+pub fn export_home_bridge_snapshot(
+    summary: &StackStatusSummary,
+    opts: HomeBridgeExportOptions,
+    signing_key: Option<&SigningKey>,
+) -> Result<HomeBridgeSnapshotV1, String> {
+    let layers = build_sanitized_layers(summary);
     let mut snapshot = HomeBridgeSnapshotV1 {
         schema_version: BRIDGE_SCHEMA_V1.to_owned(),
         generated_at_unix: summary.generated_at_unix,
@@ -213,6 +811,60 @@ pub fn export_home_bridge_snapshot(
         active_exceptions: summary.active_exceptions,
         expired_exceptions: summary.expired_exceptions,
         layers,
+        breakglass: None,
+        ab_deploy: None,
+        dr: None,
+        sla: None,
+        recovery_guide: Vec::new(),
+        payload_sha256: String::new(),
+        signature_hex: None,
+    };
+    let canonical = canonical_bridge_bytes(&snapshot);
+    snapshot.payload_sha256 = encode_hex_lower(&Sha256::digest(&canonical));
+    if let Some(sk) = signing_key {
+        let sig = sk.sign(&canonical);
+        snapshot.signature_hex = Some(encode_hex_lower(&sig.to_bytes()));
+    }
+    let vk = signing_key.map(SigningKey::verifying_key);
+    validate_home_bridge_snapshot(&snapshot, vk.as_ref(), snapshot.generated_at_unix, Some(0))?;
+    Ok(snapshot)
+}
+
+pub fn export_home_bridge_snapshot_v1_1(
+    summary: &StackStatusSummary,
+    opts: HomeBridgeExportOptions,
+    telemetry: HomeBridgeTelemetryV1_1,
+    signing_key: Option<&SigningKey>,
+) -> Result<HomeBridgeSnapshotV1, String> {
+    let layers = build_sanitized_layers(summary);
+    let recovery_guide = match telemetry.recovery_guide {
+        Some(items) => items,
+        None => default_recovery_guide_for_layers(
+            &layers,
+            telemetry.breakglass.as_ref(),
+            telemetry.ab_deploy.as_ref(),
+        ),
+    };
+    let mut snapshot = HomeBridgeSnapshotV1 {
+        schema_version: BRIDGE_SCHEMA_V1_1.to_owned(),
+        generated_at_unix: summary.generated_at_unix,
+        host_id: opts.host_id,
+        host_os: opts.host_os,
+        host_arch: opts.host_arch,
+        release_version: opts.release_version,
+        binary_sha256: opts.binary_sha256.to_ascii_lowercase(),
+        overall_health: summary.overall_health,
+        min_key_ttl_secs: summary.min_key_ttl_secs,
+        l2_recent_alerts: summary.l2_recent_alerts,
+        bft_quorum_ok: summary.bft_quorum_ok,
+        active_exceptions: summary.active_exceptions,
+        expired_exceptions: summary.expired_exceptions,
+        layers,
+        breakglass: telemetry.breakglass,
+        ab_deploy: telemetry.ab_deploy,
+        dr: telemetry.dr,
+        sla: telemetry.sla,
+        recovery_guide,
         payload_sha256: String::new(),
         signature_hex: None,
     };
@@ -233,12 +885,27 @@ pub fn validate_home_bridge_snapshot(
     now_unix: u64,
     max_age_secs: Option<u64>,
 ) -> Result<(), String> {
-    if snapshot.schema_version != BRIDGE_SCHEMA_V1 {
+    let is_v1 = snapshot.schema_version == BRIDGE_SCHEMA_V1;
+    let is_v1_1 = snapshot.schema_version == BRIDGE_SCHEMA_V1_1;
+    if !is_v1 && !is_v1_1 {
         return Err(format!(
             "unsupported bridge schema_version: {}",
             snapshot.schema_version
         ));
     }
+    if is_v1
+        && (snapshot.breakglass.is_some()
+            || snapshot.ab_deploy.is_some()
+            || snapshot.dr.is_some()
+            || snapshot.sla.is_some()
+            || !snapshot.recovery_guide.is_empty())
+    {
+        return Err(
+            "veil-home-bridge.v1 snapshot must not carry v1.1 extension telemetry fields"
+                .to_owned(),
+        );
+    }
+
     if snapshot.generated_at_unix == 0 {
         return Err("generated_at_unix must be > 0".to_owned());
     }
@@ -299,6 +966,11 @@ pub fn validate_home_bridge_snapshot(
         || contains_secret_like_token(&snapshot.release_version)
     {
         return Err("refusing bridge metadata containing secret-like pattern".to_owned());
+    }
+    if contains_local_path_leak(&snapshot.host_id)
+        || contains_local_path_leak(&snapshot.release_version)
+    {
+        return Err("refusing bridge metadata containing local filesystem path".to_owned());
     }
 
     if snapshot.layers.len() != EXPECTED_LAYERS.len() {
@@ -418,6 +1090,89 @@ pub fn validate_home_bridge_snapshot(
         Some(true) => {}
     }
 
+    // Validate v1.1 operational telemetry blocks (zero-secret, zero-path, domain invariants).
+    if is_v1_1 {
+        if let Some(ab) = &snapshot.ab_deploy {
+            if !matches!(ab.active_slot.as_str(), "slot_a" | "slot_b") {
+                return Err(format!(
+                    "invalid ab_deploy.active_slot `{}` (expected slot_a|slot_b)",
+                    ab.active_slot
+                ));
+            }
+            if ab.active_version.is_empty()
+                || ab.active_version.len() > 64
+                || ab.active_version.contains("..")
+                || !ab
+                    .active_version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+            {
+                return Err("invalid ab_deploy.active_version".to_owned());
+            }
+            if contains_secret_like_token(&ab.active_version)
+                || contains_local_path_leak(&ab.active_version)
+            {
+                return Err(
+                    "refusing ab_deploy.active_version containing secret or local path".to_owned(),
+                );
+            }
+        }
+        if let Some(dr) = &snapshot.dr
+            && (dr.last_verified_unix == 0 || dr.last_verified_unix > now_unix)
+        {
+            return Err(format!(
+                "invalid dr.last_verified_unix {} (must be in 1..={now_unix})",
+                dr.last_verified_unix
+            ));
+        }
+        if let Some(sla) = &snapshot.sla {
+            if sla.p99_latency_ms_x1000 < sla.p50_latency_ms_x1000 {
+                return Err(
+                    "invalid sla summary: p99_latency_ms_x1000 < p50_latency_ms_x1000".to_owned(),
+                );
+            }
+            if sla.fp_rate_ppm > 1_000_000 {
+                return Err("invalid sla summary: fp_rate_ppm > 1_000_000".to_owned());
+            }
+            if sla.disk_usage_pct_x100 > 10_000 {
+                return Err(
+                    "invalid sla summary: disk_usage_pct_x100 > 10_000 (100.00%)".to_owned(),
+                );
+            }
+        }
+        if snapshot.recovery_guide.len() > MAX_RECOVERY_GUIDE_ITEMS {
+            return Err(format!(
+                "recovery_guide exceeds {MAX_RECOVERY_GUIDE_ITEMS} items"
+            ));
+        }
+        for item in &snapshot.recovery_guide {
+            if !EXPECTED_LAYERS.contains(&item.layer.as_str()) {
+                return Err(format!("invalid recovery_guide.layer `{}`", item.layer));
+            }
+            if item.reason_code.is_empty()
+                || item.reason_code.len() > 64
+                || item.reason_code.contains("..")
+                || !item.reason_code.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+            {
+                return Err(format!(
+                    "invalid recovery_guide.reason_code `{}`",
+                    item.reason_code
+                ));
+            }
+            if contains_secret_like_token(&item.reason_code)
+                || contains_local_path_leak(&item.reason_code)
+            {
+                return Err(
+                    "refusing recovery_guide.reason_code containing secret or local path"
+                        .to_owned(),
+                );
+            }
+            validate_recovery_one_action_cmd(&item.one_action_cmd)?;
+        }
+    }
+
     if !is_lower_hex_exact(&snapshot.payload_sha256, 64) {
         return Err("payload_sha256 must be 64 lowercase hex characters".to_owned());
     }
@@ -470,31 +1225,77 @@ impl HomeBridgeSnapshotV1 {
                 })
             })
             .collect();
-        json!({
-            "schema_version": self.schema_version,
-            "generated_at_unix": self.generated_at_unix,
-            "host_id": self.host_id,
-            "host_os": self.host_os,
-            "host_arch": self.host_arch,
-            "release_version": self.release_version,
-            "binary_sha256": self.binary_sha256,
-            "overall_health": self.overall_health.as_str(),
-            "min_key_ttl_secs": self.min_key_ttl_secs,
-            "l2_recent_alerts": self.l2_recent_alerts,
-            "bft_quorum_ok": self.bft_quorum_ok,
-            "active_exceptions": self.active_exceptions,
-            "expired_exceptions": self.expired_exceptions,
-            "layers": layers,
-            "payload_sha256": self.payload_sha256,
-            "signature_hex": self.signature_hex,
-        })
+        if self.schema_version == BRIDGE_SCHEMA_V1_1 {
+            let guide: Vec<Value> = self
+                .recovery_guide
+                .iter()
+                .map(BridgeRecoveryGuideItem::to_json_value)
+                .collect();
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_unix": self.generated_at_unix,
+                "host_id": self.host_id,
+                "host_os": self.host_os,
+                "host_arch": self.host_arch,
+                "release_version": self.release_version,
+                "binary_sha256": self.binary_sha256,
+                "overall_health": self.overall_health.as_str(),
+                "min_key_ttl_secs": self.min_key_ttl_secs,
+                "l2_recent_alerts": self.l2_recent_alerts,
+                "bft_quorum_ok": self.bft_quorum_ok,
+                "active_exceptions": self.active_exceptions,
+                "expired_exceptions": self.expired_exceptions,
+                "layers": layers,
+                "breakglass": self.breakglass.as_ref().map(BridgeBreakGlassSummary::to_json_value),
+                "ab_deploy": self.ab_deploy.as_ref().map(BridgeAbDeploySummary::to_json_value),
+                "dr": self.dr.as_ref().map(BridgeDrSummary::to_json_value),
+                "sla": self.sla.as_ref().map(BridgeSlaSummary::to_json_value),
+                "recovery_guide": guide,
+                "payload_sha256": self.payload_sha256,
+                "signature_hex": self.signature_hex,
+            })
+        } else {
+            json!({
+                "schema_version": self.schema_version,
+                "generated_at_unix": self.generated_at_unix,
+                "host_id": self.host_id,
+                "host_os": self.host_os,
+                "host_arch": self.host_arch,
+                "release_version": self.release_version,
+                "binary_sha256": self.binary_sha256,
+                "overall_health": self.overall_health.as_str(),
+                "min_key_ttl_secs": self.min_key_ttl_secs,
+                "l2_recent_alerts": self.l2_recent_alerts,
+                "bft_quorum_ok": self.bft_quorum_ok,
+                "active_exceptions": self.active_exceptions,
+                "expired_exceptions": self.expired_exceptions,
+                "layers": layers,
+                "payload_sha256": self.payload_sha256,
+                "signature_hex": self.signature_hex,
+            })
+        }
     }
 
     pub fn from_json_value(v: &Value) -> Result<Self, String> {
         let obj = v
             .as_object()
             .ok_or_else(|| "bridge snapshot root must be a JSON object".to_owned())?;
-        const ALLOWED_KEYS: &[&str] = &[
+        let get_str = |k: &str| -> Result<String, String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("missing or non-string field {k}"))
+        };
+        let schema_version = get_str("schema_version")?;
+        let is_v1 = schema_version == BRIDGE_SCHEMA_V1;
+        let is_v1_1 = schema_version == BRIDGE_SCHEMA_V1_1;
+        if !is_v1 && !is_v1_1 {
+            return Err(format!(
+                "unsupported bridge schema_version: {schema_version}"
+            ));
+        }
+
+        const ALLOWED_KEYS_V1: &[&str] = &[
             "schema_version",
             "generated_at_unix",
             "host_id",
@@ -512,17 +1313,16 @@ impl HomeBridgeSnapshotV1 {
             "payload_sha256",
             "signature_hex",
         ];
+        const ALLOWED_KEYS_V1_1_EXT: &[&str] =
+            &["breakglass", "ab_deploy", "dr", "sla", "recovery_guide"];
         for key in obj.keys() {
-            if !ALLOWED_KEYS.contains(&key.as_str()) {
+            let ok_base = ALLOWED_KEYS_V1.contains(&key.as_str());
+            let ok_ext = is_v1_1 && ALLOWED_KEYS_V1_1_EXT.contains(&key.as_str());
+            if !ok_base && !ok_ext {
                 return Err(format!("unexpected bridge JSON field: {key}"));
             }
         }
-        let get_str = |k: &str| -> Result<String, String> {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| format!("missing or non-string field {k}"))
-        };
+
         let get_u64 = |k: &str| -> Result<u64, String> {
             obj.get(k)
                 .and_then(Value::as_u64)
@@ -583,8 +1383,49 @@ impl HomeBridgeSnapshotV1 {
                 detail: lget("detail")?,
             });
         }
+
+        let (breakglass, ab_deploy, dr, sla, recovery_guide) = if is_v1_1 {
+            let bg = match obj.get("breakglass") {
+                Some(Value::Null) | None => None,
+                Some(val) => Some(BridgeBreakGlassSummary::from_json_value(val)?),
+            };
+            let ab = match obj.get("ab_deploy") {
+                Some(Value::Null) | None => None,
+                Some(val) => Some(BridgeAbDeploySummary::from_json_value(val)?),
+            };
+            let dr_sum = match obj.get("dr") {
+                Some(Value::Null) | None => None,
+                Some(val) => Some(BridgeDrSummary::from_json_value(val)?),
+            };
+            let sla_sum = match obj.get("sla") {
+                Some(Value::Null) | None => None,
+                Some(val) => Some(BridgeSlaSummary::from_json_value(val)?),
+            };
+            let guide = match obj.get("recovery_guide") {
+                Some(Value::Null) | None => Vec::new(),
+                Some(val) => {
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| "recovery_guide must be an array or null".to_owned())?;
+                    if arr.len() > MAX_RECOVERY_GUIDE_ITEMS {
+                        return Err(format!(
+                            "recovery_guide exceeds {MAX_RECOVERY_GUIDE_ITEMS} items"
+                        ));
+                    }
+                    let mut items = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        items.push(BridgeRecoveryGuideItem::from_json_value(item)?);
+                    }
+                    items
+                }
+            };
+            (bg, ab, dr_sum, sla_sum, guide)
+        } else {
+            (None, None, None, None, Vec::new())
+        };
+
         Ok(Self {
-            schema_version: get_str("schema_version")?,
+            schema_version,
             generated_at_unix: get_u64("generated_at_unix")?,
             host_id: get_str("host_id")?,
             host_os: get_str("host_os")?,
@@ -598,6 +1439,11 @@ impl HomeBridgeSnapshotV1 {
             active_exceptions,
             expired_exceptions,
             layers,
+            breakglass,
+            ab_deploy,
+            dr,
+            sla,
+            recovery_guide,
             payload_sha256: get_str("payload_sha256")?,
             signature_hex,
         })
@@ -688,13 +1534,24 @@ mod tests {
             .expect("valid bridge export");
         let val = snap.to_json_value();
         let raw_json = serde_json::to_string(&val).unwrap();
-        // Local state_dir must never appear in exported bridge JSON.
+        // Local state_dir and v1.1 extension keys must never appear in exported v1 JSON.
         assert!(!raw_json.contains("/Users/alice"));
         assert!(!raw_json.contains("state_dir"));
+        assert!(!raw_json.contains("breakglass"));
+        assert!(!raw_json.contains("ab_deploy"));
+        assert!(!raw_json.contains("recovery_guide"));
 
         let parsed = HomeBridgeSnapshotV1::from_json_value(&val).unwrap();
         assert_eq!(parsed, snap);
         assert!(validate_home_bridge_snapshot(&parsed, Some(&vk), now + 30, Some(300)).is_ok());
+
+        // v1 payload smuggling a v1.1 field must be rejected fail-closed!
+        let mut smuggled_v1 = val.clone();
+        smuggled_v1
+            .as_object_mut()
+            .unwrap()
+            .insert("recovery_guide".to_owned(), json!([]));
+        assert!(HomeBridgeSnapshotV1::from_json_value(&smuggled_v1).is_err());
 
         // 1. Stale snapshot rejected fail-closed.
         assert!(validate_home_bridge_snapshot(&parsed, Some(&vk), now + 301, Some(300)).is_err());
@@ -767,7 +1624,7 @@ mod tests {
             sanitize_bridge_detail("err dir=/var/lib/veil file=/etc/veil.toml"),
             "err dir=<redacted-path> file=<redacted-path>"
         );
-        let mb = "あ".repeat(300); // 900 UTF-8 bytes
+        let mb = "あ".repeat(300);
         let trunc = sanitize_bridge_detail(&mb);
         assert!(trunc.len() <= 512);
 
@@ -794,5 +1651,109 @@ mod tests {
         assert!(
             validate_home_bridge_snapshot(&inconsistent_ttl, None, now + 10, Some(300)).is_err()
         );
+    }
+
+    #[test]
+    fn bridge_v1_1_telemetry_roundtrip_tamper_secret_path_and_cmd_injection_rejection() {
+        let now = 1_800_000_000u64;
+        let sk = SigningKey::from_bytes(&[33u8; 32]);
+        let vk = sk.verifying_key();
+
+        let mut summary = sample_summary(now);
+        summary.layers[3].health = LayerHealth::Warn;
+        summary.overall_health = LayerHealth::Warn;
+
+        let telemetry = HomeBridgeTelemetryV1_1 {
+            breakglass: Some(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 2,
+                revoked_count: 1,
+                chain_valid: true,
+            }),
+            ab_deploy: Some(BridgeAbDeploySummary {
+                active_slot: "slot_b".to_owned(),
+                active_version: "0.24.0".to_owned(),
+                rollback_count: 1,
+                last_rollback_ms: Some(142),
+                boot_loop_guarded: true,
+            }),
+            dr: Some(BridgeDrSummary {
+                last_verified_unix: now - 60,
+                rpo_secs: 15,
+                rto_ms: 8,
+                revoked_lost_key_rejected: true,
+            }),
+            sla: Some(BridgeSlaSummary {
+                p50_latency_ms_x1000: 420,
+                p99_latency_ms_x1000: 1850,
+                fp_rate_ppm: 0,
+                rss_slope_kib_per_hour_x100: -25,
+                disk_usage_pct_x100: 3140,
+            }),
+            recovery_guide: None, // auto-synthesizes guide for non-healthy L4
+        };
+
+        let snap = export_home_bridge_snapshot_v1_1(&summary, sample_opts(), telemetry, Some(&sk))
+            .expect("valid bridge v1.1 export");
+        assert_eq!(snap.schema_version, BRIDGE_SCHEMA_V1_1);
+        assert_eq!(snap.recovery_guide.len(), 1);
+        assert_eq!(snap.recovery_guide[0].layer, "L4");
+
+        let val = snap.to_json_value();
+        let raw_json = serde_json::to_string(&val).unwrap();
+        assert!(!contains_local_path_leak(&raw_json));
+        assert!(!contains_secret_like_token(&raw_json));
+
+        let parsed = HomeBridgeSnapshotV1::from_json_value(&val).unwrap();
+        assert_eq!(parsed, snap);
+        assert!(validate_home_bridge_snapshot(&parsed, Some(&vk), now + 10, Some(300)).is_ok());
+
+        // 1. Tampering any v1.1 telemetry field invalidates canonical payload_sha256 & Ed25519 signature.
+        let mut tampered_bg = parsed.clone();
+        tampered_bg.breakglass.as_mut().unwrap().active_count = 0;
+        assert!(
+            validate_home_bridge_snapshot(&tampered_bg, Some(&vk), now + 10, Some(300)).is_err()
+        );
+        tampered_bg.payload_sha256 = compute_bridge_payload_sha256(&tampered_bg);
+        assert!(
+            validate_home_bridge_snapshot(&tampered_bg, Some(&vk), now + 10, Some(300)).is_err()
+        );
+
+        // 2. Desyncing SLA display float from canonical fixed-point int in JSON is rejected fail-closed.
+        let mut desynced_sla = val.clone();
+        desynced_sla["sla"]["p99_latency_ms"] = json!(9.99);
+        assert!(HomeBridgeSnapshotV1::from_json_value(&desynced_sla).is_err());
+
+        // 3. Shell chaining (`|`, `;`, `&&`), host paths, and secrets in `one_action_cmd` are rejected.
+        for bad_cmd in [
+            "veil-status check && rm -rf STATE_DIR",
+            "veil-status check; id",
+            "veil-status check | cat",
+            "veil-status check --state-dir /Users/alice/veil",
+            "veil-status check --token=sk-live-secret1234567890",
+            "bash -c whoami",
+        ] {
+            let mut bad = parsed.clone();
+            bad.signature_hex = None;
+            bad.recovery_guide[0].one_action_cmd = bad_cmd.to_owned();
+            bad.payload_sha256 = compute_bridge_payload_sha256(&bad);
+            assert!(
+                validate_home_bridge_snapshot(&bad, None, now + 10, Some(300)).is_err(),
+                "must reject unsafe recovery_guide command `{bad_cmd}`"
+            );
+        }
+
+        // 4. Secret or path leak in `ab_deploy.active_version` rejected fail-closed.
+        let mut bad_ab = parsed.clone();
+        bad_ab.signature_hex = None;
+        bad_ab.ab_deploy.as_mut().unwrap().active_version = "ghp_1234567890abcdef".to_owned();
+        bad_ab.payload_sha256 = compute_bridge_payload_sha256(&bad_ab);
+        assert!(validate_home_bridge_snapshot(&bad_ab, None, now + 10, Some(300)).is_err());
+
+        // 5. Verify v1 canonical hash fixture determinism (unchanged domain `VEIL_HOME_BRIDGE_V1\0`).
+        let v1_snap =
+            export_home_bridge_snapshot(&sample_summary(now), sample_opts(), Some(&sk)).unwrap();
+        assert!(canonical_bridge_bytes(&v1_snap).starts_with(BRIDGE_DOMAIN_V1));
+        assert!(canonical_bridge_bytes(&snap).starts_with(BRIDGE_DOMAIN_V1_1));
     }
 }
