@@ -1,5 +1,7 @@
 //! Lightweight Pure-Rust unified L1-L7 observability & short-TTL exception CLI (`veil-status`).
 
+#[path = "../resilience/breakglass_ops.rs"]
+mod breakglass_ops;
 #[path = "../resilience/deadman_ops.rs"]
 mod deadman_ops;
 #[path = "../resilience/home_bridge.rs"]
@@ -7,6 +9,11 @@ mod home_bridge;
 #[path = "../resilience/status_ops.rs"]
 mod status_ops;
 
+use breakglass_ops::{
+    BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
+    BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state,
+    load_breakglass_ledger, open_breakglass, revoke_breakglass, verify_breakglass_grant,
+};
 use deadman_ops::{
     DeadmanEvaluation, DeadmanHeartbeatV1, DeadmanState, FlapController, HeartbeatIssueRequest,
     build_zero_secret_alert, evaluate_deadman_heartbeat, issue_deadman_heartbeat,
@@ -59,6 +66,14 @@ Usage:
                         --secret-hex-file PATH --out PATH [--log-jsonl PATH] [--now-unix TS]
   veil-status exception verify --grant PATH --public-hex-file PATH
                         --layer L1..L7 --scope SCOPE [--now-unix TS] [--json]
+  veil-status breakglass open --id ID --layer L1..L7 --scope SCOPE --reason REASON
+                        --ttl-secs 1..900 --key-id ID --secret-hex-file PATH
+                        --ledger PATH [--out PATH] [--now-unix TS] [--json]
+  veil-status breakglass revoke --id ID --reason REASON --key-id ID
+                        --secret-hex-file PATH --ledger PATH [--now-unix TS] [--json]
+  veil-status breakglass status --ledger PATH --public-hex-file PATH
+                        [--grant PATH --layer L1..L7 --scope SCOPE] [--now-unix TS] [--json]
+  veil-status breakglass audit --ledger PATH --public-hex-file PATH [--now-unix TS] [--json]
 
 Snapshot Boundaries:
   `check` and `bridge export` inspect local state files under --state-dir and do not probe
@@ -957,6 +972,352 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 _ => Err("exception subcommand must be `issue` or `verify`".to_owned()),
             }
         }
+        "breakglass" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "open" => {
+                    let mut id = None;
+                    let mut layer = None;
+                    let mut scope = None;
+                    let mut reason = None;
+                    let mut ttl_secs = None;
+                    let mut key_id = None;
+                    let mut secret_hex_file = None;
+                    let mut ledger = None;
+                    let mut out = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--id" => id = Some(next_arg(&args, &mut i, "--id")?),
+                            "--layer" => layer = Some(next_arg(&args, &mut i, "--layer")?),
+                            "--scope" => scope = Some(next_arg(&args, &mut i, "--scope")?),
+                            "--reason" => reason = Some(next_arg(&args, &mut i, "--reason")?),
+                            "--ttl-secs" => {
+                                ttl_secs = Some(
+                                    next_arg(&args, &mut i, "--ttl-secs")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --ttl-secs".to_owned())?,
+                                );
+                            }
+                            "--key-id" => key_id = Some(next_arg(&args, &mut i, "--key-id")?),
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => return Err(format!("unknown breakglass open flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let sk_path = secret_hex_file
+                        .ok_or_else(|| "--secret-hex-file is required".to_owned())?;
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    if let Some(out_path) = &out
+                        && let Ok(meta) = fs::symlink_metadata(out_path)
+                        && (meta.file_type().is_symlink() || !meta.is_file())
+                    {
+                        return Err(format!(
+                            "refusing symlink or non-regular output {}",
+                            out_path.display()
+                        ));
+                    }
+                    let sk = load_secret_signing_key(&sk_path)?;
+                    let (grant, audit_entry) = open_breakglass(
+                        &ledger_path,
+                        BreakGlassOpenRequest {
+                            grant_id: id.ok_or_else(|| "--id is required".to_owned())?,
+                            layer: layer.ok_or_else(|| "--layer is required".to_owned())?,
+                            scope: scope.ok_or_else(|| "--scope is required".to_owned())?,
+                            reason: reason.ok_or_else(|| "--reason is required".to_owned())?,
+                            ttl_secs: ttl_secs
+                                .ok_or_else(|| "--ttl-secs is required".to_owned())?,
+                            now_unix: now_unix.unwrap_or_else(now_unix_secs),
+                            key_id: key_id.ok_or_else(|| "--key-id is required".to_owned())?,
+                        },
+                        &sk,
+                    )?;
+                    if let Some(out_path) = out {
+                        let serialized = serde_json::to_string_pretty(&grant.to_json_value())
+                            .map_err(|e| e.to_string())?;
+                        write_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())?;
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "grant": grant.to_json_value(),
+                                "audit_entry": audit_entry.to_json_value(),
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "BREAKGLASS_OPENED id={} layer={} scope={} expires_at={} seq={}",
+                            grant.grant_id,
+                            grant.layer,
+                            grant.scope,
+                            grant.expires_at_unix,
+                            audit_entry.seq
+                        );
+                    }
+                    Ok(0)
+                }
+                "revoke" => {
+                    let mut id = None;
+                    let mut reason = None;
+                    let mut key_id = None;
+                    let mut secret_hex_file = None;
+                    let mut ledger = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--id" => id = Some(next_arg(&args, &mut i, "--id")?),
+                            "--reason" => reason = Some(next_arg(&args, &mut i, "--reason")?),
+                            "--key-id" => key_id = Some(next_arg(&args, &mut i, "--key-id")?),
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!("unknown breakglass revoke flag: {other}"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let sk = load_secret_signing_key(
+                        &secret_hex_file
+                            .ok_or_else(|| "--secret-hex-file is required".to_owned())?,
+                    )?;
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    let audit_entry = revoke_breakglass(
+                        &ledger_path,
+                        BreakGlassRevokeRequest {
+                            grant_id: id.ok_or_else(|| "--id is required".to_owned())?,
+                            reason: reason.ok_or_else(|| "--reason is required".to_owned())?,
+                            now_unix: now_unix.unwrap_or_else(now_unix_secs),
+                            key_id: key_id.ok_or_else(|| "--key-id is required".to_owned())?,
+                        },
+                        &sk,
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "revoked": true,
+                                "audit_entry": audit_entry.to_json_value(),
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "BREAKGLASS_REVOKED id={} seq={}",
+                            audit_entry.grant_id, audit_entry.seq
+                        );
+                    }
+                    Ok(0)
+                }
+                "status" | "audit" => {
+                    let is_audit = sub == "audit";
+                    let mut ledger = None;
+                    let mut pub_hex_file = None;
+                    let mut grant_file = None;
+                    let mut exp_layer = None;
+                    let mut exp_scope = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--public-hex-file" => {
+                                pub_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--public-hex-file",
+                                )?));
+                            }
+                            "--grant" if !is_audit => {
+                                grant_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--grant")?));
+                            }
+                            "--layer" if !is_audit => {
+                                exp_layer = Some(next_arg(&args, &mut i, "--layer")?);
+                            }
+                            "--scope" if !is_audit => {
+                                exp_scope = Some(next_arg(&args, &mut i, "--scope")?);
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!("unknown breakglass {sub} flag: {other}"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    if grant_file.is_some() && (exp_layer.is_none() || exp_scope.is_none()) {
+                        return Err(
+                            "--grant requires --layer and --scope on `breakglass status`"
+                                .to_owned(),
+                        );
+                    }
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    let pk_path = pub_hex_file.ok_or_else(|| {
+                        "--public-hex-file is required (unsigned breakglass evaluation is forbidden)"
+                            .to_owned()
+                    })?;
+                    let pk_raw = read_regular_string_strict(&pk_path, MAX_KEY_FILE_BYTES)?;
+                    let vk = VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                        .map_err(|_| "invalid Ed25519 public key".to_owned())?;
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+
+                    let eval_res = load_breakglass_ledger(&ledger_path, !is_audit)
+                        .and_then(|entries| {
+                            evaluate_breakglass_state(&entries, &vk, now)
+                                .map(|state| (entries, state))
+                        })
+                        .and_then(|(entries, state)| {
+                            if let Some(gp) = &grant_file {
+                                let g_raw = read_regular_string_strict(gp, MAX_GRANT_FILE_BYTES)?;
+                                let g_val: serde_json::Value = serde_json::from_str(&g_raw)
+                                    .map_err(|e| format!("parse grant: {e}"))?;
+                                let grant = BreakGlassGrantV1::from_json_value(&g_val)?;
+                                verify_breakglass_grant(
+                                    &grant,
+                                    &vk,
+                                    exp_layer.as_deref().unwrap_or(""),
+                                    exp_scope.as_deref().unwrap_or(""),
+                                    now,
+                                )?;
+                                let active_in_ledger = state.active_grants.iter().any(|a| {
+                                    a.grant_id == grant.grant_id
+                                        && a.layer == grant.layer
+                                        && a.scope == grant.scope
+                                        && a.expires_at_unix == grant.expires_at_unix
+                                });
+                                if !active_in_ledger {
+                                    return Err(
+                                        "grant is absent or revoked in breakglass audit ledger"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            Ok((entries, state))
+                        });
+                    match eval_res {
+                        Ok((entries, state)) => {
+                            if json {
+                                if is_audit {
+                                    let entry_vals: Vec<serde_json::Value> = entries
+                                        .iter()
+                                        .map(breakglass_ops::BreakGlassAuditEntryV1::to_json_value)
+                                        .collect();
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "valid": true,
+                                            "schema_version": BREAKGLASS_AUDIT_SCHEMA_V1,
+                                            "state": state.to_json_value(),
+                                            "entries": entry_vals,
+                                        }))
+                                        .map_err(|e| e.to_string())?
+                                    );
+                                } else {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&state.to_json_value())
+                                            .map_err(|e| e.to_string())?
+                                    );
+                                }
+                            } else if is_audit {
+                                println!(
+                                    "BREAKGLASS_AUDIT_VALID entries={} tip={} active={} expired={} revoked={}",
+                                    state.ledger_entries_verified,
+                                    state.chain_tip_hash,
+                                    state.active_count,
+                                    state.expired_count,
+                                    state.revoked_count
+                                );
+                            } else {
+                                println!(
+                                    "BREAKGLASS_STATUS engaged={} active={} expired={} revoked={}",
+                                    state.breakglass_engaged,
+                                    state.active_count,
+                                    state.expired_count,
+                                    state.revoked_count
+                                );
+                            }
+                            Ok(0)
+                        }
+                        Err(_) => {
+                            // Emit static zero-path, zero-secret error codes so host paths never leak.
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "valid": false,
+                                        "schema_version": if is_audit {
+                                            BREAKGLASS_AUDIT_SCHEMA_V1
+                                        } else {
+                                            BREAKGLASS_STATUS_SCHEMA_V1
+                                        },
+                                        "error": "breakglass_ledger_verification_failed",
+                                    })
+                                );
+                            } else {
+                                eprintln!(
+                                    "BREAKGLASS_INVALID: breakglass_ledger_verification_failed"
+                                );
+                            }
+                            Ok(3)
+                        }
+                    }
+                }
+                _ => Err(
+                    "breakglass subcommand must be `open`, `revoke`, `status`, or `audit`"
+                        .to_owned(),
+                ),
+            }
+        }
         other => Err(format!("unknown subcommand `{other}`. Run --help.")),
     }
 }
@@ -1224,6 +1585,275 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(bstale, 3);
+
+        // Break-Glass CLI end-to-end: open -> status -> post-TTL auto-relock -> revoke -> audit -> tamper fail-closed.
+        let bg_ledger = base.join("breakglass.jsonl");
+        let bg_grant = base.join("breakglass-grant.json");
+
+        // Reject TTL > 900s, scope wildcard/`all`, and secret/path in reason on CLI.
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-bad-ttl".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--reason".into(),
+                "emergency cert rotation triage".into(),
+                "--ttl-secs".into(),
+                "901".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-bad-scope".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "all".into(),
+                "--reason".into(),
+                "emergency cert rotation triage".into(),
+                "--ttl-secs".into(),
+                "300".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .is_err()
+        );
+
+        // Missing --public-hex-file on status/audit must be rejected fail-closed.
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+            ])
+            .is_err()
+        );
+
+        // Valid open writes 0600 ledger + 0600 grant.
+        let bg_open1 = run(vec![
+            "breakglass".into(),
+            "open".into(),
+            "--id".into(),
+            "bg-cli-1".into(),
+            "--layer".into(),
+            "L4".into(),
+            "--scope".into(),
+            "proxy.hotfix".into(),
+            "--reason".into(),
+            "emergency cert rotation triage".into(),
+            "--ttl-secs".into(),
+            "300".into(),
+            "--key-id".into(),
+            "hub-root".into(),
+            "--secret-hex-file".into(),
+            sk_file.display().to_string(),
+            "--ledger".into(),
+            bg_ledger.display().to_string(),
+            "--out".into(),
+            bg_grant.display().to_string(),
+            "--now-unix".into(),
+            "1800000000".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(bg_open1, 0);
+        assert_eq!(
+            fs::symlink_metadata(&bg_ledger)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&bg_grant)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Open second grant and explicitly revoke it; verify status & audit pass.
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-cli-2".into(),
+                "--layer".into(),
+                "L5".into(),
+                "--scope".into(),
+                "db.readonly".into(),
+                "--reason".into(),
+                "emergency billing verification".into(),
+                "--ttl-secs".into(),
+                "600".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "revoke".into(),
+                "--id".into(),
+                "bg-cli-2".into(),
+                "--reason".into(),
+                "verification complete early".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000060".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        // Active grant verified against both grant JSON + hash-chained ledger; auto-relocked after 300s TTL.
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--grant".into(),
+                bg_grant.display().to_string(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--now-unix".into(),
+                "1800000100".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--grant".into(),
+                bg_grant.display().to_string(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        // 1-byte tamper in ledger file must return exit code 3 on both status and audit.
+        let mut raw_ledger = fs::read_to_string(&bg_ledger).unwrap();
+        raw_ledger = raw_ledger.replacen("proxy.hotfix", "proxy.hotfiX", 1);
+        fs::write(&bg_ledger, raw_ledger).unwrap();
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

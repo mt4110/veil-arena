@@ -135,6 +135,15 @@ USAGE:
   veil-arena-resilience microvm-bench [--vm NAME] [--warden-tarball PATH]
                                       [--warden-tarball-sha256 HEX64] [--no-stop] [--out PATH]
   veil-arena-resilience lan-boundary (render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp --addr IP:PORT [--timeout-ms MS]) [--json]
+  veil-arena-resilience systemd render --service SVC [--unit-name NAME] [--exec-start PATH] [--arg ARG]...
+                                       [--user USER --group GROUP | --dynamic-user] [--state-dir PATH]
+                                       [--config-path PATH] [--read-write-path PATH]... [--type notify|simple]
+                                       [--memory-max-mib N] [--tasks-max N] [--watchdog-secs N]
+                                       [--out FILE | --out-dir DIR] [--json]
+  veil-arena-resilience systemd validate --service SVC --unit-file PATH [--systemd-analyze] [--json]
+  veil-arena-resilience systemd pack --out-dir DIR [--services s1,s2,...] [--bin-dir PATH]
+                                     [--type notify|simple] [--dynamic-user] [--json]
+  veil-arena-resilience systemd notify (--state STATE | --ready | --watchdog | --stopping) [--socket SPEC] [--json]
   veil-arena-resilience upgrade-check [--state-dir PATH] [--bridge-file PATH]
                                       [--bridge-public-hex-file PATH] [--allow-unsigned-bridge]
                                       [--inject-fault none|btf_missing|seatbelt_broken|key_expired|signature_mismatch|openssl_too_old|bridge_tampered]
@@ -2948,6 +2957,471 @@ fn cmd_microvm_bench(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_systemd(args: &[String]) -> i32 {
+    use resilience::systemd_ops::{
+        SD_NOTIFY_READY, SD_NOTIFY_STOPPING, SD_NOTIFY_WATCHDOG, SYSTEMD_UNIT_SCHEMA_V1,
+        SystemdServiceType, SystemdUnitSpec, VeilLinuxService, pack_systemd_units,
+        render_systemd_unit, sd_notify, sd_notify_with_socket, validate_systemd_unit_file,
+        write_systemd_artifact_atomic,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("systemd subcommand required: render | validate | pack | notify");
+        return 2;
+    };
+
+    match sub {
+        "render" => {
+            let mut service: Option<VeilLinuxService> = None;
+            let mut unit_name: Option<String> = None;
+            let mut exec_start: Option<String> = None;
+            let mut exec_args: Vec<String> = Vec::new();
+            let mut user: Option<String> = None;
+            let mut group: Option<String> = None;
+            let mut dynamic_user = false;
+            let mut state_dir: Option<String> = None;
+            let mut config_path: Option<String> = None;
+            let mut rw_paths: Vec<String> = Vec::new();
+            let mut svc_type: Option<SystemdServiceType> = None;
+            let mut memory_max_mib: Option<u32> = None;
+            let mut tasks_max: Option<u32> = None;
+            let mut watchdog_secs: Option<u64> = None;
+            let mut out_file: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--dynamic-user" => {
+                        dynamic_user = true;
+                        i += 1;
+                    }
+                    flag @ ("--service" | "--unit-name" | "--exec-start" | "--arg" | "--user"
+                    | "--group" | "--state-dir" | "--config-path" | "--read-write-path"
+                    | "--type" | "--memory-max-mib" | "--tasks-max" | "--watchdog-secs"
+                    | "--out" | "--out-dir") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--service" => match VeilLinuxService::parse(val) {
+                                Ok(s) => service = Some(s),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--unit-name" => unit_name = Some(val.clone()),
+                            "--exec-start" => exec_start = Some(val.clone()),
+                            "--arg" => exec_args.push(val.clone()),
+                            "--user" => user = Some(val.clone()),
+                            "--group" => group = Some(val.clone()),
+                            "--state-dir" => state_dir = Some(val.clone()),
+                            "--config-path" => config_path = Some(val.clone()),
+                            "--read-write-path" => rw_paths.push(val.clone()),
+                            "--type" => match SystemdServiceType::parse(val) {
+                                Ok(t) => svc_type = Some(t),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--memory-max-mib" => match val.parse::<u32>() {
+                                Ok(n) => memory_max_mib = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --memory-max-mib: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--tasks-max" => match val.parse::<u32>() {
+                                Ok(n) => tasks_max = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --tasks-max: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--watchdog-secs" => match val.parse::<u64>() {
+                                Ok(n) => watchdog_secs = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --watchdog-secs: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--out" => out_file = Some(PathBuf::from(val)),
+                            "--out-dir" => out_dir = Some(PathBuf::from(val)),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd render option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            if out_file.is_some() && out_dir.is_some() {
+                eprintln!("specify at most one of --out or --out-dir");
+                return 2;
+            }
+            let Some(svc) = service else {
+                eprintln!("--service is required for `systemd render`");
+                return 2;
+            };
+            let mut spec = SystemdUnitSpec::default_for(svc);
+            if let Some(u) = unit_name {
+                spec.unit_name = u;
+            }
+            if let Some(bin) = exec_start {
+                spec.exec_start_bin = bin;
+            }
+            if !exec_args.is_empty() {
+                spec.exec_start_args = exec_args;
+            }
+            if dynamic_user {
+                spec.dynamic_user = true;
+                if user.is_none() {
+                    spec.user = None;
+                }
+                if group.is_none() {
+                    spec.group = None;
+                }
+            }
+            if let Some(u) = user {
+                spec.user = Some(u);
+            }
+            if let Some(g) = group {
+                spec.group = Some(g);
+            }
+            if let Some(sd) = state_dir {
+                spec.state_dir = sd;
+            }
+            if let Some(cp) = config_path {
+                spec.config_path = cp;
+            }
+            if !rw_paths.is_empty() {
+                spec.read_write_paths = rw_paths;
+            }
+            if let Some(t) = svc_type {
+                spec.service_type = t;
+            }
+            if let Some(m) = memory_max_mib {
+                spec.memory_max_mib = m;
+            }
+            if let Some(t) = tasks_max {
+                spec.tasks_max = t;
+            }
+            if let Some(w) = watchdog_secs {
+                spec.watchdog_secs = w;
+            }
+
+            let rendered = match render_systemd_unit(&spec) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("systemd render error: {e}");
+                    return 1;
+                }
+            };
+            let written_path = if let Some(p) = out_file {
+                if let Err(e) = write_systemd_artifact_atomic(&p, rendered.as_bytes(), 0o644) {
+                    eprintln!("systemd render write error: {e}");
+                    return 3;
+                }
+                Some(p)
+            } else if let Some(dir) = out_dir {
+                let target = dir.join(&spec.unit_name);
+                if let Err(e) = write_systemd_artifact_atomic(&target, rendered.as_bytes(), 0o644) {
+                    eprintln!("systemd render write error: {e}");
+                    return 3;
+                }
+                Some(target)
+            } else {
+                None
+            };
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": SYSTEMD_UNIT_SCHEMA_V1,
+                        "service": spec.service.as_str(),
+                        "unit_name": spec.unit_name,
+                        "dry_run_only": true,
+                        "mutated_host_systemd": false,
+                        "sha256": sha256_hex(rendered.as_bytes()),
+                        "written_path": written_path.map(|p| p.display().to_string()),
+                        "unit_text": rendered,
+                    }))
+                    .unwrap()
+                );
+            } else if let Some(p) = written_path {
+                println!(
+                    "SYSTEMD_RENDERED service={} unit={} out={}",
+                    spec.service.as_str(),
+                    spec.unit_name,
+                    p.display()
+                );
+            } else {
+                print!("{rendered}");
+            }
+            0
+        }
+        "validate" => {
+            let mut service: Option<VeilLinuxService> = None;
+            let mut unit_file: Option<PathBuf> = None;
+            let mut run_analyze = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--systemd-analyze" => {
+                        run_analyze = true;
+                        i += 1;
+                    }
+                    flag @ ("--service" | "--unit-file") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--service" => match VeilLinuxService::parse(val) {
+                                Ok(s) => service = Some(s),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--unit-file" => unit_file = Some(PathBuf::from(val)),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd validate option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(svc), Some(path)) = (service, unit_file) else {
+                eprintln!("--service and --unit-file are required for `systemd validate`");
+                return 2;
+            };
+            match validate_systemd_unit_file(&path, svc, run_analyze) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json()).unwrap()
+                        );
+                    } else if report.passed {
+                        println!(
+                            "SYSTEMD_VALID service={} analyze={}",
+                            report.service.as_str(),
+                            report.systemd_analyze.status
+                        );
+                    } else {
+                        eprintln!(
+                            "SYSTEMD_INVALID service={} errors={}",
+                            report.service.as_str(),
+                            report.errors.join("; ")
+                        );
+                    }
+                    if report.passed { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("systemd validate IO error: {e}");
+                    3
+                }
+            }
+        }
+        "pack" => {
+            let mut out_dir: Option<PathBuf> = None;
+            let mut services_csv: Option<String> = None;
+            let mut bin_dir = "/usr/local/bin".to_owned();
+            let mut svc_type = SystemdServiceType::Notify;
+            let mut dynamic_user = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--dynamic-user" => {
+                        dynamic_user = true;
+                        i += 1;
+                    }
+                    flag @ ("--out-dir" | "--services" | "--bin-dir" | "--type") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--out-dir" => out_dir = Some(PathBuf::from(val)),
+                            "--services" => services_csv = Some(val.clone()),
+                            "--bin-dir" => bin_dir = val.clone(),
+                            "--type" => match SystemdServiceType::parse(val) {
+                                Ok(t) => svc_type = t,
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd pack option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(dir) = out_dir else {
+                eprintln!("--out-dir DIR is required for `systemd pack`");
+                return 2;
+            };
+            let services: Vec<VeilLinuxService> = match services_csv {
+                Some(csv) => {
+                    let mut list = Vec::new();
+                    for raw in csv.split(',').filter(|s| !s.trim().is_empty()) {
+                        match VeilLinuxService::parse(raw) {
+                            Ok(s) => list.push(s),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return 2;
+                            }
+                        }
+                    }
+                    if list.is_empty() {
+                        eprintln!("--services must list at least one service");
+                        return 2;
+                    }
+                    list
+                }
+                None => VeilLinuxService::all().to_vec(),
+            };
+            let mut specs = Vec::with_capacity(services.len());
+            for svc in services {
+                let mut sp = SystemdUnitSpec::default_for_with_bin_dir(svc, &bin_dir);
+                sp.service_type = svc_type;
+                if dynamic_user {
+                    sp.dynamic_user = true;
+                    sp.user = None;
+                    sp.group = None;
+                }
+                specs.push(sp);
+            }
+            match pack_systemd_units(&dir, &specs) {
+                Ok(manifest) => {
+                    if json_out {
+                        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+                    } else {
+                        println!(
+                            "SYSTEMD_PACKED units={} out_dir={} dry_run_only=true",
+                            specs.len(),
+                            dir.display()
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("systemd pack error: {e}");
+                    3
+                }
+            }
+        }
+        "notify" => {
+            let mut state: Option<String> = None;
+            let mut socket_override: Option<String> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--ready" => {
+                        state = Some(SD_NOTIFY_READY.to_owned());
+                        i += 1;
+                    }
+                    "--watchdog" => {
+                        state = Some(SD_NOTIFY_WATCHDOG.to_owned());
+                        i += 1;
+                    }
+                    "--stopping" => {
+                        state = Some(SD_NOTIFY_STOPPING.to_owned());
+                        i += 1;
+                    }
+                    flag @ ("--state" | "--socket") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--state" => state = Some(val.clone()),
+                            "--socket" => socket_override = Some(val.clone()),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd notify option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(payload) = state else {
+                eprintln!(
+                    "systemd notify requires one of --state STATE, --ready, --watchdog, or --stopping"
+                );
+                return 2;
+            };
+            let res = match &socket_override {
+                Some(spec) => sd_notify_with_socket(Some(spec.as_str()), &payload),
+                None => sd_notify(&payload),
+            };
+            match res {
+                Ok(delivered) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "delivered": delivered,
+                                "payload_bytes": payload.len(),
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("SD_NOTIFY delivered={delivered} bytes={}", payload.len());
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("sd_notify error: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown systemd subcommand: {other}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -2988,6 +3462,7 @@ fn main() {
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("microvm-bench") => cmd_microvm_bench(&args[1..]),
         Some("lan-boundary") => cmd_lan_boundary(&args[1..]),
+        Some("systemd") => cmd_systemd(&args[1..]),
         Some("upgrade-check") => cmd_upgrade_check(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
@@ -3008,4 +3483,96 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod cli_systemd_tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn cli_systemd_render_validate_pack_and_notify_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "veil-resilience-systemd-cli-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unit_out = dir.join("veil-proxy.service");
+        assert_eq!(
+            cmd_systemd(&[
+                "render".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--out".into(),
+                unit_out.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            cmd_systemd(&[
+                "validate".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--unit-file".into(),
+                unit_out.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        // Reject root user via CLI render and reject /etc/systemd/system via CLI pack.
+        assert_eq!(
+            cmd_systemd(&[
+                "render".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--user".into(),
+                "root".into(),
+            ]),
+            1
+        );
+        assert_eq!(
+            cmd_systemd(&[
+                "pack".into(),
+                "--out-dir".into(),
+                "/etc/systemd/system".into(),
+            ]),
+            3
+        );
+
+        let pack_dir = dir.join("packed");
+        assert_eq!(
+            cmd_systemd(&[
+                "pack".into(),
+                "--out-dir".into(),
+                pack_dir.display().to_string(),
+                "--dynamic-user".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert!(pack_dir.join("systemd-pack-manifest.json").is_file());
+        assert!(pack_dir.join("veil-warden.service").is_file());
+
+        let sock = dir.join("notify.sock");
+        let rx = UnixDatagram::bind(&sock).unwrap();
+        assert_eq!(
+            cmd_systemd(&[
+                "notify".into(),
+                "--ready".into(),
+                "--socket".into(),
+                sock.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let mut buf = [0u8; 32];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

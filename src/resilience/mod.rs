@@ -1,4 +1,6 @@
 pub mod audit_pack;
+#[allow(dead_code)]
+pub mod breakglass_ops;
 pub mod crypto;
 #[allow(dead_code)]
 pub mod deadman_ops;
@@ -46,6 +48,7 @@ pub mod sink;
 pub mod soak;
 #[allow(dead_code)]
 pub mod status_ops;
+pub mod systemd_ops;
 pub mod tell_adapter;
 pub mod upgrade_check;
 #[cfg(any(target_os = "linux", test))]
