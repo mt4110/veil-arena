@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -707,6 +707,84 @@ fn next_dr_suffix() -> String {
     format!("{}.{}.{nanos:x}", std::process::id(), seq)
 }
 
+fn is_macos_system_dir_alias(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if prefix == Path::new("/tmp") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/tmp"));
+        }
+        if prefix == Path::new("/var") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/var"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = prefix;
+    false
+}
+
+fn validate_existing_dr_ancestor_chain(dir: &Path) -> Result<(), String> {
+    let mut existing_ancestor = dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&existing_ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = existing_ancestor.parent() {
+                    if parent.as_os_str().is_empty() {
+                        existing_ancestor = PathBuf::from(".");
+                        break;
+                    }
+                    existing_ancestor = parent.to_path_buf();
+                } else {
+                    return Err(format!(
+                        "unable to locate existing ancestor for DR path {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "stat DR ancestor {} of {}: {e}",
+                    existing_ancestor.display(),
+                    dir.display()
+                ));
+            }
+        }
+    }
+    let mut prefix = PathBuf::new();
+    for comp in existing_ancestor.components() {
+        prefix.push(comp.as_os_str());
+        let pmeta = fs::symlink_metadata(&prefix)
+            .map_err(|e| format!("stat DR path component {}: {e}", prefix.display()))?;
+        if pmeta.file_type().is_symlink() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing symlink component {} in DR path {}",
+                prefix.display(),
+                dir.display()
+            ));
+        }
+        if !pmeta.is_dir() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing non-directory component {} in DR path {}",
+                prefix.display(),
+                dir.display()
+            ));
+        }
+    }
+    let ancestor_canon = fs::canonicalize(&existing_ancestor).map_err(|e| {
+        format!(
+            "canonicalize DR ancestor {}: {e}",
+            existing_ancestor.display()
+        )
+    })?;
+    if is_protected_host_deploy_path(&ancestor_canon) {
+        return Err(format!(
+            "refusing canonicalized protected host ancestor directory {}",
+            ancestor_canon.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_safe_dr_dir(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("DR state directory path must not be empty".to_owned());
@@ -723,6 +801,7 @@ fn ensure_safe_dr_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    validate_existing_dr_ancestor_chain(dir)?;
     if !dir.exists() {
         fs::create_dir_all(dir)
             .map_err(|e| format!("create DR state dir {}: {e}", dir.display()))?;
@@ -762,6 +841,7 @@ pub fn write_dr_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    validate_existing_dr_ancestor_chain(parent)?;
     if !parent.exists() {
         ensure_safe_dr_dir(parent)?;
     }
@@ -1177,6 +1257,11 @@ fn verify_dr_audit_ledger_entries(
         let pk_bytes = decode_hex_fixed::<32>(pk_hex)?;
         let vk = VerifyingKey::from_bytes(&pk_bytes)
             .map_err(|_| format!("audit ledger line {} invalid Ed25519 public key", idx + 1))?;
+        if vk.as_bytes() != authority_public_key.as_bytes() {
+            return Err(
+                "WORM audit ledger entry signed by untrusted/non-authority public key".to_owned(),
+            );
+        }
         let sig_bytes = decode_hex_fixed::<64>(sig_hex)?;
         let sig = Signature::from_bytes(&sig_bytes);
         let payload_canon = canonical_json_str(payload);
@@ -1852,6 +1937,154 @@ mod tests {
                 Some(&tampered_ledger),
             )
             .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2b_01_worm_ledger_rejects_untrusted_rogue_key_and_r2b_06_rejects_nested_symlink_ancestor() {
+        let base = std::env::temp_dir().join(format!("veil-dr-r2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let now = 1_800_000_000u64;
+        let auth_sk = SigningKey::from_bytes(&[61u8; 32]);
+        let auth_vk = auth_sk.verifying_key();
+        let rogue_sk = SigningKey::from_bytes(&[62u8; 32]);
+        let lost_sk = SigningKey::from_bytes(&[63u8; 32]);
+        let lost_pk_hex = encode_hex_lower(lost_sk.verifying_key().as_bytes());
+        let new_sk = SigningKey::from_bytes(&[64u8; 32]);
+
+        let build_worm_entry = |signer: &SigningKey| -> (String, String) {
+            let payload = json!({
+                "schema_version": 1u64,
+                "entry_index": 0u64,
+                "prev_entry_sha256": Value::Null,
+                "event": "dr-anchor"
+            });
+            let payload_canon = canonical_json_str(&payload);
+            let mut msg = Vec::with_capacity(21 + payload_canon.len());
+            msg.extend_from_slice(b"veil-arena-ledger-v1\n");
+            msg.extend_from_slice(payload_canon.as_bytes());
+            let sig_hex = encode_hex_lower(&signer.sign(&msg).to_bytes());
+            let pk_hex = encode_hex_lower(signer.verifying_key().as_bytes());
+            let entry_sha = encode_hex_lower(&Sha256::digest(
+                canonical_json_str(&json!({
+                    "algorithm": "ed25519",
+                    "public_key_hex": pk_hex,
+                    "signature_hex": sig_hex,
+                    "payload": payload,
+                }))
+                .as_bytes(),
+            ));
+            let line = serde_json::to_string(&json!({
+                "algorithm": "ed25519",
+                "public_key_hex": pk_hex,
+                "signature_hex": sig_hex,
+                "entry_sha256": entry_sha,
+                "payload": payload,
+            }))
+            .unwrap();
+            (line, entry_sha)
+        };
+
+        // 1. Rogue/lost-key signed WORM ledger is 100% rejected even when self-consistent!
+        let (rogue_line, rogue_tip) = build_worm_entry(&rogue_sk);
+        let rogue_ledger = base.join("worm-rogue.jsonl");
+        write_dr_atomic_0600(&rogue_ledger, format!("{rogue_line}\n").as_bytes()).unwrap();
+        let rogue_bundle_path = base.join("bundle-rogue.json");
+        create_dr_bundle(
+            DrBundleCreateRequest {
+                bundle_id: "dr-r2b01-rogue".to_owned(),
+                created_at_unix: now,
+                source_host_id: "mac-mini-hub".to_owned(),
+                policy_sha256: "a".repeat(64),
+                audit_chain_tip_sha256: rogue_tip,
+                audit_chain_seq: 1,
+                trust_bundle_epoch: 2,
+                lost_device_id: "lost-mb-r2".to_owned(),
+                lost_key_id: "lost-k-r2".to_owned(),
+                lost_public_key_hex: lost_pk_hex.clone(),
+                authority_key_id: "hub-root-1".to_owned(),
+            },
+            &auth_sk,
+            &rogue_bundle_path,
+        )
+        .unwrap();
+
+        let rogue_err = execute_dr_drill(
+            &rogue_bundle_path,
+            &auth_vk,
+            "linux-dr-standby",
+            &base.join("restored-rogue"),
+            "standby-k3",
+            &new_sk,
+            &lost_sk,
+            now + 5,
+            Some(&rogue_ledger),
+        )
+        .unwrap_err();
+        assert!(
+            rogue_err.contains("untrusted/non-authority"),
+            "unexpected error: {rogue_err}"
+        );
+
+        // 2. Authority-signed WORM ledger succeeds cleanly with `ledger_verified`.
+        let (auth_line, auth_tip) = build_worm_entry(&auth_sk);
+        let auth_ledger = base.join("worm-auth.jsonl");
+        write_dr_atomic_0600(&auth_ledger, format!("{auth_line}\n").as_bytes()).unwrap();
+        let auth_bundle_path = base.join("bundle-auth.json");
+        create_dr_bundle(
+            DrBundleCreateRequest {
+                bundle_id: "dr-r2b01-auth".to_owned(),
+                created_at_unix: now,
+                source_host_id: "mac-mini-hub".to_owned(),
+                policy_sha256: "a".repeat(64),
+                audit_chain_tip_sha256: auth_tip,
+                audit_chain_seq: 1,
+                trust_bundle_epoch: 2,
+                lost_device_id: "lost-mb-r2".to_owned(),
+                lost_key_id: "lost-k-r2".to_owned(),
+                lost_public_key_hex: lost_pk_hex,
+                authority_key_id: "hub-root-1".to_owned(),
+            },
+            &auth_sk,
+            &auth_bundle_path,
+        )
+        .unwrap();
+        let ok_rep = execute_dr_drill(
+            &auth_bundle_path,
+            &auth_vk,
+            "linux-dr-standby",
+            &base.join("restored-auth"),
+            "standby-k3",
+            &new_sk,
+            &lost_sk,
+            now + 5,
+            Some(&auth_ledger),
+        )
+        .expect("authority-signed WORM ledger must pass");
+        assert_eq!(
+            ok_rep.audit_verification_mode,
+            AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED
+        );
+
+        // 3. R2B-06: Multi-level missing-child symlink traversal (`/tmp/.../evil_link/sub/child`)
+        // fails closed BEFORE creating `sub/child` inside symlink target.
+        let real_target = base.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let evil_link = base.join("evil_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_target, &evil_link).unwrap();
+        let nested_child = evil_link.join("sub").join("child");
+        assert!(
+            ensure_safe_dr_dir(&nested_child).is_err(),
+            "multi-level missing child under symlink ancestor must fail closed"
+        );
+        assert!(
+            !real_target.join("sub").exists(),
+            "symlink target must not have sub/child created"
         );
 
         let _ = fs::remove_dir_all(&base);

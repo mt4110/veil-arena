@@ -15,12 +15,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::net::UnixDatagram;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 
 pub const SYSTEMD_UNIT_SCHEMA_V1: &str = "veil-systemd-unit.v1";
 pub const SYSTEMD_PACK_SCHEMA_V1: &str = "veil-systemd-pack.v1";
@@ -317,6 +317,7 @@ fn is_forbidden_writable_system_root(path_str: &str) -> bool {
     matches!(
         normalized,
         "/etc"
+            | "/private/etc"
             | "/usr"
             | "/bin"
             | "/sbin"
@@ -324,16 +325,23 @@ fn is_forbidden_writable_system_root(path_str: &str) -> bool {
             | "/lib64"
             | "/boot"
             | "/root"
+            | "/home"
+            | "/var/spool/cron"
+            | "/private/var/spool/cron"
             | "/proc"
             | "/sys"
             | "/dev"
     ) || normalized.starts_with("/etc/")
+        || normalized.starts_with("/private/etc/")
         || normalized.starts_with("/usr/")
         || normalized.starts_with("/bin/")
         || normalized.starts_with("/sbin/")
         || normalized.starts_with("/lib/")
         || normalized.starts_with("/lib64/")
         || normalized.starts_with("/root/")
+        || normalized.starts_with("/home/")
+        || normalized.starts_with("/var/spool/cron/")
+        || normalized.starts_with("/private/var/spool/cron/")
         || normalized.starts_with("/proc/")
         || normalized.starts_with("/sys/")
         || normalized.starts_with("/dev/")
@@ -386,16 +394,28 @@ fn validate_exec_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_token_non_loopback(token: &str) -> Option<String> {
-    let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ','));
-    if cleaned.is_empty() {
-        return None;
+fn strip_scheme_and_path(mut s: &str) -> &str {
+    if let Some(pos) = s.find("://") {
+        let scheme = &s[..pos];
+        if !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            s = &s[pos + 3..];
+        }
     }
-    let candidate = if let Some((_, rhs)) = cleaned.rsplit_once('=') {
-        rhs.trim_matches(|c| matches!(c, '"' | '\''))
-    } else {
-        cleaned
-    };
+    if !s.starts_with('/')
+        && let Some(idx) = s.find(['/', '?', '#'])
+    {
+        s = &s[..idx];
+    }
+    s
+}
+
+fn check_single_endpoint_non_loopback(raw: &str) -> Option<String> {
+    let candidate = strip_scheme_and_path(raw.trim_matches(|c| matches!(c, '"' | '\'' | ',')));
     if candidate.is_empty() {
         return None;
     }
@@ -406,7 +426,7 @@ fn check_token_non_loopback(token: &str) -> Option<String> {
         .strip_prefix("*:")
         .or_else(|| candidate.strip_prefix(':'))
         && !port_str.starts_with('+')
-        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+        && port_str.parse::<u16>().is_ok()
     {
         return Some(candidate.to_owned());
     }
@@ -426,6 +446,103 @@ fn check_token_non_loopback(token: &str) -> Option<String> {
         return Some(ip.to_string());
     }
     None
+}
+
+fn check_token_non_loopback(token: &str) -> Option<String> {
+    let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ','));
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(found) = check_single_endpoint_non_loopback(cleaned) {
+        return Some(found);
+    }
+    if let Some((_, rhs)) = cleaned.split_once('=')
+        && let Some(found) = check_single_endpoint_non_loopback(rhs)
+    {
+        return Some(found);
+    }
+    if let Some((_, rhs)) = cleaned.rsplit_once('=')
+        && let Some(found) = check_single_endpoint_non_loopback(rhs)
+    {
+        return Some(found);
+    }
+    None
+}
+
+fn is_allowed_systemd_env_key(key: &str) -> bool {
+    if matches!(
+        key,
+        "RUST_LOG" | "RUST_BACKTRACE" | "BIND_ADDR" | "BIND_V6" | "LISTEN"
+    ) {
+        return true;
+    }
+    if let Some(suffix) = key.strip_prefix("VEIL_") {
+        return !suffix.is_empty()
+            && !key.ends_with("_PROXY")
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    false
+}
+
+fn validate_systemd_environment_value(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty `Environment=` directive is forbidden".to_owned());
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch.is_whitespace() {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(format!("unclosed quote in `Environment={raw}`"));
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return Err("empty `Environment=` directive is forbidden".to_owned());
+    }
+    for assignment in tokens {
+        let Some((key, val)) = assignment.split_once('=') else {
+            return Err(format!(
+                "malformed `Environment=` entry `{assignment}` (expected `KEY=VALUE`)"
+            ));
+        };
+        if !is_allowed_systemd_env_key(key) {
+            return Err(format!(
+                "disallowed `Environment=` variable `{key}` (only RUST_LOG, RUST_BACKTRACE, BIND_ADDR, BIND_V6, LISTEN, or VEIL_* allowed)"
+            ));
+        }
+        if let Some(exposed) = detect_non_loopback_exposure(val) {
+            return Err(format!(
+                "non-loopback network exposure in `Environment=` (`{key}`): {exposed}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Detect non-loopback network bind/listen exposure (`0.0.0.0`, `[::]`, `*:PORT`, or non-loopback
@@ -1130,10 +1247,12 @@ pub fn validate_systemd_unit_text(
     }
 
     for (k, v) in &svc_entries {
-        if matches!(
-            k.as_str(),
-            "Environment" | "ListenStream" | "ListenDatagram"
-        ) && let Some(exposed) = detect_non_loopback_exposure(v)
+        if k == "Environment" {
+            if let Err(e) = validate_systemd_environment_value(v) {
+                errors.push(e);
+            }
+        } else if matches!(k.as_str(), "ListenStream" | "ListenDatagram")
+            && let Some(exposed) = detect_non_loopback_exposure(v)
         {
             errors.push(format!(
                 "non-loopback network exposure in `{k}=`: {exposed}"
@@ -1387,8 +1506,47 @@ fn read_regular_unit_file(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
 }
 
+fn extract_exec_start_binary(unit_text: &str) -> Option<String> {
+    for raw_line in unit_text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(val) = trimmed.strip_prefix("ExecStart=") {
+            let bin = val.split_whitespace().next()?.trim();
+            if !bin.is_empty() {
+                return Some(bin.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_verify_stderr_dry_run_binary_absent_only(
+    stderr: &str,
+    expected_exec_bin: Option<&str>,
+) -> bool {
+    let Some(exec_bin) = expected_exec_bin.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let expected_fragment = format!("{exec_bin} is not executable: No such file or directory");
+    let mut non_empty_lines = 0usize;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_lines += 1;
+        if !trimmed.contains(&expected_fragment) {
+            return false;
+        }
+    }
+    non_empty_lines > 0
+}
+
 #[cfg(target_os = "linux")]
-fn run_systemd_analyze_on_file(path: &Path) -> SystemdAnalyzeResult {
+fn run_systemd_analyze_on_file(
+    path: &Path,
+    expected_exec_bin: Option<&str>,
+) -> SystemdAnalyzeResult {
     use std::process::Command;
 
     let verify_out = match Command::new("systemd-analyze")
@@ -1417,10 +1575,9 @@ fn run_systemd_analyze_on_file(path: &Path) -> SystemdAnalyzeResult {
     let verify_stderr = String::from_utf8_lossy(&verify_out.stderr)
         .trim()
         .to_owned();
-    // Note: in dry-run staging, `ExecStart=` binary may not yet be installed at `/usr/local/bin/...`.
-    // Treat `systemd-analyze verify` exit 0 as pass; if non-zero solely due to uninstalled dry-run
-    // ExecStart binary ("is not executable: No such file or directory"), report clearly.
-    let verify_ok = verify_out.status.success();
+    let dry_run_binary_absent = !verify_out.status.success()
+        && is_verify_stderr_dry_run_binary_absent_only(&verify_stderr, expected_exec_bin);
+    let verify_ok = verify_out.status.success() || dry_run_binary_absent;
 
     let sec_out = Command::new("systemd-analyze")
         .args(["security", "--no-pager", "--offline=true"])
@@ -1453,6 +1610,13 @@ fn run_systemd_analyze_on_file(path: &Path) -> SystemdAnalyzeResult {
     };
 
     let all_ok = verify_ok && security_ok == Some(true);
+    let status = if !all_ok {
+        "fail"
+    } else if dry_run_binary_absent {
+        "pass_dry_run_binary_absent"
+    } else {
+        "pass"
+    };
     let detail = format!(
         "verify_ok={verify_ok} ({}) | security_ok={:?} ({sec_summary})",
         if verify_stderr.is_empty() {
@@ -1463,11 +1627,7 @@ fn run_systemd_analyze_on_file(path: &Path) -> SystemdAnalyzeResult {
         security_ok
     );
     SystemdAnalyzeResult {
-        status: if all_ok {
-            "pass".to_owned()
-        } else {
-            "fail".to_owned()
-        },
+        status: status.to_owned(),
         verify_ok: Some(verify_ok),
         security_ok,
         detail,
@@ -1475,7 +1635,10 @@ fn run_systemd_analyze_on_file(path: &Path) -> SystemdAnalyzeResult {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_systemd_analyze_on_file(_path: &Path) -> SystemdAnalyzeResult {
+fn run_systemd_analyze_on_file(
+    _path: &Path,
+    _expected_exec_bin: Option<&str>,
+) -> SystemdAnalyzeResult {
     SystemdAnalyzeResult::os_not_applicable()
 }
 
@@ -1487,13 +1650,15 @@ pub fn validate_systemd_unit_file(
     run_systemd_analyze: bool,
 ) -> Result<SystemdValidationReport, String> {
     if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-        let mut report = validate_systemd_unit_text(&read_regular_unit_file(path)?, service);
+        let unit_text = read_regular_unit_file(path)?;
+        let expected_exec_bin = extract_exec_start_binary(&unit_text);
+        let mut report = validate_systemd_unit_text(&unit_text, service);
         if let Err(name_err) = validate_unit_name(fname) {
             report.errors.insert(0, name_err);
             report.passed = false;
         }
         if run_systemd_analyze {
-            let analyze = run_systemd_analyze_on_file(path);
+            let analyze = run_systemd_analyze_on_file(path, expected_exec_bin.as_deref());
             if analyze.status == "fail" {
                 report
                     .errors
@@ -1518,8 +1683,10 @@ fn validate_sd_notify_payload(state: &str) -> Result<(), String> {
             state.len()
         ));
     }
-    if state.as_bytes().contains(&0) {
-        return Err("sd_notify payload must not contain NUL bytes".to_owned());
+    if state.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(
+            "sd_notify payload must not contain control characters other than `\\n`".to_owned(),
+        );
     }
     Ok(())
 }
@@ -1532,13 +1699,26 @@ pub fn sd_notify_with_socket(socket_spec: Option<&str>, state: &str) -> Result<b
     let Some(raw_addr) = socket_spec.filter(|s| !s.is_empty()) else {
         return Ok(false);
     };
-    if raw_addr.as_bytes().contains(&0) {
-        return Err("NOTIFY_SOCKET contains forbidden NUL byte".to_owned());
+    if raw_addr.chars().any(char::is_control) {
+        return Err("NOTIFY_SOCKET contains forbidden control character".to_owned());
     }
 
     if raw_addr.starts_with('/') {
+        if raw_addr.len() > 104 {
+            return Err(format!(
+                "NOTIFY_SOCKET filesystem path length {} exceeds 104-byte Unix sun_path limit",
+                raw_addr.len()
+            ));
+        }
         if raw_addr.contains("..") {
             return Err("NOTIFY_SOCKET filesystem path must not contain `..`".to_owned());
+        }
+        let meta = fs::symlink_metadata(raw_addr)
+            .map_err(|e| format!("stat NOTIFY_SOCKET `{raw_addr}`: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(format!(
+                "refusing symlink or non-socket NOTIFY_SOCKET `{raw_addr}`"
+            ));
         }
         let sock = UnixDatagram::unbound()
             .map_err(|e| format!("open unbound UnixDatagram socket: {e}"))?;
@@ -1557,6 +1737,12 @@ pub fn sd_notify_with_socket(socket_spec: Option<&str>, state: &str) -> Result<b
     if let Some(abstract_name) = raw_addr.strip_prefix('@') {
         if abstract_name.is_empty() {
             return Err("abstract NOTIFY_SOCKET name after `@` must not be empty".to_owned());
+        }
+        if raw_addr.len() > 107 {
+            return Err(format!(
+                "abstract NOTIFY_SOCKET length {} exceeds 107-byte limit",
+                raw_addr.len()
+            ));
         }
         #[cfg(target_os = "linux")]
         {
@@ -1604,6 +1790,21 @@ pub fn sd_notify(state: &str) -> Result<bool, String> {
     sd_notify_with_socket(env_val.as_deref(), state)
 }
 
+fn is_macos_system_dir_alias(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if prefix == Path::new("/tmp") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/tmp"));
+        }
+        if prefix == Path::new("/var") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/var"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = prefix;
+    false
+}
+
 fn ensure_safe_artifact_dir(dir: &Path) -> Result<(), String> {
     let raw = dir.to_string_lossy();
     if raw.contains("..") {
@@ -1618,6 +1819,72 @@ fn ensure_safe_artifact_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+
+    // Walk upward to the deepest existing ancestor BEFORE creating directories, verifying every
+    // existing prefix component for symlinks and checking the canonical ancestor fail-closed.
+    let mut existing_ancestor = dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&existing_ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = existing_ancestor.parent() {
+                    if parent.as_os_str().is_empty() {
+                        existing_ancestor = PathBuf::from(".");
+                        break;
+                    }
+                    existing_ancestor = parent.to_path_buf();
+                } else {
+                    return Err(format!(
+                        "unable to locate existing ancestor for {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "stat ancestor {} of {}: {e}",
+                    existing_ancestor.display(),
+                    dir.display()
+                ));
+            }
+        }
+    }
+    let mut prefix = PathBuf::new();
+    for comp in existing_ancestor.components() {
+        prefix.push(comp.as_os_str());
+        let pmeta = fs::symlink_metadata(&prefix)
+            .map_err(|e| format!("stat artifact path component {}: {e}", prefix.display()))?;
+        if pmeta.file_type().is_symlink() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing symlink component {} in artifact directory {}",
+                prefix.display(),
+                dir.display()
+            ));
+        }
+        if !pmeta.is_dir() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing non-directory component {} in artifact directory {}",
+                prefix.display(),
+                dir.display()
+            ));
+        }
+    }
+    let ancestor_canon = fs::canonicalize(&existing_ancestor).map_err(|e| {
+        format!(
+            "canonicalize artifact ancestor {}: {e}",
+            existing_ancestor.display()
+        )
+    })?;
+    let ancestor_canon_str = ancestor_canon.to_string_lossy();
+    if is_forbidden_system_systemd_path(&ancestor_canon_str)
+        || is_forbidden_writable_system_root(&ancestor_canon_str)
+    {
+        return Err(format!(
+            "refusing canonicalized protected host ancestor directory {}",
+            ancestor_canon.display()
+        ));
+    }
+
     if !dir.exists() {
         fs::create_dir_all(dir)
             .map_err(|e| format!("create artifact directory {}: {e}", dir.display()))?;
@@ -1633,16 +1900,15 @@ fn ensure_safe_artifact_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    if let Ok(canon) = fs::canonicalize(dir) {
-        let canon_str = canon.to_string_lossy();
-        if is_forbidden_system_systemd_path(&canon_str)
-            || is_forbidden_writable_system_root(&canon_str)
-        {
-            return Err(format!(
-                "refusing canonicalized protected host directory {}",
-                canon.display()
-            ));
-        }
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| format!("canonicalize artifact directory {}: {e}", dir.display()))?;
+    let canon_str = canon.to_string_lossy();
+    if is_forbidden_system_systemd_path(&canon_str) || is_forbidden_writable_system_root(&canon_str)
+    {
+        return Err(format!(
+            "refusing canonicalized protected host directory {}",
+            canon.display()
+        ));
     }
     Ok(())
 }
@@ -2254,11 +2520,174 @@ mod tests {
             {
                 assert!(matches!(
                     rep.systemd_analyze.status.as_str(),
-                    "pass" | "fail" | "tool_unavailable"
+                    "pass" | "pass_dry_run_binary_absent" | "fail" | "tool_unavailable"
                 ));
             }
         }
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn r2a_04_r2a_07_r2c_03_env_allowlist_url_wildcard_symlink_ancestor_sd_notify_and_dry_run_analyze()
+     {
+        let proxy_unit =
+            render_systemd_unit(&SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy))
+                .unwrap();
+
+        // R2A-04 (1): Environment= allowlist rejects loader/runtime/proxy vars fail-closed.
+        for bad_env in [
+            "Environment=LD_PRELOAD=/tmp/evil.so",
+            "Environment=LD_LIBRARY_PATH=/tmp/lib",
+            "Environment=PATH=/tmp/bin:/usr/bin",
+            "Environment=HOME=/tmp",
+            "Environment=SHELL=/bin/sh",
+            "Environment=OPENSSL_CONF=/tmp/openssl.cnf",
+            "Environment=HTTP_PROXY=http://127.0.0.1:8080",
+            "Environment=HTTPS_PROXY=http://127.0.0.1:8080",
+            "Environment=ALL_PROXY=socks5://127.0.0.1:1080",
+            "Environment=VEIL_HTTP_PROXY=http://127.0.0.1:8080",
+            "Environment=GCONV_PATH=/tmp/gconv",
+            "Environment=HOSTALIASES=/tmp/hosts",
+            "Environment=\"RUST_LOG=info\" \"LD_PRELOAD=/tmp/evil.so\"",
+            "Environment=VEIL_lower=1",
+            "Environment=VEIL_=1",
+            "Environment=",
+            "Environment=NO_EQUALS_SIGN",
+        ] {
+            let mutated =
+                proxy_unit.replace("Restart=always\n", &format!("{bad_env}\nRestart=always\n"));
+            let rep = validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "disallowed Environment `{bad_env}` must be rejected"
+            );
+        }
+
+        // Allowed Environment= keys with safe values pass.
+        let safe_env_unit = proxy_unit.replace(
+            "Restart=always\n",
+            "Environment=RUST_LOG=info\nEnvironment=RUST_BACKTRACE=1\nEnvironment=\"VEIL_MODE=enforce\" \"BIND_ADDR=http://127.0.0.1:18080/health\"\nRestart=always\n",
+        );
+        let safe_rep = validate_systemd_unit_text(&safe_env_unit, VeilLinuxService::VeilProxy);
+        assert!(
+            safe_rep.passed,
+            "allowed Environment vars must pass: {:?}",
+            safe_rep.errors
+        );
+
+        // R2A-04 (2): URL/transport schemes + trailing paths and `:0` / `*:0` wildcards rejected.
+        for bad_endpoint in [
+            "--listen=http://0.0.0.0:18080/health",
+            "--listen=https://192.168.1.50:8443/api",
+            "--listen=tcp://[::]:9000",
+            "--listen=udp://10.0.0.5:5353/dns",
+            "--listen=ws://192.168.1.10:8080/ws",
+            "--listen=wss://192.168.1.10/stream",
+            "--listen=:0",
+            "--listen=*:0",
+            "--listen=tcp://:0",
+            "--listen=http://*:0/health",
+        ] {
+            let mutated = proxy_unit.replace("--listen 127.0.0.1:18080", bad_endpoint);
+            assert!(
+                !validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "exposed endpoint `{bad_endpoint}` must be rejected"
+            );
+        }
+        // Loopback URL endpoints remain valid.
+        for safe_endpoint in [
+            "--listen=http://127.0.0.1:18080/health",
+            "--listen=https://[::1]:18080/status",
+        ] {
+            let mutated = proxy_unit.replace("--listen 127.0.0.1:18080", safe_endpoint);
+            assert!(
+                validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "loopback URL `{safe_endpoint}` should be allowed"
+            );
+        }
+
+        // R2A-04 (3): `/home`, `/home/...`, `/var/spool/cron`, `/var/spool/cron/...` forbidden.
+        for forbidden_rw in [
+            "/home",
+            "/home/alice/.ssh",
+            "/var/spool/cron",
+            "/var/spool/cron/crontabs",
+        ] {
+            let mut spec = SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy);
+            spec.read_write_paths = vec![forbidden_rw.to_owned()];
+            assert!(
+                render_systemd_unit(&spec).is_err(),
+                "writable path `{forbidden_rw}` must be rejected"
+            );
+        }
+
+        // R2A-07 (1): `ensure_safe_artifact_dir` rejects multi-level missing-child symlink traversal
+        // BEFORE calling `fs::create_dir_all`.
+        let base = std::env::temp_dir().join(format!("veil-r2a07-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target_dir = base.join("real_target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let evil_link = base.join("evil_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &evil_link).unwrap();
+        let nested_under_link = evil_link.join("sub").join("child");
+        assert!(
+            ensure_safe_artifact_dir(&nested_under_link).is_err(),
+            "multi-level missing child under symlink ancestor must fail closed"
+        );
+        assert!(
+            !target_dir.join("sub").exists(),
+            "symlink target must not have sub/child created before rejection"
+        );
+
+        // R2A-07 (2): `sd_notify` rejects non-`\n` control chars in payload, control chars /
+        // overlong paths in socket_spec, and symlink/non-socket filesystem targets.
+        assert!(sd_notify_with_socket(None, "READY=1\rSTATUS=ok").is_err());
+        assert!(sd_notify_with_socket(None, "READY=1\x1b[31m").is_err());
+        assert!(sd_notify_with_socket(None, "READY=1\0").is_err());
+        assert!(sd_notify_with_socket(Some("/tmp/bad\nsock"), SD_NOTIFY_READY).is_err());
+        let long_path = format!("/{}", "a".repeat(104));
+        assert!(sd_notify_with_socket(Some(&long_path), SD_NOTIFY_READY).is_err());
+        let long_abstract = format!("@{}", "a".repeat(107));
+        assert!(sd_notify_with_socket(Some(&long_abstract), SD_NOTIFY_READY).is_err());
+
+        let regular_file = base.join("not-a-socket.txt");
+        fs::write(&regular_file, b"hello").unwrap();
+        assert!(
+            sd_notify_with_socket(Some(regular_file.to_str().unwrap()), SD_NOTIFY_READY).is_err(),
+            "regular file must be rejected as NOTIFY_SOCKET"
+        );
+        let sock_real = base.join("real.sock");
+        let _rx = UnixDatagram::bind(&sock_real).unwrap();
+        let sock_link = base.join("link.sock");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sock_real, &sock_link).unwrap();
+        assert!(
+            sd_notify_with_socket(Some(sock_link.to_str().unwrap()), SD_NOTIFY_READY).is_err(),
+            "symlink to socket must be rejected as NOTIFY_SOCKET"
+        );
+
+        // R2C-03: `is_verify_stderr_dry_run_binary_absent_only` passes ONLY when every non-empty
+        // line is the expected ExecStart binary missing on disk, and fails closed otherwise.
+        assert!(is_verify_stderr_dry_run_binary_absent_only(
+            "veil-proxy.service: Command /usr/local/bin/veil-proxy is not executable: No such file or directory\n",
+            Some("/usr/local/bin/veil-proxy")
+        ));
+        assert!(!is_verify_stderr_dry_run_binary_absent_only(
+            "",
+            Some("/usr/local/bin/veil-proxy")
+        ));
+        assert!(!is_verify_stderr_dry_run_binary_absent_only(
+            "veil-proxy.service: Command /usr/local/bin/veil-proxy is not executable: No such file or directory\nveil-proxy.service:12: Unknown key name 'BadKey'\n",
+            Some("/usr/local/bin/veil-proxy")
+        ));
+        assert!(!is_verify_stderr_dry_run_binary_absent_only(
+            "veil-proxy.service: Command /usr/bin/other is not executable: No such file or directory\n",
+            Some("/usr/local/bin/veil-proxy")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

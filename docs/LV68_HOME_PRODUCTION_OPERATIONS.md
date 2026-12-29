@@ -48,12 +48,21 @@ veil-status check --state-dir "$VEIL_STATE_DIR" --json
 export VEIL_OPS_DIR="$HOME/.local/state/veil-hub/ops"
 mkdir -m 700 -p "$VEIL_OPS_DIR"
 
+# Linux (sha256sum) / macOS (shasum -a 256) 両対応のポータブル POSIX ハッシュヘルパー
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 # 初回のみ: ブリッジ署名用 Ed25519 鍵ペア生成（seed: 0600, pub: 0644）
 veil-arena-resilience keygen \
   --seed-out "$VEIL_OPS_DIR/bridge.sk.hex" \
   --pub-out "$VEIL_OPS_DIR/bridge.pk.hex"
 
-BIN_SHA256="$(shasum -a 256 "$(command -v veil-status)" | awk '{print $1}')"
+BIN_SHA256="$(sha256_file "$(command -v veil-status)")"
 
 # 1) 基本スキーマ (veil-home-bridge.v1) の署名付きエクスポート
 veil-status bridge export \
@@ -65,6 +74,7 @@ veil-status bridge export \
   --out "$VEIL_OPS_DIR/home-bridge.v1.json"
 
 # 2) 拡張テレメトリ付きスキーマ (veil-home-bridge.v1.1: Break-Glass / A/B Deploy / DR / SLA 統合)
+#    --breakglass-min-seq / --breakglass-expected-tip-sha256 を併用すると台帳切り詰めを fail-closed で検知可能
 veil-status bridge export \
   --state-dir "$VEIL_STATE_DIR" \
   --host-id mac-mini-hub \
@@ -73,6 +83,7 @@ veil-status bridge export \
   --schema-v1-1 \
   --breakglass-ledger "$VEIL_OPS_DIR/breakglass-audit.jsonl" \
   --breakglass-public-hex-file "$VEIL_OPS_DIR/breakglass.pk.hex" \
+  --breakglass-min-seq 1 \
   --ab-state "$VEIL_OPS_DIR/ab-veil-status/deploy-state.json" \
   --dr-report "$VEIL_OPS_DIR/dr-report.json" \
   --sla-json "$VEIL_OPS_DIR/sla-summary.json" \
@@ -92,7 +103,7 @@ veil-status bridge validate \
 監視対象プロセスとは独立した Deadman 経路で単調増加 `seq` 付きの署名ハートビートを発行・検査し、アラート嵐に対する有界 `O(1)` フラップ制御を確認する。
 
 ```bash
-STATE_DIGEST="$(shasum -a 256 "$VEIL_OPS_DIR/home-bridge.v1.json" | awk '{print $1}')"
+STATE_DIGEST="$(sha256_file "$VEIL_OPS_DIR/home-bridge.v1.json")"
 
 # ハートビート発行（0600 アトミック書き込み）
 veil-status deadman beat \
@@ -192,10 +203,12 @@ veil-status breakglass open \
 `now_unix >= expires_at_unix` に到達した Grant は、ファイル削除や手動操作に依存せず評価時点で自動的に `expired_count` に遷移し、再ロックされる。
 
 ```bash
-# 台帳全体のアクティブ／期限切れ／失効件数を確認
+# 台帳全体のアクティブ／期限切れ／失効件数を確認（--min-seq / --expected-tip-sha256 で末尾切り詰めを fail-closed 検知）
 veil-status breakglass status \
   --ledger "$VEIL_OPS_DIR/breakglass-audit.jsonl" \
   --public-hex-file "$VEIL_OPS_DIR/breakglass.pk.hex" \
+  --min-seq 1 \
+  --expected-tip-sha256 "$EXPECTED_BG_TIP_SHA256" \
   --json
 
 # 特定 Grant ファイルが対象レイヤー・スコープで現在も有効かつ未失効かを厳密検証
@@ -205,6 +218,7 @@ veil-status breakglass status \
   --grant "$VEIL_OPS_DIR/bg-20261229-01.grant.json" \
   --layer L5 \
   --scope sql.orders.readonly \
+  --min-seq 1 \
   --json
 ```
 
@@ -224,12 +238,14 @@ veil-status breakglass revoke \
 
 ### 2.4 ハッシュ連鎖台帳の改ざん監査（`audit`）
 
-`GENESIS_PREV_HASH`（`00..00`）からの `prev_hash -> entry_hash` 連鎖、`seq` 連続性、全エントリの Ed25519 署名を検証する（1バイト改ざん・行削除・順序入替で `exit 3` 拒否）。
+`GENESIS_PREV_HASH`（`00..00`）からの `prev_hash -> entry_hash` 連鎖、`seq` 連続性、全エントリの Ed25519 署名を検証する（1バイト改ざん・行削除・順序入替で `exit 3` 拒否）。末尾の `revoke` エントリごと台帳を切り詰めるロールバック攻撃を防ぐため、既知の最小連番 `--min-seq` および先端ハッシュ `--expected-tip-sha256` をピン留め指定できる。
 
 ```bash
 veil-status breakglass audit \
   --ledger "$VEIL_OPS_DIR/breakglass-audit.jsonl" \
   --public-hex-file "$VEIL_OPS_DIR/breakglass.pk.hex" \
+  --min-seq 2 \
+  --expected-tip-sha256 "$EXPECTED_BG_TIP_SHA256" \
   --json
 ```
 
@@ -261,7 +277,7 @@ veil-arena-resilience upgrade-check --inject-fault seatbelt_broken --json ; echo
 ```bash
 export AB_ROOT="$VEIL_OPS_DIR/ab-veil-status"
 CANDIDATE_BIN="/path/to/verified/veil-status"
-CANDIDATE_SHA="$(shasum -a 256 "$CANDIDATE_BIN" | awk '{print $1}')"
+CANDIDATE_SHA="$(sha256_file "$CANDIDATE_BIN")"
 
 # 1) 初回スロット初期化（slot_a 確定 + <AB_ROOT>/current アトミック作成）
 veil-arena-resilience ab-deploy init \
@@ -274,7 +290,7 @@ veil-arena-resilience ab-deploy init \
 
 # 2) 新バージョン配備（事前 SHA-256 検証 -> 非アクティブスロット検証 -> アトミック切替 -> 切替後ヘルス検証）
 NEXT_BIN="/path/to/verified/veil-status-next"
-NEXT_SHA="$(shasum -a 256 "$NEXT_BIN" | awk '{print $1}')"
+NEXT_SHA="$(sha256_file "$NEXT_BIN")"
 
 veil-arena-resilience ab-deploy apply \
   --root "$AB_ROOT" \
@@ -492,9 +508,9 @@ veil-presign trust fido2-verify \
   --json
 ```
 
-### 4.4 災害復旧（DR）バンドル作成と横断リストアドリル（`RPO = 0s` / `RTO < 30s`）
+### 4.4 災害復旧（DR）バンドル作成と横断リストアドリル（`audit_entries_lost == 0` / `RTO < 30s`）
 
-ハブや端末の喪失を想定し、平文秘密情報ゼロの署名付き `veil-dr-bundle.v1` から待機ノードへ信頼エポック（`trust_bundle_epoch + 1`）・監査チェーン先端・ポリシーハッシュを引き継ぎ、紛失鍵の `100%` 拒否と新鍵の `100%` 受理を実測証明する。
+ハブや端末の喪失を想定し、平文秘密情報ゼロの署名付き `veil-dr-bundle.v1` から待機ノードへ信頼エポック（`trust_bundle_epoch + 1`）・監査チェーン先端・ポリシーハッシュを引き継ぎ、紛失鍵の `100%` 拒否と新鍵の `100%` 受理を実測証明する。`--audit-ledger` に実監査台帳 JSONL を渡すと全エントリの署名・ハッシュ連鎖・先端一致を検証して `audit_verification_mode: "ledger_verified"` かつ実測 `audit_entries_lost` を記録する（省略時はアンカー整合確認のみの `audit_verification_mode: "anchor_only"` として正直に区別される）。
 
 ```bash
 export DR_DIR="$VEIL_OPS_DIR/dr-drill"
@@ -505,7 +521,7 @@ veil-arena-resilience keygen --seed-out "$DR_DIR/auth.sk.hex" --pub-out "$DR_DIR
 veil-arena-resilience keygen --seed-out "$DR_DIR/lost.sk.hex" --pub-out "$DR_DIR/lost.pk.hex"
 veil-arena-resilience keygen --seed-out "$DR_DIR/new.sk.hex"  --pub-out "$DR_DIR/new.pk.hex"
 
-POLICY_SHA="$(shasum -a 256 "$HOME/.local/state/veil-hub/sql-guard-policy.json" | awk '{print $1}')"
+POLICY_SHA="$(sha256_file "$HOME/.local/state/veil-hub/sql-guard-policy.json")"
 AUDIT_TIP_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 # 1) 署名付き DR リカバリバンドル作成（0600 アトミック出力、秘密漏洩 0 B）
@@ -525,6 +541,7 @@ veil-arena-resilience dr create-bundle \
   --json
 
 # 2) 待機ノード状態ディレクトリへの DR リストアドリル実行と RPO/RTO 計測レポート出力
+#    (--audit-ledger 指定で `audit_verification_mode: "ledger_verified"`、省略時は `"anchor_only"`)
 veil-arena-resilience dr execute-drill \
   --bundle "$DR_DIR/dr-bundle.json" \
   --authority-public-hex-file "$DR_DIR/auth.pk.hex" \
@@ -533,11 +550,12 @@ veil-arena-resilience dr execute-drill \
   --new-key-id standby-key-k5 \
   --new-secret-hex-file "$DR_DIR/new.sk.hex" \
   --lost-secret-hex-file "$DR_DIR/lost.sk.hex" \
+  --audit-ledger "$VEIL_OPS_DIR/breakglass-audit.jsonl" \
   --out "$VEIL_OPS_DIR/dr-report.json" \
   --json
 ```
 
-合格条件（`dr-report.json`）: `restored_ok == true`、`lost_key_rejected == true`、`new_key_accepted == true`、`audit_chain_intact == true`、`audit_entries_lost == 0`（`rpo_secs == 0`）、`secret_leaked_bytes == 0`、`rto_ms < 30000`。
+合格条件（`dr-report.json`）: `restored_ok == true`、`lost_key_rejected == true`、`new_key_accepted == true`、`audit_chain_intact == true`、`audit_entries_lost == 0`、`secret_leaked_bytes == 0`、`rto_ms < 30000`。なお、`audit_entries_lost == 0`（台帳エントリ欠損ゼロ）と `rpo_secs`（`verified_at_unix - bundle.created_at_unix` で算出されるバンドル経過秒数）は別指標として管理する。
 
 ---
 
@@ -552,9 +570,9 @@ veil-arena-resilience dr execute-drill \
 | 長時間稼働 RSS 線形傾き上限 | **`<= 8192 KiB/hr`** | 長時間ソーク時系列に対する独立最小二乗法（OLS）線形回帰 | ソーク不合格・メモリリーク調査ゲート |
 | ファイルディスクリプタ増分 (`FD Δ`) | **定常 `Δ0`（ハード上限 `<= 4`）** | ソーク開始・定常区間・終了時のプロセス FD 数差分計測 | リソースリークとして不合格判定 |
 | アトミック A/B ロールバック時間 | **`< 10 s`** (`AUTO_ROLLBACK_SLO_MS = 10000`) | `ab-deploy apply` 異常注入時の `rollback_duration_ms` 実測 | 3連続失敗で Boot-Loop ブレーカー遮断 |
-| 災害復旧目標 (`DR RPO / RTO`) | **`RPO = 0 s` / `RTO < 30 s`** | `dr execute-drill` における `audit_entries_lost == 0` かつ `rto_ms < 30000` | リストア拒否・旧状態汚染ゼロ維持 |
+| 災害復旧目標 (`DR 監査欠損 / RTO`) | **`audit_entries_lost == 0` / `RTO < 30 s`**（バンドル経過 `rpo_secs` は別途記録） | `dr execute-drill`（`--audit-ledger` 付き `ledger_verified`）における `audit_entries_lost == 0` かつ `rto_ms < 30000` | リストア拒否・旧状態汚染ゼロ維持 |
 | `veil-status` 起動・走査時間 | **`< 50 ms`** | ローカル `--state-dir` 7層単一パス検査の wall-clock 計測 | 外部ブロッキング I/O 混入禁止 |
-| 形式検証（Kani Model Checker） | **`55 / 55 VERIFIED`（シャドウモデル `0`）** | `hp-ubuntu` 上の Kani `0.69.0` によるプロダクション関数直接証明 | 1件でも未検証・反例があればマージ不可 |
+| 形式検証（Kani Model Checker） | **42 Tier A 本番関数直接証明 + 13 Tier B ポリシー仕様モデル = 計 `55 / 55 VERIFIED`** | `hp-ubuntu` 上の Kani `0.69.0` による 42 Tier A 本番関数直接証明＋13 Tier B ポリシー仕様モデル検証 | 1件でも未検証・反例があればマージ不可 |
 
 ---
 
@@ -571,13 +589,13 @@ veil-arena-resilience dr execute-drill \
 | 層 / 領域 | 主要コンポーネント | Tier 1（物理実機ライブ実測） | Tier 2（分離 VM / 複数 `netns` 実測） | Tier 3（形式検証 / エミュレータ / Fuzz / NC） |
 | --- | --- | --- | --- | --- |
 | **L1** 暗号学的実行前認可・ハードウェア RoT | `veil-presign`, `veil-presign-se-signer` | Apple Silicon Secure Enclave 署名検証（Mac mini / MacBook）；Linux 実機 `/dev/tpmrm0` に対する**読み取り専用** `probe-hw --tpm2-cap`（`TPM2_CC_GetCapability`）；macOS/Linux 実機 `VeilProof v1.1` 署名検証 | ループバック `SocketTpm2Transport` を用いた外部署名プロセス通信・タイムアウト分離検証 | `SoftwareTpm2ReferenceDevice`（TPMS_ATTEST Quote / PCR SHA-256 / P-256 low-S）、`SoftwareFido2Authenticator`（CTAP2 UP/UV / `sign_count`）、`SoftwarePivReferenceCard`、`KeyTrustBundleV2` `purpose_scope` 境界テスト |
-| **L2** 読み取り専用 DNS 異常検知 | `veil-blackhole` | macOS `/dev/bpf` および Linux ソケットでの読み取り専用キャプチャ／実トラフィック再生（誤検知 `0.000%`）、所有者 UID 検証付き `--alert-uds` 転送 | Lima VM 5-`netns` 複合キルチェーン内での DNS トンネリング・未許可リゾルバ・DoH/DoT 異常検知連携 | Kani 形式証明（パケットスライス境界・圧縮ポインタ無限ループ不在）、決定論的 SplitMix64 パケット Fuzz（奇形フレーム・切り詰め耐性） |
+| **L2** 読み取り専用 DNS 異常検知 | `veil-blackhole` | macOS `/dev/bpf` および Linux ソケットでの読み取り専用キャプチャ／実トラフィック再生（誤検知 `0.000%`）、所有者 UID 検証付き `--alert-uds` 転送 | Lima VM 5-`netns` 複合キルチェーン内での DNS トンネリング・未許可リゾルバ・DoH/DoT 異常検知連携 | Kani 形式証明（IPv6 拡張ヘッダ上限・UDP ポート方向/`QR` 分離・TLS ClientHello SNI 境界）、決定論的 SplitMix64 パケット Fuzz（奇形フレーム・切り詰め耐性） |
 | **L3** LAN 境界・横展開防止 | `veil-warden` (`lan-guard`), `lan_boundary`, macOS PF anchor | macOS PF スコープ付きアンカー `audit_only` 非破壊検査；実機上の `lan-boundary verify-matrix` / `lan-guard eval` 実行確認（物理ルータ／`pi-5` `ufw` は未変更） | Lima VM `veil-tell-lab` における **28経路デュアルスタック（IPv4/IPv6）`nftables`** 構文・強制検証、および **5-`netns` 複合キルチェーン 5 シナリオ**遮断実測 | `hp-ubuntu` Kani `0.69.0` による `lan_boundary` 位相順序・インターフェース名検証・IPv4-mapped IPv6 等価性の形式証明 |
 | **L4** ゼロダウンタイム通信プロキシ | `veil-proxy` | Mac mini / MacBook 上の `LaunchAgent` 長時間ソーク、`SCM_RIGHTS` ソケットハンドオフによる `0.000%` RST 無停止リロード、ループバック強制バインド | Lima VM 内でのハードニング済み `veil-proxy.service`（`Type=notify`、非 root、`MemoryMax`、`WatchdogSec`）起動・`SIGKILL` 自動復旧検証 | HTTP/SSE フレーミング・設定フラグ競合拒否・トルネード WAL 末尾破損リカバリの単体試験および Fuzz |
 | **L5** プロセス隔離・DB SQL 境界 | `veil-tell`, `veil-warden`, `veil-db-guard` | macOS ネイティブ Strict Seatbelt `(deny default)` 実プロセス隔離；`veil-db-guard sql-guard`（静的 SQL 字句解析＋`SQLITE_OPEN_READ_ONLY` + `query_only=ON` + SQLite `authorizer` 二重防御） | Lima VM（ARM64 Linux 6.12 LTS）における `veil-warden` eBPF LSM（`bprm_check_security`, `file_open`, `socket_connect`, `socket_sendmsg`, `ptrace_access_check`）カーネル強制実測 | SQL コメント分裂・ネストブロックコメント・PostgreSQL ドル引用符／エスケープ文字列デシンク・`LIMIT` 算術式回避を網羅する決定論的 Fuzz と Negative Controls |
 | **L6** 秘密非落地・ローカル衛生管理 | `veil-secrets`, `veil-amnesia`, `veil-tell env-run` | macOS Keychain（`security -i` 標準入力経由）・FD／メモリ内注入・標準出力マスキング（`.env` 平文ファイル `0`）；実機 `macos-hygiene`（`0700` + Spotlight/Time Machine 除外） | Linux VM 内での `ProtectHome=yes` / `PrivateTmp=yes` / `ReadWritePaths` 最小化による秘密ファイル露出遮断検証 | `contains_secret_like_token` および `contains_host_path_fragment` によるシークレット／ローカルパス漏洩 `0 B` 境界テスト |
 | **L7** DLP・MCP ゲート・BFT 監査台帳 | `veil-proxy` (`mcp`), `veil-mesh-consensus`, `veil-arena-resilience` | Mac mini + MacBook + Linux ノード間の署名付き監査スプール・`tools/list` SHA-256 ピン留め・Tool Poisoning / ContextLeak 遮断・実コーパス FP `0.000%` | 複数ノード障害・ネットワーク分断・ビザンチン不正署名ノード注入下での BFT クォーラム合意・再同期検証 | WORM + ハッシュ連鎖台帳の改ざん検知・リプレイ拒否・監査パック署名検証（`pack` / `verify-pack`） |
-| **Ops** 統合監視・Break-Glass・A/B 配備・DR | `veil-status`, `veil-arena-resilience` | 実機（macOS / `hp-ubuntu` / `pi-node`）での `< 50 ms` `veil-status check`、`upgrade-check`、`<= 900s` Break-Glass 台帳、`< 10s` A/B 自動ロールバック、`RPO=0s` / `RTO<30s` DR ドリル、長時間 `LaunchAgent` ソーク（OLS RSS 傾き・FD `Δ0`） | Lima VM `veil-tell-lab` における **ハードニング済み `systemd` 4ユニット本番相当稼働＋`SIGKILL` / `Watchdog` / `MemoryMax` 強制試験** | **`hp-ubuntu` Kani `0.69.0` 計 `55 / 55 VERIFIED`（シャドウモデル `0`）**、**`60,400` 決定論的 SplitMix64 Fuzz ケース**、**`77` 独立 Negative Controls**（偽陽性合格 `0`） |
+| **Ops** 統合監視・Break-Glass・A/B 配備・DR | `veil-status`, `veil-arena-resilience` | 実機（macOS / `hp-ubuntu` / `pi-node`）での `< 50 ms` `veil-status check`、`upgrade-check`、`<= 900s` Break-Glass 台帳、`< 10s` A/B 自動ロールバック、`audit_entries_lost == 0` / `RTO<30s` DR ドリル、長時間 `LaunchAgent` ソーク（OLS RSS 傾き・FD `Δ0`） | Lima VM `veil-tell-lab` における **ハードニング済み `systemd` 4ユニット本番相当稼働＋`SIGKILL` / `Watchdog` / `MemoryMax` 強制試験** | **`hp-ubuntu` Kani `0.69.0`（42 Tier A 本番関数直接証明 + 13 Tier B ポリシー仕様モデル = 計 `55 / 55 VERIFIED`）**、**`60,400` 決定論的 SplitMix64 Fuzz ケース**、**`77` 独立 Negative Controls**（偽陽性合格 `0`） |
 
 ### 6.3 未実証の物理境界テーブル（Explicit Unproven Physical Boundaries — 隠蔽禁止）
 
@@ -601,10 +619,10 @@ veil-arena-resilience dr execute-drill \
 - [ ] 本書付録 A の `/tmp` 非破壊ワンパス検証スクリプトが対象ホスト上で全項目 `exit 0` で完走すること。
 - [ ] `veil-arena-resilience upgrade-check --json` が `overall_pass: true` であること。
 - [ ] `veil-arena-resilience ab-deploy init` により現行稼働バイナリの SHA-256 ピン留めスロット（`slot_a`）と即座に戻せるロールバック先が確保されていること。
-- [ ] `veil-arena-resilience dr execute-drill` が分離ディレクトリ上で `rpo_secs == 0` かつ `rto_ms < 30000` で合格していること。
+- [ ] `veil-arena-resilience dr execute-drill` が分離ディレクトリ上で `audit_entries_lost == 0` かつ `rto_ms < 30000`（`--audit-ledger` 検証時は `audit_verification_mode: "ledger_verified"`）で合格していること。
 
 ### Gate 1: 物理 `/dev/tpmrm0` 署名鍵生成 & 物理 FIDO2 / YubiKey 登録前の承認ゲート
-- [ ] `veil-presign trust probe-hw --tpm2-cap --json` で `tpm2_rm_present: true` かつ `tpm2_cap_accessible: true` を確認済みであること。
+- [ ] `veil-presign trust probe-hw --tpm2-cap --json` で `tpm2_rm_present: true` かつ `tpm2_capability_probe.accessible: true` を確認済みであること。
 - [ ] ホスト OS のディスク暗号化（LUKS 等）や Secure Boot が使用中の既存 TPM NV インデックス／永続ハンドル一覧を退避し、衝突しない専用ハンドル範囲を人間が承認していること。
 - [ ] 物理 FIDO2 キー紛失時に備え、独立したオフライン Authority 鍵による `veil-presign trust revoke` 手順（第4.2節）が手元で実行可能であること。
 
@@ -634,6 +652,13 @@ veil-arena-resilience dr execute-drill \
 
 ```bash
 set -eu
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 TMP_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 VERIFY_DIR="$TMP_BASE/veil-lv68-verify-$$"
 mkdir -m 700 -p "$VERIFY_DIR/state" "$VERIFY_DIR/ops" "$VERIFY_DIR/trust" "$VERIFY_DIR/dr"
@@ -695,7 +720,7 @@ veil-status breakglass audit \
 # 3. A/B Deploy init -> apply -> status (ダミー実行バイナリで分離検証)
 printf '#!/bin/sh\nexit 0\n' > "$VERIFY_DIR/ops/dummy-v1"
 chmod 755 "$VERIFY_DIR/ops/dummy-v1"
-DUMMY_V1_SHA="$(shasum -a 256 "$VERIFY_DIR/ops/dummy-v1" | awk '{print $1}')"
+DUMMY_V1_SHA="$(sha256_file "$VERIFY_DIR/ops/dummy-v1")"
 veil-arena-resilience ab-deploy init \
   --root "$VERIFY_DIR/ops/ab-root" --name veil-dummy \
   --binary "$VERIFY_DIR/ops/dummy-v1" --version 0.24.0 --expected-sha256 "$DUMMY_V1_SHA" --json

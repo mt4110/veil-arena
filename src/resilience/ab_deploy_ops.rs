@@ -359,6 +359,21 @@ pub fn is_protected_host_deploy_path(path: &Path) -> bool {
     false
 }
 
+fn is_macos_system_dir_alias(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if prefix == Path::new("/tmp") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/tmp"));
+        }
+        if prefix == Path::new("/var") {
+            return fs::read_link(prefix).is_ok_and(|t| t == Path::new("private/var"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = prefix;
+    false
+}
+
 fn ensure_safe_deploy_root(root: &Path, create_if_missing: bool) -> Result<(), String> {
     if root.as_os_str().is_empty() {
         return Err("deploy root path must not be empty".to_owned());
@@ -375,22 +390,72 @@ fn ensure_safe_deploy_root(root: &Path, create_if_missing: bool) -> Result<(), S
             root.display()
         ));
     }
+
+    // Walk upward to the deepest existing ancestor BEFORE `create_dir_all`, verifying every
+    // existing prefix component for symlinks and checking the canonical ancestor fail-closed.
+    let mut existing_ancestor = root.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&existing_ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = existing_ancestor.parent() {
+                    if parent.as_os_str().is_empty() {
+                        existing_ancestor = PathBuf::from(".");
+                        break;
+                    }
+                    existing_ancestor = parent.to_path_buf();
+                } else {
+                    return Err(format!(
+                        "unable to locate existing ancestor for deploy root {}",
+                        root.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "stat deploy root ancestor {} of {}: {e}",
+                    existing_ancestor.display(),
+                    root.display()
+                ));
+            }
+        }
+    }
+    let mut prefix = PathBuf::new();
+    for comp in existing_ancestor.components() {
+        prefix.push(comp.as_os_str());
+        let pmeta = fs::symlink_metadata(&prefix)
+            .map_err(|e| format!("stat deploy root component {}: {e}", prefix.display()))?;
+        if pmeta.file_type().is_symlink() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing symlink component {} in deploy root {}",
+                prefix.display(),
+                root.display()
+            ));
+        }
+        if !pmeta.is_dir() && !is_macos_system_dir_alias(&prefix) {
+            return Err(format!(
+                "refusing non-directory component {} in deploy root {}",
+                prefix.display(),
+                root.display()
+            ));
+        }
+    }
+    let ancestor_canon = fs::canonicalize(&existing_ancestor).map_err(|e| {
+        format!(
+            "canonicalize deploy root ancestor {}: {e}",
+            existing_ancestor.display()
+        )
+    })?;
+    if is_protected_host_deploy_path(&ancestor_canon) {
+        return Err(format!(
+            "refusing canonicalized protected host ancestor directory {}",
+            ancestor_canon.display()
+        ));
+    }
+
     if !root.exists() {
         if !create_if_missing {
             return Err(format!("deploy root does not exist: {}", root.display()));
-        }
-        if let Some(parent) = root.parent()
-            && !parent.as_os_str().is_empty()
-            && parent.exists()
-        {
-            let pmeta = fs::symlink_metadata(parent)
-                .map_err(|e| format!("stat parent {}: {e}", parent.display()))?;
-            if pmeta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlink parent directory {}",
-                    parent.display()
-                ));
-            }
         }
         fs::create_dir_all(root)
             .map_err(|e| format!("create deploy root {}: {e}", root.display()))?;
@@ -694,6 +759,19 @@ pub fn count_staging_remnants(root: &Path) -> usize {
     count
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() == Some(libc::ETXTBSY) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_health_probe_bounded(
     bin_path: &Path,
     health_args: &[String],
@@ -704,13 +782,24 @@ fn run_health_probe_bounded(
             "health_timeout_ms {timeout_ms} must be within 1..={MAX_HEALTH_TIMEOUT_MS} ms"
         ));
     }
-    let mut child = Command::new(bin_path)
-        .args(health_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("health_probe_exec_failed:{e}"))?;
+    const MAX_ETXTBSY_ATTEMPTS: usize = 5;
+    let mut attempt = 0usize;
+    let mut child = loop {
+        attempt += 1;
+        match Command::new(bin_path)
+            .args(health_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => break c,
+            Err(e) if is_executable_file_busy(&e) && attempt < MAX_ETXTBSY_ATTEMPTS => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(format!("health_probe_exec_failed:{e}")),
+        }
+    };
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms);
@@ -839,7 +928,33 @@ pub fn deploy_candidate(
     health_args: &[String],
     health_timeout_ms: u64,
 ) -> Result<AbDeployReport, String> {
-    deploy_candidate_with_post_check(
+    deploy_candidate_with_options(
+        root,
+        bin_name,
+        candidate_bin_path,
+        version,
+        expected_sha256,
+        health_args,
+        health_timeout_ms,
+        false,
+    )
+}
+
+/// Deploy a candidate binary with explicit `clear_boot_loop` option.
+/// When `clear_boot_loop == true`, all inputs, the regular-file candidate binary, and SHA-256
+/// are validated BEFORE clearing/persisting `boot_loop_tripped = false`.
+#[allow(clippy::too_many_arguments)]
+pub fn deploy_candidate_with_options(
+    root: &Path,
+    bin_name: &str,
+    candidate_bin_path: &Path,
+    version: &str,
+    expected_sha256: &str,
+    health_args: &[String],
+    health_timeout_ms: u64,
+    clear_boot_loop: bool,
+) -> Result<AbDeployReport, String> {
+    deploy_candidate_internal(
         root,
         bin_name,
         candidate_bin_path,
@@ -848,6 +963,8 @@ pub fn deploy_candidate(
         health_args,
         health_timeout_ms,
         None,
+        clear_boot_loop,
+        0,
     )
 }
 
@@ -880,6 +997,7 @@ pub fn deploy_candidate_with_post_check(
         health_args,
         health_timeout_ms,
         post_switch_check,
+        false,
         0,
     )
 }
@@ -894,6 +1012,7 @@ fn deploy_candidate_internal(
     health_args: &[String],
     health_timeout_ms: u64,
     post_switch_check: Option<PostSwitchCheckFn<'_>>,
+    clear_boot_loop: bool,
     simulated_min_rollback_ms: u64,
 ) -> Result<AbDeployReport, String> {
     let deploy_start = Instant::now();
@@ -915,15 +1034,28 @@ fn deploy_candidate_internal(
             state.bin_name
         ));
     }
-    if state.boot_loop_tripped {
+    if state.boot_loop_tripped && !clear_boot_loop {
         return Err(format!(
             "boot_loop_circuit_breaker_tripped: consecutive_rollbacks={} (max={}); clear explicitly before deploying",
             state.consecutive_rollbacks, state.max_consecutive_rollbacks
         ));
     }
 
-    // Reject symlink/non-regular candidate paths before touching slots or tripping rollback state.
+    // Reject symlink/non-regular candidate paths before touching slots or clearing breaker state.
     let (candidate_bytes, actual_sha256) = read_regular_binary_bounded(candidate_bin_path)?;
+
+    // When clearing a tripped boot-loop circuit breaker, verify candidate SHA-256 BEFORE
+    // clearing/persisting `boot_loop_tripped = false` so invalid candidates never clear the breaker.
+    if state.boot_loop_tripped && clear_boot_loop {
+        if actual_sha256 != expected_sha256 {
+            return Err(format!(
+                "boot_loop_circuit_breaker_tripped: refusing to clear breaker on candidate sha256_mismatch (expected={expected_sha256}, actual={actual_sha256})"
+            ));
+        }
+        state.consecutive_rollbacks = 0;
+        state.boot_loop_tripped = false;
+        save_deploy_state(root, &state)?;
+    }
 
     let prev_active_slot = state.active_slot;
     let target_slot = prev_active_slot.other();
@@ -1438,6 +1570,7 @@ mod tests {
                 &health_args,
                 1500,
                 None,
+                false,
                 AUTO_ROLLBACK_SLO_MS + 250,
             );
             assert!(slow_err.is_err());
@@ -1490,6 +1623,131 @@ mod tests {
             1500,
         );
         assert!(desync_deploy.is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2b_06_nested_symlink_ancestor_and_r2b_08_invalid_candidate_does_not_clear_boot_loop() {
+        let base = env::temp_dir().join(format!("veil-ab-r2-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let bins = base.join("candidates");
+        fs::create_dir_all(&bins).unwrap();
+        let v1_bin = bins.join("veil-svc-v1");
+        let v1_sha = write_test_executable(&v1_bin, b"#!/bin/sh\nexit 0\n");
+        let crash_bin = bins.join("veil-svc-crash");
+        let crash_sha = write_test_executable(&crash_bin, b"#!/bin/sh\nexit 1\n");
+
+        // R2B-06: Multi-level missing-child symlink traversal (`/tmp/.../evil_link/sub/child`)
+        // fails closed BEFORE creating `sub/child` inside the symlink target.
+        let real_target = base.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let evil_link = base.join("evil_link");
+        #[cfg(unix)]
+        symlink(&real_target, &evil_link).unwrap();
+        let nested_root = evil_link.join("sub").join("child");
+        assert!(
+            init_ab_root(&nested_root, "veil-svc", &v1_bin, "1.0.0", &v1_sha).is_err(),
+            "multi-level missing child under symlink ancestor must fail closed"
+        );
+        assert!(
+            !real_target.join("sub").exists(),
+            "symlink target must not have sub/child created"
+        );
+
+        // R2B-08: Trip boot-loop breaker, then attempt `--clear-boot-loop` with invalid inputs,
+        // missing/symlink candidate, and SHA-256 mismatch -> breaker MUST stay tripped!
+        let root = base.join("deploy-root");
+        init_ab_root(&root, "veil-svc", &v1_bin, "1.0.0", &v1_sha).unwrap();
+        let health_args = vec!["--version".to_owned()];
+        for attempt in 1..=3 {
+            let rep = deploy_candidate(
+                &root,
+                "veil-svc",
+                &crash_bin,
+                &format!("1.0.{attempt}-bad"),
+                &crash_sha,
+                &health_args,
+                1000,
+            )
+            .unwrap();
+            assert!(rep.rolled_back);
+        }
+        assert!(load_ab_deploy_state(&root).unwrap().boot_loop_tripped);
+
+        // 1. Missing binary with clear_boot_loop=true -> Err, breaker stays tripped.
+        assert!(
+            deploy_candidate_with_options(
+                &root,
+                "veil-svc",
+                &bins.join("nonexistent"),
+                "1.1.0",
+                &v1_sha,
+                &health_args,
+                1000,
+                true,
+            )
+            .is_err()
+        );
+        assert!(load_ab_deploy_state(&root).unwrap().boot_loop_tripped);
+
+        // 2. Symlink candidate with clear_boot_loop=true -> Err, breaker stays tripped.
+        let sym_bin = bins.join("sym-bin");
+        #[cfg(unix)]
+        symlink(&v1_bin, &sym_bin).unwrap();
+        assert!(
+            deploy_candidate_with_options(
+                &root,
+                "veil-svc",
+                &sym_bin,
+                "1.1.0",
+                &v1_sha,
+                &health_args,
+                1000,
+                true,
+            )
+            .is_err()
+        );
+        assert!(load_ab_deploy_state(&root).unwrap().boot_loop_tripped);
+
+        // 3. Wrong SHA-256 with clear_boot_loop=true -> Err, breaker stays tripped!
+        let wrong_sha = "f".repeat(64);
+        assert!(
+            deploy_candidate_with_options(
+                &root,
+                "veil-svc",
+                &v1_bin,
+                "1.1.0",
+                &wrong_sha,
+                &health_args,
+                1000,
+                true,
+            )
+            .is_err()
+        );
+        let st_after_bad = load_ab_deploy_state(&root).unwrap();
+        assert!(
+            st_after_bad.boot_loop_tripped,
+            "invalid candidate SHA-256 must NOT clear boot_loop_tripped"
+        );
+        assert_eq!(st_after_bad.consecutive_rollbacks, 3);
+
+        // 4. Valid candidate with matching SHA-256 and clear_boot_loop=true clears breaker and deploys!
+        let ok_rep = deploy_candidate_with_options(
+            &root,
+            "veil-svc",
+            &v1_bin,
+            "1.1.0",
+            &v1_sha,
+            &health_args,
+            1000,
+            true,
+        )
+        .unwrap();
+        assert!(ok_rep.deployed && !ok_rep.boot_loop_tripped);
+        assert!(!load_ab_deploy_state(&root).unwrap().boot_loop_tripped);
 
         let _ = fs::remove_dir_all(&base);
     }

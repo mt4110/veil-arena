@@ -211,37 +211,28 @@ pub fn contains_host_path_fragment(text: &str) -> bool {
         return true;
     }
     for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
-        if trimmed.starts_with('/')
-            || trimmed.starts_with("~/")
-            || trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-        {
-            return true;
-        }
-        if trimmed.len() >= 3
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':'
-            && trimmed.as_bytes()[2] == b'/'
-        {
-            return true;
-        }
-        if let Some((_, rhs)) = trimmed.split_once('=') {
-            let rhs_clean = rhs.trim_matches(|c| matches!(c, '"' | '\''));
-            if rhs_clean.starts_with('/')
-                || rhs_clean.starts_with("~/")
-                || rhs_clean.starts_with("./")
-                || rhs_clean.starts_with("../")
+        // Preserve Windows drive-letter `C:/...` check (including inside brackets/quotes/key=val)
+        for part in token.split([
+            '=', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'',
+        ]) {
+            if part.len() >= 3
+                && part.as_bytes()[0].is_ascii_alphabetic()
+                && part.as_bytes()[1] == b':'
+                && part.as_bytes()[2] == b'/'
             {
                 return true;
             }
         }
-        for rhs in trimmed.split(':').skip(1) {
-            let rhs_clean = rhs.trim_start_matches(['"', '\'', '(', '[', '{']);
-            if rhs_clean.starts_with('/')
-                || rhs_clean.starts_with("~/")
-                || rhs_clean.starts_with("./")
-                || rhs_clean.starts_with("../")
+        for seg in token.split([
+            '=', ':', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'',
+        ]) {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.starts_with('/')
+                || seg.starts_with("~/")
+                || seg.starts_with("./")
+                || seg.starts_with("../")
             {
                 return true;
             }
@@ -1354,16 +1345,21 @@ mod tests {
 
     #[test]
     fn r1_14_breakglass_pin_detects_truncated_revoke_and_colon_rhs_host_paths_rejected() {
-        // 1. Colon-prefixed host paths (`src:/custom/secret`, `file:~/secret`) must be rejected!
-        for colon_path_reason in [
+        // 1. Colon/bracket/comma/multi-equals host paths must be rejected while preserving 0 FP on `sql:orders:readonly`!
+        for delimited_path_reason in [
             "triage reading src:/custom/secret config",
             "triage reading key:~/custom/id_ed25519 file",
             "triage reading nested:tag:/custom/data/db",
             "triage reading cfg:./local/override",
+            "triage reading [/custom/secret] config",
+            "triage reading {/custom/secret} config",
+            "triage reading a=b=/custom/secret config",
+            "triage reading dir,/custom/secret config",
+            "triage reading [C:/custom/secret] config",
         ] {
             assert!(
-                contains_host_path_fragment(colon_path_reason),
-                "`{colon_path_reason}` must be detected as host path fragment"
+                contains_host_path_fragment(delimited_path_reason),
+                "`{delimited_path_reason}` must be detected as host path fragment"
             );
         }
         assert!(!contains_host_path_fragment(

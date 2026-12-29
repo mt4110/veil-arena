@@ -3542,8 +3542,8 @@ fn load_public_key_regular(path: &Path) -> Result<ed25519_dalek::VerifyingKey, S
 
 fn cmd_ab_deploy(args: &[String]) -> i32 {
     use resilience::ab_deploy_ops::{
-        DEFAULT_HEALTH_TIMEOUT_MS, deploy_candidate, init_ab_root, load_ab_deploy_state,
-        reset_boot_loop_breaker,
+        DEFAULT_HEALTH_TIMEOUT_MS, deploy_candidate_with_options, init_ab_root,
+        load_ab_deploy_state,
     };
 
     let Some(sub) = args.first().map(String::as_str) else {
@@ -3681,11 +3681,16 @@ fn cmd_ab_deploy(args: &[String]) -> i32 {
             if health_args.is_empty() {
                 health_args.push("--version".to_owned());
             }
-            if clear_boot_loop && let Err(e) = reset_boot_loop_breaker(&root) {
-                eprintln!("ab-deploy clear-boot-loop error: {e}");
-                return 3;
-            }
-            match deploy_candidate(&root, &name, &bin, &ver, &sha, &health_args, timeout_ms) {
+            match deploy_candidate_with_options(
+                &root,
+                &name,
+                &bin,
+                &ver,
+                &sha,
+                &health_args,
+                timeout_ms,
+                clear_boot_loop,
+            ) {
                 Ok(report) => {
                     if json_out {
                         println!(
@@ -4204,7 +4209,7 @@ fn main() {
     std::process::exit(code);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cli_systemd_tests {
     use super::*;
     use std::os::unix::net::UnixDatagram;
@@ -4296,7 +4301,7 @@ mod cli_systemd_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cli_lv66_ab_deploy_and_dr_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

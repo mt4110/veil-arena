@@ -18,9 +18,8 @@ mod status_ops;
 use ab_deploy_ops::AbDeployStateV1;
 use breakglass_ops::{
     BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
-    BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state,
-    evaluate_breakglass_state_with_pin, load_breakglass_ledger, open_breakglass, revoke_breakglass,
-    verify_breakglass_grant,
+    BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state_with_pin,
+    load_breakglass_ledger, open_breakglass, revoke_breakglass, verify_breakglass_grant,
 };
 use deadman_ops::{
     DeadmanEvaluation, DeadmanHeartbeatV1, DeadmanState, FlapController, HeartbeatIssueRequest,
@@ -62,6 +61,7 @@ Usage:
   veil-status check --state-dir PATH [--json] [--now-unix TS]
   veil-status bridge export --state-dir PATH --host-id ID --release-version VER --binary-sha256 HEX
                         [--schema-v1-1] [--breakglass-ledger PATH] [--breakglass-public-hex-file PATH]
+                        [--breakglass-min-seq N] [--breakglass-expected-tip-sha256 HEX64]
                         [--ab-state PATH] [--dr-report PATH] [--sla-json PATH]
                         [--secret-hex-file PATH] [--out PATH] [--now-unix TS]
   veil-status bridge validate --input PATH (--public-hex-file PATH | --allow-unsigned)
@@ -329,6 +329,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let mut schema_v1_1 = false;
                     let mut breakglass_ledger: Option<PathBuf> = None;
                     let mut breakglass_pub_file: Option<PathBuf> = None;
+                    let mut breakglass_min_seq: Option<u64> = None;
+                    let mut breakglass_expected_tip: Option<String> = None;
                     let mut ab_state_file: Option<PathBuf> = None;
                     let mut dr_report_file: Option<PathBuf> = None;
                     let mut sla_json_file: Option<PathBuf> = None;
@@ -371,6 +373,20 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                     "--breakglass-public-hex-file",
                                 )?));
                             }
+                            "--breakglass-min-seq" => {
+                                breakglass_min_seq = Some(
+                                    next_arg(&args, &mut i, "--breakglass-min-seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --breakglass-min-seq".to_owned())?,
+                                );
+                            }
+                            "--breakglass-expected-tip-sha256" => {
+                                breakglass_expected_tip = Some(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-expected-tip-sha256",
+                                )?);
+                            }
                             "--ab-state" => {
                                 ab_state_file =
                                     Some(PathBuf::from(next_arg(&args, &mut i, "--ab-state")?));
@@ -398,12 +414,22 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     if !schema_v1_1
                         && (breakglass_ledger.is_some()
                             || breakglass_pub_file.is_some()
+                            || breakglass_min_seq.is_some()
+                            || breakglass_expected_tip.is_some()
                             || ab_state_file.is_some()
                             || dr_report_file.is_some()
                             || sla_json_file.is_some())
                     {
                         return Err(
-                            "v1.1 telemetry flags (--breakglass-ledger, --ab-state, --dr-report, --sla-json) require --schema-v1-1"
+                            "v1.1 telemetry flags (--breakglass-ledger, --breakglass-min-seq, --breakglass-expected-tip-sha256, --ab-state, --dr-report, --sla-json) require --schema-v1-1"
+                                .to_owned(),
+                        );
+                    }
+                    if breakglass_ledger.is_none()
+                        && (breakglass_min_seq.is_some() || breakglass_expected_tip.is_some())
+                    {
+                        return Err(
+                            "--breakglass-min-seq and --breakglass-expected-tip-sha256 require --breakglass-ledger"
                                 .to_owned(),
                         );
                     }
@@ -443,7 +469,13 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                     )?,
                                 };
                                 match load_breakglass_ledger(&bg_path, false).and_then(|entries| {
-                                    evaluate_breakglass_state(&entries, &bg_vk, now)
+                                    evaluate_breakglass_state_with_pin(
+                                        &entries,
+                                        &bg_vk,
+                                        now,
+                                        breakglass_min_seq,
+                                        breakglass_expected_tip.as_deref(),
+                                    )
                                 }) {
                                     Ok(st) => Some(BridgeBreakGlassSummary {
                                         active_count: st.active_count,
@@ -451,6 +483,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                         revoked_count: st.revoked_count,
                                         chain_valid: true,
                                     }),
+                                    Err(e)
+                                        if breakglass_min_seq.is_some()
+                                            || breakglass_expected_tip.is_some() =>
+                                    {
+                                        return Err(format!(
+                                            "breakglass ledger pin verification failed: {e}"
+                                        ));
+                                    }
                                     Err(_) => Some(BridgeBreakGlassSummary {
                                         active_count: 0,
                                         expired_count: 0,
@@ -525,11 +565,15 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     } else {
                         println!("{serialized}");
                     }
-                    Ok(if snap.overall_health == LayerHealth::Healthy {
-                        0
-                    } else {
-                        1
-                    })
+                    Ok(
+                        if snap.overall_health == LayerHealth::Healthy
+                            && snap.breakglass.as_ref().is_none_or(|b| b.chain_valid)
+                        {
+                            0
+                        } else {
+                            1
+                        },
+                    )
                 }
                 "validate" => {
                     let mut input: Option<PathBuf> = None;
@@ -2252,6 +2296,70 @@ mod tests {
             ])
             .unwrap(),
             3
+        );
+
+        // R2A-09: Truncated Break-Glass ledger must fail closed when `--breakglass-min-seq` is passed.
+        let bridge_pin_fail_out = base.join("bridge-v11-pin-fail.json");
+        assert!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--breakglass-min-seq".into(),
+                "2".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_pin_fail_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .is_err(),
+            "truncated 1-entry ledger must fail closed when --breakglass-min-seq 2 is passed"
+        );
+        assert!(
+            !bridge_pin_fail_out.exists(),
+            "pin-failed bridge export must not write output snapshot"
+        );
+
+        // Passing matching `--breakglass-min-seq 1` succeeds cleanly.
+        let bridge_pin_ok_out = base.join("bridge-v11-pin-ok.json");
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--breakglass-min-seq".into(),
+                "1".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_pin_ok_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .unwrap(),
+            0
         );
 
         let _ = fs::remove_dir_all(&base);
