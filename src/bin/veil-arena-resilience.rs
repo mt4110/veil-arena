@@ -134,6 +134,11 @@ USAGE:
                                    [--workload-profile standard|realistic]
   veil-arena-resilience microvm-bench [--vm NAME] [--warden-tarball PATH]
                                       [--warden-tarball-sha256 HEX64] [--no-stop] [--out PATH]
+  veil-arena-resilience lan-boundary (render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp --addr IP:PORT [--timeout-ms MS]) [--json]
+  veil-arena-resilience upgrade-check [--state-dir PATH] [--bridge-file PATH]
+                                      [--bridge-public-hex-file PATH] [--allow-unsigned-bridge]
+                                      [--inject-fault none|btf_missing|seatbelt_broken|key_expired|signature_mismatch|openssl_too_old|bridge_tampered]
+                                      [--now-unix TS] [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -2638,6 +2643,289 @@ fn cmd_proof_portal(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lan_boundary(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "lan-boundary subcommand required: render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp"
+        );
+        return 2;
+    };
+    let mut json_out = false;
+    let mut addr: Option<std::net::SocketAddr> = None;
+    let mut timeout_ms: u64 = 500;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--addr" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for --addr");
+                    return 2;
+                };
+                match val.parse::<std::net::SocketAddr>() {
+                    Ok(a) => addr = Some(a),
+                    Err(_) => {
+                        eprintln!("invalid --addr: {val}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--timeout-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for --timeout-ms");
+                    return 2;
+                };
+                match val.parse::<u64>() {
+                    Ok(ms) => timeout_ms = ms,
+                    Err(_) => {
+                        eprintln!("invalid --timeout-ms: {val}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown lan-boundary option: {other}");
+                return 2;
+            }
+        }
+    }
+    let spec = resilience::lan_boundary::LanBoundarySpec::default();
+    match sub {
+        "probe-tcp" => {
+            let Some(target) = addr else {
+                eprintln!("--addr IP:PORT is required for probe-tcp");
+                return 2;
+            };
+            let ok = resilience::lan_boundary::probe_tcp_endpoint(
+                target.ip(),
+                target.port(),
+                timeout_ms,
+            );
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "addr": target.to_string(),
+                        "reachable": ok,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("PROBE_TCP addr={target} reachable={ok}");
+            }
+            if ok { 0 } else { 1 }
+        }
+        "render-nft" => match resilience::lan_boundary::render_home_gateway_nftables(&spec) {
+            Ok(rules) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "schema_version": resilience::lan_boundary::LAN_BOUNDARY_SCHEMA_V1,
+                            "table": resilience::lan_boundary::NFT_TABLE_NAME,
+                            "ruleset": rules,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    print!("{rules}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("lan-boundary render-nft error: {e}");
+                1
+            }
+        },
+        "validate-nft" => match resilience::lan_boundary::render_home_gateway_nftables(&spec) {
+            Ok(rules) => {
+                let (checked, ok, detail) =
+                    resilience::lan_boundary::dry_run_validate_nft_syntax(&rules);
+                let status = if !checked {
+                    "os_not_applicable"
+                } else if ok {
+                    "pass"
+                } else {
+                    "fail"
+                };
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "schema_version": resilience::lan_boundary::LAN_BOUNDARY_SCHEMA_V1,
+                            "status": status,
+                            "checked": checked,
+                            "ok": ok,
+                            "detail": detail,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "NFT_VALIDATE status={status} checked={checked} ok={ok} detail={detail}"
+                    );
+                }
+                if !checked {
+                    4
+                } else if ok {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(e) => {
+                eprintln!("lan-boundary validate-nft error: {e}");
+                1
+            }
+        },
+        "verify-matrix" => {
+            let cases = resilience::lan_boundary::default_home_reachability_matrix();
+            match resilience::lan_boundary::evaluate_reachability_matrix(&spec, &cases) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "LAN_MATRIX total={} allowed={}/{} denied={}/{} false_allows={} false_denies={}",
+                            report.total_cases,
+                            report.allowed_passed,
+                            report.allowed_expected,
+                            report.denied_blocked,
+                            report.denied_expected,
+                            report.false_allows,
+                            report.false_denies
+                        );
+                    }
+                    if report.all_passed { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("lan-boundary verify-matrix error: {e}");
+                    1
+                }
+            }
+        }
+        "deadman-plan" => match resilience::lan_boundary::render_deadman_restore_plan(&spec) {
+            Ok(plan) => {
+                println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+                0
+            }
+            Err(e) => {
+                eprintln!("lan-boundary deadman-plan error: {e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("unknown lan-boundary subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn cmd_upgrade_check(args: &[String]) -> i32 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut bridge_file: Option<PathBuf> = None;
+    let mut bridge_public_hex_file: Option<PathBuf> = None;
+    let mut allow_unsigned_bridge = false;
+    let mut inject_fault = resilience::upgrade_check::SimulatedRegressionFault::None;
+    let mut now_unix: Option<u64> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--allow-unsigned-bridge" => {
+                allow_unsigned_bridge = true;
+                i += 1;
+            }
+            flag @ ("--state-dir"
+            | "--bridge-file"
+            | "--bridge-public-hex-file"
+            | "--inject-fault"
+            | "--now-unix") => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {flag}");
+                    return 2;
+                };
+                match flag {
+                    "--state-dir" => state_dir = Some(PathBuf::from(val)),
+                    "--bridge-file" => bridge_file = Some(PathBuf::from(val)),
+                    "--bridge-public-hex-file" => bridge_public_hex_file = Some(PathBuf::from(val)),
+                    "--inject-fault" => {
+                        inject_fault =
+                            match resilience::upgrade_check::SimulatedRegressionFault::parse(val) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            };
+                    }
+                    "--now-unix" => {
+                        now_unix = match val.parse::<u64>() {
+                            Ok(ts) => Some(ts),
+                            Err(_) => {
+                                eprintln!("invalid --now-unix: {val}");
+                                return 2;
+                            }
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown upgrade-check option: {other}");
+                return 2;
+            }
+        }
+    }
+    let now = now_unix.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let report = resilience::upgrade_check::run_upgrade_check(
+        &resilience::upgrade_check::UpgradeCheckOptions {
+            state_dir,
+            bridge_file,
+            bridge_public_hex_file,
+            allow_unsigned_bridge,
+            inject_fault,
+            now_unix: now,
+        },
+    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json()).unwrap()
+        );
+    } else {
+        println!(
+            "UPGRADE_CHECK os={} arch={} kernel={} overall_pass={} pass={} fail={} os_na={}",
+            report.host_os,
+            report.host_arch,
+            report.kernel_release,
+            report.overall_pass,
+            report.pass_count,
+            report.fail_count,
+            report.os_na_count
+        );
+    }
+    if report.overall_pass { 0 } else { 1 }
+}
+
 fn cmd_microvm_bench(args: &[String]) -> i32 {
     let opts = match resilience::microvm_lima::parse_microvm_args(args) {
         Ok(o) => o,
@@ -2699,6 +2987,8 @@ fn main() {
         Some("verify-pack") => cmd_verify_pack(&args[1..]),
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("microvm-bench") => cmd_microvm_bench(&args[1..]),
+        Some("lan-boundary") => cmd_lan_boundary(&args[1..]),
+        Some("upgrade-check") => cmd_upgrade_check(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),

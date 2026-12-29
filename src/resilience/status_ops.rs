@@ -35,6 +35,16 @@ impl LayerHealth {
             Self::Missing => "missing",
         }
     }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "healthy" => Ok(Self::Healthy),
+            "warn" => Ok(Self::Warn),
+            "degraded" => Ok(Self::Degraded),
+            "missing" => Ok(Self::Missing),
+            other => Err(format!("invalid layer health value: {other}")),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -146,7 +156,7 @@ fn read_regular_string_bounded(path: &Path, max_bytes: u64) -> Result<Option<Str
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -180,7 +190,7 @@ fn read_regular_json(path: &Path) -> Result<Option<Value>, String> {
     Ok(Some(val))
 }
 
-fn combine_health(current: LayerHealth, next: LayerHealth) -> LayerHealth {
+pub fn combine_health(current: LayerHealth, next: LayerHealth) -> LayerHealth {
     use LayerHealth::*;
     match (current, next) {
         (Degraded, _) | (_, Degraded) => Degraded,
@@ -518,7 +528,7 @@ pub fn inspect_stack_status(state_dir: &Path, now_unix: u64) -> Result<StackStat
                 .get("wal_tip_consistent")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let q_ok = online >= required && tip_match;
+            let q_ok = required >= 2 && online >= required && tip_match;
             bft_quorum_ok = Some(q_ok);
             LayerStatusItem {
                 layer: "L7",
@@ -658,7 +668,7 @@ fn has_jwt_like_token(haystack: &str) -> bool {
 
 type BytePredicate = fn(u8) -> bool;
 
-fn contains_secret_like_token(text: &str) -> bool {
+pub fn contains_secret_like_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let is_token_char: BytePredicate = |b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     let is_alnum: BytePredicate = |b| b.is_ascii_alphanumeric();
@@ -725,7 +735,7 @@ fn contains_secret_like_token(text: &str) -> bool {
         .any(|&(prefix, min_len, pred)| has_prefixed_token(&lower, prefix, min_len, pred))
 }
 
-fn is_valid_hex_64(s: &str) -> bool {
+pub fn is_valid_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -811,7 +821,7 @@ fn canonical_exception_bytes(grant: &TempExceptionGrant) -> Vec<u8> {
     out
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write as _;
@@ -820,7 +830,7 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N], String> {
+pub fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N], String> {
     if hex.len() != N * 2 {
         return Err(format!("expected {} hex chars, got {}", N * 2, hex.len()));
     }
