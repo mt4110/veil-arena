@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin veil-arena --bin veil-arena-resilience
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin veil-arena --bin veil-arena-resilience --bin veil-status
       - name: Package and checksum
         id: package
         env:
@@ -65,7 +65,7 @@ jobs:
             echo "ERROR: tag (${GITHUB_REF_NAME}) != Cargo.toml (${expected_tag})" >&2
             exit 1
           fi
-          for bin in veil-arena veil-arena-resilience; do
+          for bin in veil-arena veil-arena-resilience veil-status; do
             actual=$("target/$TARGET/release/$bin" --version)
             echo "Verified $bin --version: $actual"
             case "$actual" in
@@ -80,13 +80,14 @@ jobs:
           mkdir -p "dist/$name"
           install -m 755 "target/$TARGET/release/veil-arena" "dist/$name/veil-arena"
           install -m 755 "target/$TARGET/release/veil-arena-resilience" "dist/$name/veil-arena-resilience"
+          install -m 755 "target/$TARGET/release/veil-status" "dist/$name/veil-status"
           install -m 644 LICENSE "dist/$name/LICENSE" 2>/dev/null || true
           (
             cd dist
             COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
             shasum -a 256 "$name.tar.gz" > "$name.sha256"
             shasum -a 256 -c "$name.sha256"
-            shasum -a 256 "$name/veil-arena" "$name/veil-arena-resilience" > "$name.bins.sha256"
+            shasum -a 256 "$name/veil-arena" "$name/veil-arena-resilience" "$name/veil-status" > "$name.bins.sha256"
             shasum -a 256 -c "$name.bins.sha256"
           )
           printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
@@ -97,6 +98,7 @@ jobs:
             dist/${{ steps.package.outputs.name }}.tar.gz
             dist/${{ steps.package.outputs.name }}/veil-arena
             dist/${{ steps.package.outputs.name }}/veil-arena-resilience
+            dist/${{ steps.package.outputs.name }}/veil-status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-build-${{ matrix.platform }}
