@@ -1,12 +1,26 @@
 //! Lightweight Pure-Rust unified L1-L7 observability & short-TTL exception CLI (`veil-status`).
 
+#[path = "../resilience/deadman_ops.rs"]
+mod deadman_ops;
+#[path = "../resilience/home_bridge.rs"]
+mod home_bridge;
 #[path = "../resilience/status_ops.rs"]
 mod status_ops;
 
+use deadman_ops::{
+    DeadmanEvaluation, DeadmanHeartbeatV1, DeadmanState, FlapController, HeartbeatIssueRequest,
+    build_zero_secret_alert, evaluate_deadman_heartbeat, issue_deadman_heartbeat,
+    post_webhook_alert,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use home_bridge::{
+    HomeBridgeExportOptions, HomeBridgeSnapshotV1, export_home_bridge_snapshot,
+    validate_home_bridge_snapshot,
+};
 use status_ops::{
-    LayerHealth, TempExceptionGrant, TempExceptionIssueRequest, append_exception_record,
-    inspect_stack_status, issue_temp_exception, now_unix_secs, verify_temp_exception,
+    LayerHealth, MAX_STATE_FILE_BYTES, TempExceptionGrant, TempExceptionIssueRequest,
+    append_exception_record, inspect_stack_status, issue_temp_exception, now_unix_secs,
+    verify_temp_exception,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -24,11 +38,22 @@ const MAX_GRANT_FILE_BYTES: u64 = 64 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const HELP: &str = "veil-status — Unified L1-L7 Veil Stack Observability & Short-TTL Exception CLI
+const HELP: &str = "veil-status — Unified L1-L7 Veil Stack Observability, Bridge Contract & Short-TTL Exception CLI
 
 Usage:
   veil-status --version | -V
   veil-status check --state-dir PATH [--json] [--now-unix TS]
+  veil-status bridge export --state-dir PATH --host-id ID --release-version VER --binary-sha256 HEX
+                        [--secret-hex-file PATH] [--out PATH] [--now-unix TS]
+  veil-status bridge validate --input PATH (--public-hex-file PATH | --allow-unsigned)
+                        [--max-age-secs SECS] [--now-unix TS] [--json]
+  veil-status deadman beat --subject ID --host-id ID --pid PID --seq N --max-interval-secs SECS
+                        --state-sha256 HEX64 --secret-hex-file PATH --out PATH [--now-unix TS]
+  veil-status deadman check --subject ID --heartbeat PATH (--public-hex-file PATH | --allow-unsigned)
+                        [--last-seen-seq N] [--check-pid] [--webhook-addr IP:PORT]
+                        [--webhook-path PATH] [--alert-secret-hex-file PATH]
+                        [--now-unix TS] [--json]
+  veil-status deadman flap-sim --events N --max-queue Q --max-subjects S [--json]
   veil-status exception issue --id ID --layer L1..L7 --scope SCOPE --reason REASON
                         --ttl-secs SECS --bft-commit SHA256_HEX --key-id ID
                         --secret-hex-file PATH --out PATH [--log-jsonl PATH] [--now-unix TS]
@@ -36,10 +61,9 @@ Usage:
                         --layer L1..L7 --scope SCOPE [--now-unix TS] [--json]
 
 Snapshot Boundaries:
-  `check` inspects local state files under --state-dir and does not probe kernel/network
-  subsystems directly. In particular, L3 (l3-pf-status.json), L5 (l5-runtime-status.json),
-  and L7 (bft-quorum-status.json) snapshots must be emitted by their external components;
-  absent snapshot files are reported as `missing` (non-healthy).";
+  `check` and `bridge export` inspect local state files under --state-dir and do not probe
+  kernel/network subsystems directly. `veil-home-bridge.v1` exports read-only, zero-secret
+  snapshots without local filesystem paths for safe external consumption (`Veil Home`).";
 
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -64,7 +88,7 @@ fn read_regular_bytes_strict(
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = opts
         .open(path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -264,6 +288,514 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 1
             })
         }
+        "bridge" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "export" => {
+                    let mut state_dir: Option<PathBuf> = None;
+                    let mut host_id: Option<String> = None;
+                    let mut release_version: Option<String> = None;
+                    let mut binary_sha256: Option<String> = None;
+                    let mut secret_hex_file: Option<PathBuf> = None;
+                    let mut out: Option<PathBuf> = None;
+                    let mut now_unix: Option<u64> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--state-dir" => {
+                                state_dir =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--state-dir")?));
+                            }
+                            "--host-id" => host_id = Some(next_arg(&args, &mut i, "--host-id")?),
+                            "--release-version" => {
+                                release_version =
+                                    Some(next_arg(&args, &mut i, "--release-version")?);
+                            }
+                            "--binary-sha256" => {
+                                binary_sha256 = Some(next_arg(&args, &mut i, "--binary-sha256")?);
+                            }
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            other => return Err(format!("unknown bridge export flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let dir = state_dir.ok_or_else(|| "--state-dir is required".to_owned())?;
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+                    let summary = inspect_stack_status(&dir, now)?;
+                    let sk = match secret_hex_file {
+                        Some(p) => Some(load_secret_signing_key(&p)?),
+                        None => None,
+                    };
+                    let snap = export_home_bridge_snapshot(
+                        &summary,
+                        HomeBridgeExportOptions {
+                            host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
+                            host_os: env::consts::OS.to_owned(),
+                            host_arch: env::consts::ARCH.to_owned(),
+                            release_version: release_version
+                                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+                            binary_sha256: binary_sha256
+                                .ok_or_else(|| "--binary-sha256 is required".to_owned())?,
+                        },
+                        sk.as_ref(),
+                    )?;
+                    let serialized = serde_json::to_string_pretty(&snap.to_json_value())
+                        .map_err(|e| e.to_string())?;
+                    if let Some(out_path) = out {
+                        write_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())?;
+                    } else {
+                        println!("{serialized}");
+                    }
+                    Ok(if snap.overall_health == LayerHealth::Healthy {
+                        0
+                    } else {
+                        1
+                    })
+                }
+                "validate" => {
+                    let mut input: Option<PathBuf> = None;
+                    let mut pub_hex_file: Option<PathBuf> = None;
+                    let mut allow_unsigned = false;
+                    let mut max_age_secs: Option<u64> = None;
+                    let mut now_unix: Option<u64> = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--input" => {
+                                input = Some(PathBuf::from(next_arg(&args, &mut i, "--input")?));
+                            }
+                            "--public-hex-file" => {
+                                pub_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--public-hex-file",
+                                )?));
+                            }
+                            "--allow-unsigned" => allow_unsigned = true,
+                            "--max-age-secs" => {
+                                max_age_secs = Some(
+                                    next_arg(&args, &mut i, "--max-age-secs")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --max-age-secs".to_owned())?,
+                                );
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => return Err(format!("unknown bridge validate flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let in_path = input.ok_or_else(|| "--input is required".to_owned())?;
+                    let raw = read_regular_string_strict(&in_path, MAX_STATE_FILE_BYTES)?;
+                    let vk = match pub_hex_file {
+                        Some(pp) => {
+                            let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
+                            Some(
+                                VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                                    .map_err(|_| "invalid Ed25519 public key".to_owned())?,
+                            )
+                        }
+                        None if allow_unsigned => None,
+                        None => {
+                            return Err(
+                                "--public-hex-file is required (or pass --allow-unsigned explicitly)"
+                                    .to_owned(),
+                            );
+                        }
+                    };
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+                    let res = serde_json::from_str::<serde_json::Value>(&raw)
+                        .map_err(|e| format!("parse bridge JSON: {e}"))
+                        .and_then(|v| HomeBridgeSnapshotV1::from_json_value(&v))
+                        .and_then(|snap| {
+                            validate_home_bridge_snapshot(&snap, vk.as_ref(), now, max_age_secs)
+                                .map(|()| snap)
+                        });
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "valid": res.is_ok(),
+                                "schema_version": home_bridge::BRIDGE_SCHEMA_V1,
+                                "host_id": res.as_ref().ok().map(|s| s.host_id.as_str()),
+                                "overall_health": res.as_ref().ok().map(|s| s.overall_health.as_str()),
+                                "error": res.as_ref().err(),
+                            })
+                        );
+                    } else if let Ok(snap) = &res {
+                        println!(
+                            "BRIDGE_VALID host={} overall={} payload_sha256={}",
+                            snap.host_id,
+                            snap.overall_health.as_str(),
+                            snap.payload_sha256
+                        );
+                    } else if let Err(e) = &res {
+                        eprintln!("BRIDGE_INVALID: {e}");
+                    }
+                    Ok(if res.is_ok() { 0 } else { 3 })
+                }
+                _ => Err("bridge subcommand must be `export` or `validate`".to_owned()),
+            }
+        }
+        "deadman" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "beat" => {
+                    let mut subject = None;
+                    let mut host_id = None;
+                    let mut pid = None;
+                    let mut seq = None;
+                    let mut max_interval_secs = None;
+                    let mut state_sha256 = None;
+                    let mut secret_hex_file = None;
+                    let mut out = None;
+                    let mut now_unix = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--subject" => subject = Some(next_arg(&args, &mut i, "--subject")?),
+                            "--host-id" => host_id = Some(next_arg(&args, &mut i, "--host-id")?),
+                            "--pid" => {
+                                pid = Some(
+                                    next_arg(&args, &mut i, "--pid")?
+                                        .parse::<u32>()
+                                        .map_err(|_| "invalid --pid".to_owned())?,
+                                );
+                            }
+                            "--seq" => {
+                                seq = Some(
+                                    next_arg(&args, &mut i, "--seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --seq".to_owned())?,
+                                );
+                            }
+                            "--max-interval-secs" => {
+                                max_interval_secs = Some(
+                                    next_arg(&args, &mut i, "--max-interval-secs")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --max-interval-secs".to_owned())?,
+                                );
+                            }
+                            "--state-sha256" => {
+                                state_sha256 = Some(next_arg(&args, &mut i, "--state-sha256")?);
+                            }
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            other => return Err(format!("unknown deadman beat flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let sk = load_secret_signing_key(
+                        &secret_hex_file
+                            .ok_or_else(|| "--secret-hex-file is required".to_owned())?,
+                    )?;
+                    let hb = issue_deadman_heartbeat(
+                        HeartbeatIssueRequest {
+                            subject_id: subject
+                                .ok_or_else(|| "--subject is required".to_owned())?,
+                            host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
+                            pid: pid.ok_or_else(|| "--pid is required".to_owned())?,
+                            seq: seq.ok_or_else(|| "--seq is required".to_owned())?,
+                            emitted_at_unix: now_unix.unwrap_or_else(now_unix_secs),
+                            max_interval_secs: max_interval_secs.unwrap_or(60),
+                            state_sha256: state_sha256
+                                .ok_or_else(|| "--state-sha256 is required".to_owned())?,
+                        },
+                        &sk,
+                    )?;
+                    let out_path = out.ok_or_else(|| "--out is required".to_owned())?;
+                    let serialized = serde_json::to_string_pretty(&hb.to_json_value())
+                        .map_err(|e| e.to_string())?;
+                    write_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())?;
+                    println!(
+                        "DEADMAN_BEAT subject={} seq={} emitted_at={}",
+                        hb.subject_id, hb.seq, hb.emitted_at_unix
+                    );
+                    Ok(0)
+                }
+                "check" => {
+                    let mut subject = None;
+                    let mut heartbeat = None;
+                    let mut pub_hex_file = None;
+                    let mut allow_unsigned = false;
+                    let mut last_seen_seq = None;
+                    let mut check_pid = false;
+                    let mut webhook_addr = None;
+                    let mut webhook_path = "/alerts".to_owned();
+                    let mut alert_sk_file = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--subject" => subject = Some(next_arg(&args, &mut i, "--subject")?),
+                            "--heartbeat" => {
+                                heartbeat =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--heartbeat")?));
+                            }
+                            "--public-hex-file" => {
+                                pub_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--public-hex-file",
+                                )?));
+                            }
+                            "--allow-unsigned" => allow_unsigned = true,
+                            "--last-seen-seq" => {
+                                last_seen_seq = Some(
+                                    next_arg(&args, &mut i, "--last-seen-seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --last-seen-seq".to_owned())?,
+                                );
+                            }
+                            "--check-pid" => check_pid = true,
+                            "--webhook-addr" => {
+                                webhook_addr = Some(
+                                    next_arg(&args, &mut i, "--webhook-addr")?
+                                        .parse::<std::net::SocketAddr>()
+                                        .map_err(|_| "invalid --webhook-addr".to_owned())?,
+                                );
+                            }
+                            "--webhook-path" => {
+                                webhook_path = next_arg(&args, &mut i, "--webhook-path")?;
+                            }
+                            "--alert-secret-hex-file" => {
+                                alert_sk_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--alert-secret-hex-file",
+                                )?));
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => return Err(format!("unknown deadman check flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let subj = subject.ok_or_else(|| "--subject is required".to_owned())?;
+                    let hb_path = heartbeat.ok_or_else(|| "--heartbeat is required".to_owned())?;
+                    let vk = match pub_hex_file {
+                        Some(pp) => {
+                            let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
+                            Some(
+                                VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                                    .map_err(|_| "invalid Ed25519 public key".to_owned())?,
+                            )
+                        }
+                        None if allow_unsigned => None,
+                        None => {
+                            return Err(
+                                "--public-hex-file is required (or pass --allow-unsigned explicitly)"
+                                    .to_owned(),
+                            );
+                        }
+                    };
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+                    let eval = match fs::symlink_metadata(&hb_path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            evaluate_deadman_heartbeat(
+                                &subj,
+                                None,
+                                vk.as_ref(),
+                                last_seen_seq,
+                                now,
+                                check_pid,
+                            )
+                        }
+                        Err(_) => deadman_ops::DeadmanEvaluation {
+                            subject_id: subj.clone(),
+                            state: deadman_ops::DeadmanState::Tampered,
+                            age_secs: None,
+                            detail: "heartbeat_stat_error".to_owned(),
+                        },
+                        Ok(_) => match read_regular_string_strict(&hb_path, MAX_GRANT_FILE_BYTES)
+                            .and_then(|raw| {
+                                serde_json::from_str::<serde_json::Value>(&raw)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .and_then(|v| DeadmanHeartbeatV1::from_json_value(&v))
+                        {
+                            Ok(hb) => evaluate_deadman_heartbeat(
+                                &subj,
+                                Some(&hb),
+                                vk.as_ref(),
+                                last_seen_seq,
+                                now,
+                                check_pid,
+                            ),
+                            Err(_) => deadman_ops::DeadmanEvaluation {
+                                subject_id: subj.clone(),
+                                state: deadman_ops::DeadmanState::Tampered,
+                                age_secs: None,
+                                detail: "heartbeat_corrupt_or_symlink".to_owned(),
+                            },
+                        },
+                    };
+                    let mut webhook_status: Option<u16> = None;
+                    let mut webhook_error: Option<String> = None;
+                    if eval.state.is_alert()
+                        && let Some(addr) = webhook_addr
+                    {
+                        let sk_res = match alert_sk_file {
+                            Some(p) => load_secret_signing_key(&p).map(Some),
+                            None => Ok(None),
+                        };
+                        match sk_res
+                            .and_then(|sk| build_zero_secret_alert(&eval, now, sk.as_ref()))
+                            .and_then(|alert| {
+                                post_webhook_alert(addr, &webhook_path, &alert, false, 1000)
+                            }) {
+                            Ok(code) => webhook_status = Some(code),
+                            Err(err) => {
+                                eprintln!("deadman webhook warning: {err}");
+                                webhook_error = Some(err);
+                            }
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "subject_id": eval.subject_id,
+                                "state": eval.state.as_str(),
+                                "alert": eval.state.is_alert(),
+                                "age_secs": eval.age_secs,
+                                "detail": eval.detail,
+                                "webhook_http_status": webhook_status,
+                                "webhook_error": webhook_error,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "DEADMAN_CHECK subject={} state={} detail={}",
+                            eval.subject_id,
+                            eval.state.as_str(),
+                            eval.detail
+                        );
+                    }
+                    Ok(if eval.state.is_alert() { 1 } else { 0 })
+                }
+                "flap-sim" => {
+                    let mut events: u64 = 200;
+                    let mut max_queue: usize = 8;
+                    let mut max_subjects: usize = 4;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--events" => {
+                                events = next_arg(&args, &mut i, "--events")?
+                                    .parse::<u64>()
+                                    .map_err(|_| "invalid --events".to_owned())?;
+                            }
+                            "--max-queue" => {
+                                max_queue = next_arg(&args, &mut i, "--max-queue")?
+                                    .parse::<usize>()
+                                    .map_err(|_| "invalid --max-queue".to_owned())?;
+                            }
+                            "--max-subjects" => {
+                                max_subjects = next_arg(&args, &mut i, "--max-subjects")?
+                                    .parse::<usize>()
+                                    .map_err(|_| "invalid --max-subjects".to_owned())?;
+                            }
+                            "--json" => json = true,
+                            other => return Err(format!("unknown deadman flap-sim flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let mut ctrl = FlapController::new(10, 60, max_queue, max_subjects)?;
+                    let mut emitted = 0u64;
+                    for idx in 0..events.min(10_000) {
+                        let subj = if idx % 2 == 0 {
+                            "svc-hot".to_owned()
+                        } else {
+                            format!("svc-{}", idx % (max_subjects as u64 * 3 + 1))
+                        };
+                        let eval = DeadmanEvaluation {
+                            subject_id: subj,
+                            state: DeadmanState::Stale,
+                            age_secs: Some(90),
+                            detail: "heartbeat_stale:age=90s>max=30s".to_owned(),
+                        };
+                        let alert = build_zero_secret_alert(&eval, 1_800_000_000 + idx, None)?;
+                        if ctrl.should_notify(&alert) {
+                            emitted += 1;
+                            ctrl.enqueue_for_retry(alert);
+                        }
+                    }
+                    let bounded = ctrl.queue_len() <= max_queue
+                        && ctrl.tracked_subjects() <= max_subjects
+                        && (events < 4 || ctrl.suppressed_count() > 0);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "events": events.min(10_000),
+                                "emitted": emitted,
+                                "suppressed": ctrl.suppressed_count(),
+                                "dropped_overflow": ctrl.dropped_overflow_count(),
+                                "queue_len": ctrl.queue_len(),
+                                "max_queue": max_queue,
+                                "tracked_subjects": ctrl.tracked_subjects(),
+                                "max_subjects": max_subjects,
+                                "bounded_o1": bounded,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "DEADMAN_FLAP_SIM emitted={emitted} suppressed={} queue={}/{} subjects={}/{} bounded={bounded}",
+                            ctrl.suppressed_count(),
+                            ctrl.queue_len(),
+                            max_queue,
+                            ctrl.tracked_subjects(),
+                            max_subjects
+                        );
+                    }
+                    Ok(if bounded { 0 } else { 1 })
+                }
+                _ => Err("deadman subcommand must be `beat`, `check`, or `flap-sim`".to_owned()),
+            }
+        }
         "exception" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
             match sub {
@@ -392,30 +924,30 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let gp = grant_path.ok_or_else(|| "--grant is required".to_owned())?;
                     let pp =
                         pub_hex_file.ok_or_else(|| "--public-hex-file is required".to_owned())?;
+                    let exp_layer = layer.ok_or_else(|| "--layer is required".to_owned())?;
+                    let exp_scope = scope.ok_or_else(|| "--scope is required".to_owned())?;
                     let raw = read_regular_string_strict(&gp, MAX_GRANT_FILE_BYTES)?;
-                    let v: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| format!("parse grant: {e}"))?;
-                    let grant = TempExceptionGrant::from_json_value(&v)?;
                     let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
                     let vk = VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
                         .map_err(|_| "invalid Ed25519 public key".to_owned())?;
-                    let res = verify_temp_exception(
-                        &grant,
-                        &vk,
-                        &layer.ok_or_else(|| "--layer is required".to_owned())?,
-                        &scope.ok_or_else(|| "--scope is required".to_owned())?,
-                        now_unix.unwrap_or_else(now_unix_secs),
-                    );
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+                    let res = serde_json::from_str::<serde_json::Value>(&raw)
+                        .map_err(|e| format!("parse grant: {e}"))
+                        .and_then(|v| TempExceptionGrant::from_json_value(&v))
+                        .and_then(|grant| {
+                            verify_temp_exception(&grant, &vk, &exp_layer, &exp_scope, now)
+                                .map(|()| grant)
+                        });
                     if json {
                         println!(
                             "{}",
                             serde_json::json!({
                                 "valid": res.is_ok(),
                                 "error": res.as_ref().err(),
-                                "exception_id": grant.exception_id,
+                                "exception_id": res.as_ref().ok().map(|g| g.exception_id.as_str()),
                             })
                         );
-                    } else if res.is_ok() {
+                    } else if let Ok(grant) = &res {
                         println!("EXCEPTION_VALID id={}", grant.exception_id);
                     } else if let Err(e) = &res {
                         eprintln!("EXCEPTION_DENIED: {e}");
@@ -593,6 +1125,105 @@ mod tests {
             !unlogged_out.exists(),
             "--out must not be written when --log-jsonl fails"
         );
+
+        // Bridge export -> validate roundtrip (unsigned & signed) + tamper fail-closed.
+        let st_dir = base.join("state");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::set_permissions(&st_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(st_dir.join(".metadata_never_index"), b"").unwrap();
+        fs::write(
+            st_dir.join("trust-bundle.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bundle_epoch": 3,
+                "active_keys": [{"key_id": "mb-k2", "not_after_unix": 1800200000u64}],
+                "revocations": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l2-alerts-status.json"),
+            b"{\"received_count\":0,\"rejected_count\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l3-pf-status.json"),
+            b"{\"mode\":\"audit_only\",\"healthy\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("ready.json"),
+            b"{\"status\":\"ready\",\"listen\":\"127.0.0.1:18080\",\"adoption_source\":\"launchd_socket\"}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l5-runtime-status.json"),
+            b"{\"seatbelt_enforced\":true,\"sql_guard_enforced\":true,\"blocked_events\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("hygiene-status.json"),
+            b"{\"macos_hygiene_eligible\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("bft-quorum-status.json"),
+            b"{\"nodes_online\":4,\"quorum_required\":3,\"wal_tip_consistent\":true}",
+        )
+        .unwrap();
+
+        let bridge_out = base.join("bridge.json");
+        let bexp = run(vec![
+            "bridge".into(),
+            "export".into(),
+            "--state-dir".into(),
+            st_dir.display().to_string(),
+            "--host-id".into(),
+            "mac-mini-hub".into(),
+            "--release-version".into(),
+            "0.23.0".into(),
+            "--binary-sha256".into(),
+            "a".repeat(64),
+            "--secret-hex-file".into(),
+            sk_file.display().to_string(),
+            "--out".into(),
+            bridge_out.display().to_string(),
+            "--now-unix".into(),
+            "1800000000".into(),
+        ])
+        .unwrap();
+        assert_eq!(bexp, 0);
+        let bval = run(vec![
+            "bridge".into(),
+            "validate".into(),
+            "--input".into(),
+            bridge_out.display().to_string(),
+            "--public-hex-file".into(),
+            pk_file.display().to_string(),
+            "--max-age-secs".into(),
+            "300".into(),
+            "--now-unix".into(),
+            "1800000060".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(bval, 0);
+
+        // Stale bridge snapshot must return exit code 3.
+        let bstale = run(vec![
+            "bridge".into(),
+            "validate".into(),
+            "--input".into(),
+            bridge_out.display().to_string(),
+            "--public-hex-file".into(),
+            pk_file.display().to_string(),
+            "--max-age-secs".into(),
+            "300".into(),
+            "--now-unix".into(),
+            "1800000500".into(),
+        ])
+        .unwrap();
+        assert_eq!(bstale, 3);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -5,17 +5,26 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   linux-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify zero Python files
+        run: |
+          py_files=$(find . -path './.git' -prune -o -name '*.py' -print)
+          if [ -n "$py_files" ]; then
+            echo "ERROR: Python files found:" >&2
+            echo "$py_files" >&2
+            exit 1
+          fi
       - name: Check with pinned Nix tools
         run: |
           docker run --name arena-ci --cpus 2 --memory 6g \

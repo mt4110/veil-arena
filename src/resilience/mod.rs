@@ -4,8 +4,11 @@ pub mod doctor;
 pub mod faults;
 #[cfg(test)]
 mod fuzz_regression;
+#[allow(dead_code)]
+pub mod home_bridge;
 #[cfg(any(target_os = "linux", test))]
 pub mod keeper_adapter;
+pub mod lan_boundary;
 pub mod ledger;
 pub mod linux_layers;
 pub mod lv10_suite;
@@ -37,7 +40,10 @@ pub mod runner;
 pub mod schema;
 pub mod sink;
 pub mod soak;
+#[allow(dead_code)]
+pub mod status_ops;
 pub mod tell_adapter;
+pub mod upgrade_check;
 #[cfg(any(target_os = "linux", test))]
 pub mod warden_adapter;
 pub mod workload;
