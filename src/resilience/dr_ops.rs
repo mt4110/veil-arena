@@ -15,13 +15,17 @@
 //!   are 100% accepted, and measures wall-clock RTO (`rto_ms`) and RPO (`rpo_secs`).
 
 use super::ab_deploy_ops::is_protected_host_deploy_path;
-use super::breakglass_ops::contains_host_path_fragment;
+use super::breakglass_ops::{
+    BREAKGLASS_AUDIT_SCHEMA_V1, BreakGlassAuditEntryV1, GENESIS_PREV_HASH,
+    canonical_breakglass_audit_bytes, compute_breakglass_audit_hash, contains_host_path_fragment,
+};
 use super::home_bridge::contains_local_path_leak;
 use super::status_ops::{
     MAX_STATE_FILE_BYTES, contains_secret_like_token, decode_hex_fixed, encode_hex_lower,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -36,6 +40,14 @@ pub const DR_BUNDLE_SCHEMA_V1: &str = "veil-dr-bundle.v1";
 pub const DR_BUNDLE_DOMAIN_V1: &[u8] = b"VEIL_DR_BUNDLE_V1\0";
 pub const DR_DRILL_REPORT_SCHEMA_V1: &str = "veil-dr-drill-report.v1";
 pub const DR_ENVELOPE_DOMAIN_V1: &[u8] = b"VEIL_DR_DEVICE_ENVELOPE_V1\0";
+pub const DR_RESTORED_TRUST_SNAPSHOT_SCHEMA_V1: &str = "veil-dr-restored-trust-snapshot.v1";
+pub const DR_RESTORED_TRUST_SNAPSHOT_DOMAIN_V1: &[u8] = b"VEIL_DR_RESTORED_TRUST_SNAPSHOT_V1\0";
+
+pub const AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED: &str = "ledger_verified";
+pub const AUDIT_VERIFICATION_MODE_ANCHOR_ONLY: &str = "anchor_only";
+
+/// Maximum `target_host_id` length so `format!("{target_host_id}-device")` never exceeds 64 chars.
+pub const MAX_TARGET_HOST_ID_LEN: usize = 57;
 
 const DEFAULT_REPLACEMENT_KEY_TTL_SECS: u64 = 90 * 86_400;
 
@@ -74,6 +86,29 @@ pub struct DrBundleCreateRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrRestoredTrustSnapshotV1 {
+    pub schema_version: String,
+    pub source_bundle_id: String,
+    pub source_bundle_signature_hex: String,
+    pub authority_key_id: String,
+    pub bundle_epoch: u64,
+    pub updated_at_unix: u64,
+    pub active_key_id: String,
+    pub active_device_id: String,
+    pub active_public_key_hex: String,
+    pub active_not_before_unix: u64,
+    pub active_not_after_unix: u64,
+    pub revoked_key_id: String,
+    pub revoked_device_id: String,
+    pub revoked_public_key_hex: String,
+    pub revoked_at_unix: u64,
+    pub revocation_reason: String,
+    pub signer_key_id: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrDrillReportV1 {
     pub schema_version: String,
     pub bundle_id: String,
@@ -88,6 +123,7 @@ pub struct DrDrillReportV1 {
     pub audit_chain_tip_sha256: String,
     pub audit_chain_seq: u64,
     pub audit_entries_lost: u64,
+    pub audit_verification_mode: String,
     pub restored_ok: bool,
     pub lost_key_rejected: bool,
     pub new_key_accepted: bool,
@@ -120,6 +156,17 @@ fn validate_dr_id(field: &str, val: &str) -> Result<(), String> {
     }
     if contains_local_path_leak(val) || contains_host_path_fragment(val) {
         return Err(format!("refusing {field} containing host filesystem path"));
+    }
+    Ok(())
+}
+
+fn validate_target_host_id(val: &str) -> Result<(), String> {
+    validate_dr_id("target_host_id", val)?;
+    if val.len() > MAX_TARGET_HOST_ID_LEN {
+        return Err(format!(
+            "invalid target_host_id `{val}`: length {} exceeds {MAX_TARGET_HOST_ID_LEN} chars (must leave room for `-device` suffix within 64-char limit)",
+            val.len()
+        ));
     }
     Ok(())
 }
@@ -157,6 +204,9 @@ pub fn validate_dr_bundle_fields(bundle: &DrRecoveryBundleV1) -> Result<Verifyin
     }
     if bundle.created_at_unix == 0 {
         return Err("created_at_unix must be > 0".to_owned());
+    }
+    if bundle.trust_bundle_epoch == 0 {
+        return Err("trust_bundle_epoch must be >= 1".to_owned());
     }
     validate_dr_id("bundle_id", &bundle.bundle_id)?;
     validate_dr_id("source_host_id", &bundle.source_host_id)?;
@@ -268,6 +318,233 @@ impl DrRecoveryBundleV1 {
     }
 }
 
+pub fn canonical_restored_trust_snapshot_bytes(snap: &DrRestoredTrustSnapshotV1) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(DR_RESTORED_TRUST_SNAPSHOT_DOMAIN_V1);
+    push_len_prefixed(&mut out, snap.schema_version.as_bytes());
+    push_len_prefixed(&mut out, snap.source_bundle_id.as_bytes());
+    push_len_prefixed(&mut out, snap.source_bundle_signature_hex.as_bytes());
+    push_len_prefixed(&mut out, snap.authority_key_id.as_bytes());
+    out.extend_from_slice(&snap.bundle_epoch.to_be_bytes());
+    out.extend_from_slice(&snap.updated_at_unix.to_be_bytes());
+    push_len_prefixed(&mut out, snap.active_key_id.as_bytes());
+    push_len_prefixed(&mut out, snap.active_device_id.as_bytes());
+    push_len_prefixed(&mut out, snap.active_public_key_hex.as_bytes());
+    out.extend_from_slice(&snap.active_not_before_unix.to_be_bytes());
+    out.extend_from_slice(&snap.active_not_after_unix.to_be_bytes());
+    push_len_prefixed(&mut out, snap.revoked_key_id.as_bytes());
+    push_len_prefixed(&mut out, snap.revoked_device_id.as_bytes());
+    push_len_prefixed(&mut out, snap.revoked_public_key_hex.as_bytes());
+    out.extend_from_slice(&snap.revoked_at_unix.to_be_bytes());
+    push_len_prefixed(&mut out, snap.revocation_reason.as_bytes());
+    push_len_prefixed(&mut out, snap.signer_key_id.as_bytes());
+    push_len_prefixed(&mut out, snap.signer_public_key_hex.as_bytes());
+    out
+}
+
+pub fn verify_dr_restored_trust_snapshot(
+    snap: &DrRestoredTrustSnapshotV1,
+    expected_signer_vk: Option<&VerifyingKey>,
+) -> Result<(), String> {
+    if snap.schema_version != DR_RESTORED_TRUST_SNAPSHOT_SCHEMA_V1 {
+        return Err(format!(
+            "unsupported restored trust snapshot schema_version `{}`",
+            snap.schema_version
+        ));
+    }
+    if snap.bundle_epoch < 2 {
+        return Err("restored trust snapshot bundle_epoch must be >= 2".to_owned());
+    }
+    if snap.updated_at_unix == 0 {
+        return Err("restored trust snapshot updated_at_unix must be > 0".to_owned());
+    }
+    for (field, val) in [
+        ("source_bundle_id", &snap.source_bundle_id),
+        ("authority_key_id", &snap.authority_key_id),
+        ("active_key_id", &snap.active_key_id),
+        ("active_device_id", &snap.active_device_id),
+        ("revoked_key_id", &snap.revoked_key_id),
+        ("revoked_device_id", &snap.revoked_device_id),
+        ("revocation_reason", &snap.revocation_reason),
+        ("signer_key_id", &snap.signer_key_id),
+    ] {
+        validate_dr_id(field, val)?;
+    }
+    if !is_lower_hex_exact(&snap.source_bundle_signature_hex, 128) {
+        return Err("source_bundle_signature_hex must be 128 lowercase hex chars".to_owned());
+    }
+    if !is_lower_hex_exact(&snap.active_public_key_hex, 64)
+        || !is_lower_hex_exact(&snap.revoked_public_key_hex, 64)
+        || !is_lower_hex_exact(&snap.signer_public_key_hex, 64)
+    {
+        return Err(
+            "restored trust snapshot public key fields must be 64 lowercase hex chars".to_owned(),
+        );
+    }
+    if snap.active_key_id == snap.revoked_key_id
+        || snap.active_device_id == snap.revoked_device_id
+        || snap.active_public_key_hex == snap.revoked_public_key_hex
+    {
+        return Err("restored trust snapshot active key/device collides with revoked".to_owned());
+    }
+    if snap.signer_key_id != snap.active_key_id
+        || snap.signer_public_key_hex != snap.active_public_key_hex
+    {
+        return Err("restored trust snapshot signer must match active replacement key".to_owned());
+    }
+    if snap.active_not_after_unix <= snap.active_not_before_unix {
+        return Err("restored trust snapshot active key validity window invalid".to_owned());
+    }
+    if !is_lower_hex_exact(&snap.signature_hex, 128) {
+        return Err("restored trust snapshot signature_hex must be 128 lowercase hex".to_owned());
+    }
+    let pk_bytes = decode_hex_fixed::<32>(&snap.signer_public_key_hex)?;
+    let signer_vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| "invalid signer_public_key_hex in restored trust snapshot".to_owned())?;
+    if let Some(exp_vk) = expected_signer_vk
+        && exp_vk.as_bytes() != signer_vk.as_bytes()
+    {
+        return Err("restored trust snapshot signer public key mismatch".to_owned());
+    }
+    let sig_bytes = decode_hex_fixed::<64>(&snap.signature_hex)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let canonical = canonical_restored_trust_snapshot_bytes(snap);
+    signer_vk
+        .verify_strict(&canonical, &sig)
+        .map_err(|_| "restored trust snapshot Ed25519 signature verification failed".to_owned())
+}
+
+impl DrRestoredTrustSnapshotV1 {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "schema_version": self.schema_version,
+            "source_bundle_id": self.source_bundle_id,
+            "source_bundle_signature_hex": self.source_bundle_signature_hex,
+            "authority_key_id": self.authority_key_id,
+            "bundle_epoch": self.bundle_epoch,
+            "updated_at_unix": self.updated_at_unix,
+            "active_keys": [
+                {
+                    "key_id": self.active_key_id,
+                    "device_id": self.active_device_id,
+                    "public_key_hex": self.active_public_key_hex,
+                    "not_before_unix": self.active_not_before_unix,
+                    "not_after_unix": self.active_not_after_unix
+                }
+            ],
+            "revocations": [
+                {
+                    "key_id": self.revoked_key_id,
+                    "device_id": self.revoked_device_id,
+                    "public_key_hex": self.revoked_public_key_hex,
+                    "revoked_at_unix": self.revoked_at_unix,
+                    "reason": self.revocation_reason
+                }
+            ],
+            "signer_key_id": self.signer_key_id,
+            "signer_public_key_hex": self.signer_public_key_hex,
+            "signature_hex": self.signature_hex,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "restored trust snapshot root must be a JSON object".to_owned())?;
+        const ALLOWED: &[&str] = &[
+            "schema_version",
+            "source_bundle_id",
+            "source_bundle_signature_hex",
+            "authority_key_id",
+            "bundle_epoch",
+            "updated_at_unix",
+            "active_keys",
+            "revocations",
+            "signer_key_id",
+            "signer_public_key_hex",
+            "signature_hex",
+        ];
+        for k in obj.keys() {
+            if !ALLOWED.contains(&k.as_str()) {
+                return Err(format!(
+                    "unexpected restored trust snapshot JSON field `{k}`"
+                ));
+            }
+        }
+        let get_str = |m: &Map<String, Value>, k: &str| -> Result<String, String> {
+            m.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("missing or non-string field `{k}`"))
+        };
+        let get_u64 = |m: &Map<String, Value>, k: &str| -> Result<u64, String> {
+            m.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 field `{k}`"))
+        };
+
+        let active_arr = obj
+            .get("active_keys")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing `active_keys` array".to_owned())?;
+        if active_arr.len() != 1 {
+            return Err("expected exactly 1 active replacement key in DR snapshot".to_owned());
+        }
+        let act_obj = active_arr[0]
+            .as_object()
+            .ok_or_else(|| "active_keys[0] must be an object".to_owned())?;
+        for k in act_obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "key_id" | "device_id" | "public_key_hex" | "not_before_unix" | "not_after_unix"
+            ) {
+                return Err(format!("unexpected active_keys[0] field `{k}`"));
+            }
+        }
+
+        let rev_arr = obj
+            .get("revocations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing `revocations` array".to_owned())?;
+        if rev_arr.len() != 1 {
+            return Err("expected exactly 1 revocation in DR snapshot".to_owned());
+        }
+        let rev_obj = rev_arr[0]
+            .as_object()
+            .ok_or_else(|| "revocations[0] must be an object".to_owned())?;
+        for k in rev_obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "key_id" | "device_id" | "public_key_hex" | "revoked_at_unix" | "reason"
+            ) {
+                return Err(format!("unexpected revocations[0] field `{k}`"));
+            }
+        }
+
+        Ok(Self {
+            schema_version: get_str(obj, "schema_version")?,
+            source_bundle_id: get_str(obj, "source_bundle_id")?,
+            source_bundle_signature_hex: get_str(obj, "source_bundle_signature_hex")?,
+            authority_key_id: get_str(obj, "authority_key_id")?,
+            bundle_epoch: get_u64(obj, "bundle_epoch")?,
+            updated_at_unix: get_u64(obj, "updated_at_unix")?,
+            active_key_id: get_str(act_obj, "key_id")?,
+            active_device_id: get_str(act_obj, "device_id")?,
+            active_public_key_hex: get_str(act_obj, "public_key_hex")?,
+            active_not_before_unix: get_u64(act_obj, "not_before_unix")?,
+            active_not_after_unix: get_u64(act_obj, "not_after_unix")?,
+            revoked_key_id: get_str(rev_obj, "key_id")?,
+            revoked_device_id: get_str(rev_obj, "device_id")?,
+            revoked_public_key_hex: get_str(rev_obj, "public_key_hex")?,
+            revoked_at_unix: get_u64(rev_obj, "revoked_at_unix")?,
+            revocation_reason: get_str(rev_obj, "reason")?,
+            signer_key_id: get_str(obj, "signer_key_id")?,
+            signer_public_key_hex: get_str(obj, "signer_public_key_hex")?,
+            signature_hex: get_str(obj, "signature_hex")?,
+        })
+    }
+}
+
 impl DrDrillReportV1 {
     pub fn to_json_value(&self) -> Value {
         json!({
@@ -284,6 +561,7 @@ impl DrDrillReportV1 {
             "audit_chain_tip_sha256": self.audit_chain_tip_sha256,
             "audit_chain_seq": self.audit_chain_seq,
             "audit_entries_lost": self.audit_entries_lost,
+            "audit_verification_mode": self.audit_verification_mode,
             "restored_ok": self.restored_ok,
             "lost_key_rejected": self.lost_key_rejected,
             "new_key_accepted": self.new_key_accepted,
@@ -312,6 +590,7 @@ impl DrDrillReportV1 {
             "audit_chain_tip_sha256",
             "audit_chain_seq",
             "audit_entries_lost",
+            "audit_verification_mode",
             "restored_ok",
             "lost_key_rejected",
             "new_key_accepted",
@@ -353,16 +632,33 @@ impl DrDrillReportV1 {
         let revoked_device_id = get_str("revoked_device_id")?;
         let revoked_key_id = get_str("revoked_key_id")?;
         let replacement_key_id = get_str("replacement_key_id")?;
+        validate_target_host_id(&target_host_id)?;
         for (name, val) in [
             ("bundle_id", &bundle_id),
             ("source_host_id", &source_host_id),
-            ("target_host_id", &target_host_id),
             ("revoked_device_id", &revoked_device_id),
             ("revoked_key_id", &revoked_key_id),
             ("replacement_key_id", &replacement_key_id),
         ] {
             validate_dr_id(name, val)?;
         }
+        let audit_verification_mode = match obj.get("audit_verification_mode") {
+            Some(val) => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "field `audit_verification_mode` must be a string".to_owned())?;
+                if !matches!(
+                    s,
+                    AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED | AUDIT_VERIFICATION_MODE_ANCHOR_ONLY
+                ) {
+                    return Err(format!(
+                        "invalid audit_verification_mode `{s}` (expected `ledger_verified` or `anchor_only`)"
+                    ));
+                }
+                s.to_owned()
+            }
+            None => AUDIT_VERIFICATION_MODE_ANCHOR_ONLY.to_owned(),
+        };
         let policy_sha256 = get_str("policy_sha256")?;
         let audit_chain_tip_sha256 = get_str("audit_chain_tip_sha256")?;
         if !is_lower_hex_exact(&policy_sha256, 64)
@@ -390,6 +686,7 @@ impl DrDrillReportV1 {
             audit_chain_tip_sha256,
             audit_chain_seq: get_u64("audit_chain_seq")?,
             audit_entries_lost: get_u64("audit_entries_lost")?,
+            audit_verification_mode,
             restored_ok: get_bool("restored_ok")?,
             lost_key_rejected: get_bool("lost_key_rejected")?,
             new_key_accepted: get_bool("new_key_accepted")?,
@@ -678,12 +975,234 @@ fn verify_envelope_against_restored_trust(
         .map_err(|_| "device envelope Ed25519 signature invalid".to_owned())
 }
 
+fn sort_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k.clone(), sort_json_value(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_str(v: &Value) -> String {
+    serde_json::to_string(&sort_json_value(v)).expect("serialize canonical JSON")
+}
+
+/// Read and cryptographically verify a hash-chained JSONL audit ledger on disk, supporting both
+/// `veil-breakglass-audit.v1` and `veil-arena-ledger-v1` WORM JSONL formats.
+/// Returns the ordered list of verified entry hashes (`1..=N`).
+fn verify_dr_audit_ledger_entries(
+    ledger_path: &Path,
+    authority_public_key: &VerifyingKey,
+) -> Result<Vec<String>, String> {
+    if ledger_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing audit ledger path containing `..`: {}",
+            ledger_path.display()
+        ));
+    }
+    let raw = read_regular_utf8_strict(ledger_path, MAX_STATE_FILE_BYTES)?;
+    if contains_secret_like_token(&raw) {
+        return Err("refusing audit ledger containing secret-like token".to_owned());
+    }
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut parsed_lines: Vec<Value> = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            return Err(format!(
+                "corrupt audit ledger: empty line at line {}",
+                idx + 1
+            ));
+        }
+        let val: Value = serde_json::from_str(line)
+            .map_err(|e| format!("corrupt audit ledger JSON at line {}: {e}", idx + 1))?;
+        parsed_lines.push(val);
+    }
+    if parsed_lines.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_breakglass_schema = parsed_lines[0]
+        .get("schema_version")
+        .and_then(Value::as_str)
+        == Some(BREAKGLASS_AUDIT_SCHEMA_V1);
+
+    let mut entry_hashes = Vec::with_capacity(parsed_lines.len());
+    if is_breakglass_schema {
+        let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+        for (idx, val) in parsed_lines.iter().enumerate() {
+            let expected_seq = (idx as u64) + 1;
+            let entry = BreakGlassAuditEntryV1::from_json_value(val)
+                .map_err(|e| format!("invalid audit entry at seq={expected_seq}: {e}"))?;
+            if entry.schema_version != BREAKGLASS_AUDIT_SCHEMA_V1 {
+                return Err(format!(
+                    "audit entry seq={expected_seq}: unexpected schema_version `{}`",
+                    entry.schema_version
+                ));
+            }
+            if entry.seq != expected_seq {
+                return Err(format!(
+                    "non-monotonic audit seq: expected {expected_seq}, got {}",
+                    entry.seq
+                ));
+            }
+            if !is_lower_hex_exact(&entry.prev_hash, 64) || entry.prev_hash != expected_prev {
+                return Err(format!(
+                    "audit hash chain break at seq={expected_seq}: expected prev_hash={expected_prev}, got {}",
+                    entry.prev_hash
+                ));
+            }
+            let computed = compute_breakglass_audit_hash(&entry);
+            if entry.entry_hash != computed {
+                return Err(format!(
+                    "audit entry tamper at seq={expected_seq}: expected {computed}, got {}",
+                    entry.entry_hash
+                ));
+            }
+            if !is_lower_hex_exact(&entry.signature_hex, 128) {
+                return Err(format!(
+                    "audit entry seq={expected_seq}: invalid signature_hex"
+                ));
+            }
+            let sig_bytes = decode_hex_fixed::<64>(&entry.signature_hex)?;
+            let sig = Signature::from_bytes(&sig_bytes);
+            let canonical = canonical_breakglass_audit_bytes(&entry);
+            authority_public_key
+                .verify_strict(&canonical, &sig)
+                .map_err(|_| {
+                    format!("audit entry seq={expected_seq}: Ed25519 signature invalid")
+                })?;
+            expected_prev.clone_from(&entry.entry_hash);
+            entry_hashes.push(entry.entry_hash);
+        }
+        return Ok(entry_hashes);
+    }
+
+    // WORM ledger format (`veil-arena-ledger-v1`)
+    let mut expected_prev: Option<String> = None;
+    for (idx, val) in parsed_lines.iter().enumerate() {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("audit ledger line {} must be a JSON object", idx + 1))?;
+        let alg = obj
+            .get("algorithm")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("audit ledger line {} missing `algorithm`", idx + 1))?;
+        if alg != "ed25519" {
+            return Err(format!(
+                "audit ledger line {} unsupported algorithm `{alg}`",
+                idx + 1
+            ));
+        }
+        let pk_hex = obj
+            .get("public_key_hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("audit ledger line {} missing `public_key_hex`", idx + 1))?;
+        let sig_hex = obj
+            .get("signature_hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("audit ledger line {} missing `signature_hex`", idx + 1))?;
+        let entry_sha = obj
+            .get("entry_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("audit ledger line {} missing `entry_sha256`", idx + 1))?;
+        if !is_lower_hex_exact(pk_hex, 64)
+            || !is_lower_hex_exact(sig_hex, 128)
+            || !is_lower_hex_exact(entry_sha, 64)
+        {
+            return Err(format!("audit ledger line {} malformed hex field", idx + 1));
+        }
+        let payload = obj
+            .get("payload")
+            .ok_or_else(|| format!("audit ledger line {} missing `payload`", idx + 1))?;
+        let pobj = payload
+            .as_object()
+            .ok_or_else(|| format!("audit ledger line {} `payload` must be object", idx + 1))?;
+        if pobj.get("schema_version").and_then(Value::as_u64) != Some(1) {
+            return Err(format!(
+                "audit ledger line {} unsupported payload schema_version",
+                idx + 1
+            ));
+        }
+        let entry_index = pobj
+            .get("entry_index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("audit ledger line {} missing `entry_index`", idx + 1))?;
+        if entry_index != idx as u64 {
+            return Err(format!(
+                "audit ledger line {} sequence gap: expected index {idx}, got {entry_index}",
+                idx + 1
+            ));
+        }
+        let prev_sha = match pobj.get("prev_entry_sha256") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) if is_lower_hex_exact(s, 64) => Some(s.clone()),
+            _ => {
+                return Err(format!(
+                    "audit ledger line {} invalid `prev_entry_sha256`",
+                    idx + 1
+                ));
+            }
+        };
+        if prev_sha != expected_prev {
+            return Err(format!("audit ledger line {} chain_hash_mismatch", idx + 1));
+        }
+        let recomputed_entry_sha = encode_hex_lower(&Sha256::digest(
+            canonical_json_str(&json!({
+                "algorithm": alg,
+                "public_key_hex": pk_hex,
+                "signature_hex": sig_hex,
+                "payload": payload,
+            }))
+            .as_bytes(),
+        ));
+        if entry_sha != recomputed_entry_sha {
+            return Err(format!(
+                "audit ledger line {} entry_sha256 tamper mismatch",
+                idx + 1
+            ));
+        }
+        let pk_bytes = decode_hex_fixed::<32>(pk_hex)?;
+        let vk = VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|_| format!("audit ledger line {} invalid Ed25519 public key", idx + 1))?;
+        let sig_bytes = decode_hex_fixed::<64>(sig_hex)?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        let payload_canon = canonical_json_str(payload);
+        let mut signing_msg = Vec::with_capacity(21 + payload_canon.len());
+        signing_msg.extend_from_slice(b"veil-arena-ledger-v1\n");
+        signing_msg.extend_from_slice(payload_canon.as_bytes());
+        vk.verify_strict(&signing_msg, &sig).map_err(|_| {
+            format!(
+                "audit ledger line {} Ed25519 signature verification failed",
+                idx + 1
+            )
+        })?;
+        expected_prev = Some(entry_sha.to_owned());
+        entry_hashes.push(entry_sha.to_owned());
+    }
+    Ok(entry_hashes)
+}
+
 /// Execute a full cryptographic Disaster Recovery drill onto `target_state_dir` for `target_host_id`:
 /// - Verifies `bundle_path` authority signature & zero-secret/zero-path hygiene fail-closed.
 /// - Advances trust epoch (`restored_epoch = trust_bundle_epoch + 1`), revokes `lost_key_id`,
-///   `lost_device_id`, and `lost_public_key_hex`, and registers `new_device_key_id`.
-/// - Preserves and re-verifies `policy_sha256`, `audit_chain_tip_sha256`, and `audit_chain_seq`
-///   (`audit_entries_lost == 0`).
+///   `lost_device_id`, and `lost_public_key_hex`, registers `new_device_key_id`, and emits a
+///   signed `veil-dr-restored-trust-snapshot.v1` (`dr-restored-trust-snapshot.json`).
+/// - When `audit_ledger_path` is `Some(path)`, reads and verifies the hash-chained audit ledger
+///   entries & tip hash (`audit_verification_mode = "ledger_verified"`), computing real
+///   `audit_entries_lost`; when `None`, clearly reports `audit_verification_mode = "anchor_only"`.
 /// - Verifies envelopes signed by `lost_device_signing_key_for_rejection_probe` are 100% rejected
 ///   (both under `lost_key_id` and under key-ID spoofing as `new_device_key_id`), while envelopes
 ///   signed by `new_device_signing_key` are 100% accepted.
@@ -698,9 +1217,10 @@ pub fn execute_dr_drill(
     new_device_signing_key: &SigningKey,
     lost_device_signing_key_for_rejection_probe: &SigningKey,
     now_unix: u64,
+    audit_ledger_path: Option<&Path>,
 ) -> Result<DrDrillReportV1, String> {
     let drill_start = Instant::now();
-    validate_dr_id("target_host_id", target_host_id)?;
+    validate_target_host_id(target_host_id)?;
     validate_dr_id("new_device_key_id", new_device_key_id)?;
     if now_unix == 0 {
         return Err("now_unix must be > 0".to_owned());
@@ -727,6 +1247,12 @@ pub fn execute_dr_drill(
         );
     }
 
+    let new_device_id = format!("{target_host_id}-device");
+    validate_dr_id("new_device_id", &new_device_id)?;
+    if new_device_id == bundle.lost_device_id {
+        return Err("target replacement device_id collides with lost_device_id".to_owned());
+    }
+
     let probe_lost_vk = lost_device_signing_key_for_rejection_probe.verifying_key();
     if probe_lost_vk.as_bytes() != lost_vk.as_bytes() {
         return Err(
@@ -741,6 +1267,27 @@ pub fn execute_dr_drill(
         );
     }
 
+    let (audit_verification_mode, audit_entries_lost, ledger_tip_verified_ok) =
+        if let Some(ledger_path) = audit_ledger_path {
+            let entry_hashes = verify_dr_audit_ledger_entries(ledger_path, authority_public_key)?;
+            let actual_seq = entry_hashes.len() as u64;
+            let (lost, tip_ok) = if bundle.audit_chain_seq == 0 {
+                (0u64, bundle.audit_chain_tip_sha256 == GENESIS_PREV_HASH)
+            } else if actual_seq < bundle.audit_chain_seq {
+                (bundle.audit_chain_seq - actual_seq, false)
+            } else {
+                let hash_at_anchor = &entry_hashes[(bundle.audit_chain_seq - 1) as usize];
+                (0u64, hash_at_anchor == &bundle.audit_chain_tip_sha256)
+            };
+            (
+                AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED.to_owned(),
+                lost,
+                tip_ok,
+            )
+        } else {
+            (AUDIT_VERIFICATION_MODE_ANCHOR_ONLY.to_owned(), 0u64, true)
+        };
+
     ensure_safe_dr_dir(target_state_dir)?;
     let restored_epoch = bundle
         .trust_bundle_epoch
@@ -749,44 +1296,42 @@ pub fn execute_dr_drill(
     let not_after_unix = now_unix
         .checked_add(DEFAULT_REPLACEMENT_KEY_TTL_SECS)
         .ok_or_else(|| "not_after_unix overflow".to_owned())?;
-    let new_device_id = format!("{target_host_id}-device");
-    validate_dr_id("new_device_id", &new_device_id)?;
-    if new_device_id == bundle.lost_device_id {
-        return Err("target replacement device_id collides with lost_device_id".to_owned());
-    }
     let new_pk_hex = encode_hex_lower(new_vk.as_bytes());
 
-    // Write L6 Spotlight exclusion marker and restored L1 trust-bundle.json + policy/audit anchors.
+    // Write L6 Spotlight exclusion marker, signed `veil-dr-restored-trust-snapshot.v1`, and policy/audit anchors.
     write_dr_atomic_0600(&target_state_dir.join(".metadata_never_index"), b"")?;
 
-    let trust_bundle_json = serde_json::to_string_pretty(&json!({
-        "schema_version": "veil-trust-bundle.v1",
-        "bundle_epoch": restored_epoch,
-        "updated_at_unix": now_unix,
-        "authority_key_id": bundle.authority_key_id,
-        "active_keys": [
-            {
-                "key_id": new_device_key_id,
-                "device_id": new_device_id,
-                "public_key_hex": new_pk_hex,
-                "not_before_unix": now_unix,
-                "not_after_unix": not_after_unix
-            }
-        ],
-        "revocations": [
-            {
-                "key_id": bundle.lost_key_id,
-                "device_id": bundle.lost_device_id,
-                "public_key_hex": bundle.lost_public_key_hex,
-                "revoked_at_unix": now_unix,
-                "reason": "dr_lost_device_revocation"
-            }
-        ]
-    }))
-    .map_err(|e| format!("serialize trust-bundle.json: {e}"))?;
+    let mut trust_snapshot = DrRestoredTrustSnapshotV1 {
+        schema_version: DR_RESTORED_TRUST_SNAPSHOT_SCHEMA_V1.to_owned(),
+        source_bundle_id: bundle.bundle_id.clone(),
+        source_bundle_signature_hex: bundle.signature_hex.clone(),
+        authority_key_id: bundle.authority_key_id.clone(),
+        bundle_epoch: restored_epoch,
+        updated_at_unix: now_unix,
+        active_key_id: new_device_key_id.to_owned(),
+        active_device_id: new_device_id.clone(),
+        active_public_key_hex: new_pk_hex.clone(),
+        active_not_before_unix: now_unix,
+        active_not_after_unix: not_after_unix,
+        revoked_key_id: bundle.lost_key_id.clone(),
+        revoked_device_id: bundle.lost_device_id.clone(),
+        revoked_public_key_hex: bundle.lost_public_key_hex.clone(),
+        revoked_at_unix: now_unix,
+        revocation_reason: "dr_lost_device_revocation".to_owned(),
+        signer_key_id: new_device_key_id.to_owned(),
+        signer_public_key_hex: new_pk_hex,
+        signature_hex: String::new(),
+    };
+    let snap_canonical = canonical_restored_trust_snapshot_bytes(&trust_snapshot);
+    let snap_sig = new_device_signing_key.sign(&snap_canonical);
+    trust_snapshot.signature_hex = encode_hex_lower(&snap_sig.to_bytes());
+    verify_dr_restored_trust_snapshot(&trust_snapshot, Some(&new_vk))?;
+
+    let trust_snapshot_json = serde_json::to_string_pretty(&trust_snapshot.to_json_value())
+        .map_err(|e| format!("serialize dr-restored-trust-snapshot.json: {e}"))?;
     write_dr_atomic_0600(
-        &target_state_dir.join("trust-bundle.json"),
-        format!("{trust_bundle_json}\n").as_bytes(),
+        &target_state_dir.join("dr-restored-trust-snapshot.json"),
+        format!("{trust_snapshot_json}\n").as_bytes(),
     )?;
 
     let anchors_json = serde_json::to_string_pretty(&json!({
@@ -798,6 +1343,8 @@ pub fn execute_dr_drill(
         "policy_sha256": bundle.policy_sha256,
         "audit_chain_tip_sha256": bundle.audit_chain_tip_sha256,
         "audit_chain_seq": bundle.audit_chain_seq,
+        "audit_entries_lost": audit_entries_lost,
+        "audit_verification_mode": audit_verification_mode,
     }))
     .map_err(|e| format!("serialize dr-restored-anchors.json: {e}"))?;
     write_dr_atomic_0600(
@@ -805,19 +1352,22 @@ pub fn execute_dr_drill(
         format!("{anchors_json}\n").as_bytes(),
     )?;
 
-    // Reload restored files from disk to verify persisted integrity (not just in-memory structs).
-    let disk_trust: Value = serde_json::from_str(&read_regular_utf8_strict(
-        &target_state_dir.join("trust-bundle.json"),
+    // Reload restored files from disk and cryptographically verify persisted signature & anchors.
+    let disk_trust_val: Value = serde_json::from_str(&read_regular_utf8_strict(
+        &target_state_dir.join("dr-restored-trust-snapshot.json"),
         MAX_STATE_FILE_BYTES,
     )?)
-    .map_err(|e| format!("reload trust-bundle.json: {e}"))?;
+    .map_err(|e| format!("reload dr-restored-trust-snapshot.json: {e}"))?;
+    let reloaded_trust = DrRestoredTrustSnapshotV1::from_json_value(&disk_trust_val)?;
+    verify_dr_restored_trust_snapshot(&reloaded_trust, Some(&new_vk))?;
+
     let disk_anchors: Value = serde_json::from_str(&read_regular_utf8_strict(
         &target_state_dir.join("dr-restored-anchors.json"),
         MAX_STATE_FILE_BYTES,
     )?)
     .map_err(|e| format!("reload dr-restored-anchors.json: {e}"))?;
 
-    let audit_chain_intact = disk_anchors.get("policy_sha256").and_then(Value::as_str)
+    let anchors_persisted_ok = disk_anchors.get("policy_sha256").and_then(Value::as_str)
         == Some(bundle.policy_sha256.as_str())
         && disk_anchors
             .get("audit_chain_tip_sha256")
@@ -825,7 +1375,9 @@ pub fn execute_dr_drill(
             == Some(bundle.audit_chain_tip_sha256.as_str())
         && disk_anchors.get("audit_chain_seq").and_then(Value::as_u64)
             == Some(bundle.audit_chain_seq)
-        && disk_trust.get("bundle_epoch").and_then(Value::as_u64) == Some(restored_epoch);
+        && reloaded_trust.bundle_epoch == restored_epoch;
+    let audit_chain_intact =
+        anchors_persisted_ok && ledger_tip_verified_ok && audit_entries_lost == 0;
 
     let mut active_keys = BTreeMap::new();
     active_keys.insert(
@@ -900,7 +1452,10 @@ pub fn execute_dr_drill(
     let new_seed_hex = encode_hex_lower(&new_device_signing_key.to_bytes());
     let lost_seed_hex = encode_hex_lower(&lost_device_signing_key_for_rejection_probe.to_bytes());
     let mut secret_leaked_bytes = 0usize;
-    for fname in ["trust-bundle.json", "dr-restored-anchors.json"] {
+    for fname in [
+        "dr-restored-trust-snapshot.json",
+        "dr-restored-anchors.json",
+    ] {
         let content =
             read_regular_utf8_strict(&target_state_dir.join(fname), MAX_STATE_FILE_BYTES)?;
         if contains_secret_like_token(&content)
@@ -914,8 +1469,11 @@ pub fn execute_dr_drill(
 
     let rpo_secs = now_unix.saturating_sub(bundle.created_at_unix);
     let rto_ms = u64::try_from(drill_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let restored_ok =
-        audit_chain_intact && lost_key_rejected && new_key_accepted && secret_leaked_bytes == 0;
+    let restored_ok = audit_chain_intact
+        && audit_entries_lost == 0
+        && lost_key_rejected
+        && new_key_accepted
+        && secret_leaked_bytes == 0;
 
     let report = DrDrillReportV1 {
         schema_version: DR_DRILL_REPORT_SCHEMA_V1.to_owned(),
@@ -930,7 +1488,8 @@ pub fn execute_dr_drill(
         policy_sha256: bundle.policy_sha256,
         audit_chain_tip_sha256: bundle.audit_chain_tip_sha256,
         audit_chain_seq: bundle.audit_chain_seq,
-        audit_entries_lost: 0,
+        audit_entries_lost,
+        audit_verification_mode,
         restored_ok,
         lost_key_rejected,
         new_key_accepted,
@@ -953,7 +1512,9 @@ pub fn execute_dr_drill(
     )?;
 
     if !restored_ok {
-        return Err("DR drill failed post-restoration security invariants".to_owned());
+        return Err(format!(
+            "DR drill failed post-restoration security invariants (audit_chain_intact={audit_chain_intact}, audit_entries_lost={audit_entries_lost})"
+        ));
     }
     Ok(report)
 }
@@ -1030,6 +1591,7 @@ mod tests {
                 &new_sk,
                 &lost_sk,
                 now + 15,
+                None,
             )
             .is_err()
         );
@@ -1046,6 +1608,7 @@ mod tests {
                 &new_sk,
                 &lost_sk,
                 now + 15,
+                None,
             )
             .is_err()
         );
@@ -1059,6 +1622,7 @@ mod tests {
                 &lost_sk,
                 &lost_sk,
                 now + 15,
+                None,
             )
             .is_err()
         );
@@ -1075,6 +1639,7 @@ mod tests {
             &new_sk,
             &lost_sk,
             now + 15,
+            None,
         )
         .unwrap();
         assert!(report.restored_ok);
@@ -1082,6 +1647,10 @@ mod tests {
         assert!(report.new_key_accepted);
         assert!(report.audit_chain_intact);
         assert_eq!(report.audit_entries_lost, 0);
+        assert_eq!(
+            report.audit_verification_mode,
+            AUDIT_VERIFICATION_MODE_ANCHOR_ONLY
+        );
         assert_eq!(report.secret_leaked_bytes, 0);
         assert_eq!(report.restored_trust_epoch, 8);
         assert_eq!(report.rpo_secs, 15);
@@ -1089,6 +1658,201 @@ mod tests {
 
         let parsed_rep = DrDrillReportV1::from_json_value(&report.to_json_value()).unwrap();
         assert_eq!(parsed_rep, report);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_11_rejects_zero_epoch_bounds_58_char_host_id_signs_restored_trust_snapshot_and_verifies_real_ledger()
+     {
+        use super::super::breakglass_ops::{
+            BreakGlassOpenRequest, BreakGlassRevokeRequest, open_breakglass, revoke_breakglass,
+        };
+
+        let base = std::env::temp_dir().join(format!("veil-dr-r1-11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let now = 1_800_000_000u64;
+        let auth_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let auth_vk = auth_sk.verifying_key();
+        let lost_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let lost_pk_hex = encode_hex_lower(lost_sk.verifying_key().as_bytes());
+        let new_sk = SigningKey::from_bytes(&[53u8; 32]);
+        let new_vk = new_sk.verifying_key();
+
+        // 1. Build a real 2-entry hash-chained audit ledger (`open` + `revoke`) signed by `auth_sk`.
+        let full_ledger = base.join("audit-full.jsonl");
+        let (_, e1) = open_breakglass(
+            &full_ledger,
+            BreakGlassOpenRequest {
+                grant_id: "bg-dr-1".into(),
+                layer: "L4".into(),
+                scope: "proxy.failover".into(),
+                reason: "pre-incident maintenance window".into(),
+                ttl_secs: 300,
+                now_unix: now - 120,
+                key_id: "hub-root-1".into(),
+            },
+            &auth_sk,
+        )
+        .unwrap();
+        let e2 = revoke_breakglass(
+            &full_ledger,
+            BreakGlassRevokeRequest {
+                grant_id: "bg-dr-1".into(),
+                reason: "maintenance completed cleanly".into(),
+                now_unix: now - 60,
+                key_id: "hub-root-1".into(),
+            },
+            &auth_sk,
+        )
+        .unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+
+        // 2. Reject `trust_bundle_epoch == 0` fail-closed.
+        let epoch0_out = base.join("bundle-epoch0.json");
+        let base_req = DrBundleCreateRequest {
+            bundle_id: "dr-r1-11-01".to_owned(),
+            created_at_unix: now,
+            source_host_id: "mac-mini-hub".to_owned(),
+            policy_sha256: "a".repeat(64),
+            audit_chain_tip_sha256: e2.entry_hash.clone(),
+            audit_chain_seq: 2,
+            trust_bundle_epoch: 0,
+            lost_device_id: "lost-mb-1".to_owned(),
+            lost_key_id: "lost-k1".to_owned(),
+            lost_public_key_hex: lost_pk_hex,
+            authority_key_id: "hub-root-1".to_owned(),
+        };
+        assert!(
+            create_dr_bundle(base_req.clone(), &auth_sk, &epoch0_out).is_err(),
+            "trust_bundle_epoch == 0 must be rejected"
+        );
+        assert!(!epoch0_out.exists());
+
+        let mut valid_req = base_req;
+        valid_req.trust_bundle_epoch = 1;
+        let bundle_path = base.join("bundle-valid.json");
+        create_dr_bundle(valid_req, &auth_sk, &bundle_path).unwrap();
+
+        // 3. 58-char `target_host_id` rejected BEFORE touching `target_state_dir`, while 57-char succeeds.
+        let host_58 = "h".repeat(58);
+        let dir_58 = base.join("dir-58-should-not-exist");
+        assert!(
+            execute_dr_drill(
+                &bundle_path,
+                &auth_vk,
+                &host_58,
+                &dir_58,
+                "standby-k2",
+                &new_sk,
+                &lost_sk,
+                now + 10,
+                Some(&full_ledger),
+            )
+            .is_err(),
+            "58-char target_host_id must fail closed"
+        );
+        assert!(
+            !dir_58.exists(),
+            "rejected 58-char target_host_id must not create target_state_dir"
+        );
+
+        // 4. Real ledger verification (`ledger_verified`) + 57-char `target_host_id` + signed restored trust snapshot!
+        let host_57 = "h".repeat(57);
+        let dir_57 = base.join("restored-57");
+        let rep_ok = execute_dr_drill(
+            &bundle_path,
+            &auth_vk,
+            &host_57,
+            &dir_57,
+            "standby-k2",
+            &new_sk,
+            &lost_sk,
+            now + 10,
+            Some(&full_ledger),
+        )
+        .expect("57-char target_host_id + real ledger verification must succeed");
+        assert_eq!(
+            rep_ok.audit_verification_mode,
+            AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED
+        );
+        assert_eq!(rep_ok.audit_entries_lost, 0);
+        assert!(rep_ok.audit_chain_intact && rep_ok.restored_ok);
+
+        // Unsigned `trust-bundle.json` must NOT exist; signed `dr-restored-trust-snapshot.json` MUST exist and verify!
+        assert!(!dir_57.join("trust-bundle.json").exists());
+        let snap_raw = fs::read_to_string(dir_57.join("dr-restored-trust-snapshot.json")).unwrap();
+        let snap_val: Value = serde_json::from_str(&snap_raw).unwrap();
+        assert_eq!(
+            snap_val["schema_version"],
+            json!(DR_RESTORED_TRUST_SNAPSHOT_SCHEMA_V1)
+        );
+        let parsed_snap = DrRestoredTrustSnapshotV1::from_json_value(&snap_val).unwrap();
+        assert_eq!(parsed_snap.active_device_id.len(), 64);
+        assert!(verify_dr_restored_trust_snapshot(&parsed_snap, Some(&new_vk)).is_ok());
+
+        // 1-byte tamper in `dr-restored-trust-snapshot.json` must fail signature verification!
+        let mut tampered_snap = parsed_snap;
+        tampered_snap.bundle_epoch += 1;
+        assert!(verify_dr_restored_trust_snapshot(&tampered_snap, Some(&new_vk)).is_err());
+
+        // 5. Truncated audit ledger (only 1 entry instead of expected seq=2) computes `audit_entries_lost == 1` and fails closed!
+        let full_raw = fs::read_to_string(&full_ledger).unwrap();
+        let first_line = full_raw.lines().next().unwrap();
+        let trunc_ledger = base.join("audit-truncated.jsonl");
+        write_dr_atomic_0600(&trunc_ledger, format!("{first_line}\n").as_bytes()).unwrap();
+
+        let dir_trunc = base.join("restored-trunc");
+        let trunc_res = execute_dr_drill(
+            &bundle_path,
+            &auth_vk,
+            "linux-dr-standby",
+            &dir_trunc,
+            "standby-k2",
+            &new_sk,
+            &lost_sk,
+            now + 10,
+            Some(&trunc_ledger),
+        );
+        assert!(
+            trunc_res.is_err(),
+            "truncated ledger missing entries must fail closed"
+        );
+        let persisted_trunc_rep: Value = serde_json::from_str(
+            &fs::read_to_string(dir_trunc.join("dr-drill-report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted_trunc_rep["audit_verification_mode"],
+            json!(AUDIT_VERIFICATION_MODE_LEDGER_VERIFIED)
+        );
+        assert_eq!(persisted_trunc_rep["audit_entries_lost"], json!(1));
+        assert_eq!(persisted_trunc_rep["audit_chain_intact"], json!(false));
+        assert_eq!(persisted_trunc_rep["restored_ok"], json!(false));
+
+        // 6. Tampered audit ledger fails closed immediately before writing target state.
+        let tampered_ledger = base.join("audit-tampered.jsonl");
+        let tampered_ledger_raw =
+            full_raw.replacen("maintenance completed cleanly", "maintenance tampered!", 1);
+        write_dr_atomic_0600(&tampered_ledger, tampered_ledger_raw.as_bytes()).unwrap();
+        let dir_bad_ledger = base.join("restored-bad-ledger");
+        assert!(
+            execute_dr_drill(
+                &bundle_path,
+                &auth_vk,
+                "linux-dr-standby",
+                &dir_bad_ledger,
+                "standby-k2",
+                &new_sk,
+                &lost_sk,
+                now + 10,
+                Some(&tampered_ledger),
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -161,7 +161,8 @@ USAGE:
   veil-arena-resilience dr execute-drill --bundle PATH --authority-public-hex-file PATH
                                          --target-host-id HOST --target-state-dir DIR
                                          --new-key-id KEY --new-secret-hex-file PATH
-                                         --lost-secret-hex-file PATH [--out PATH] [--now-unix TS] [--json]
+                                         --lost-secret-hex-file PATH [--audit-ledger PATH]
+                                         [--out PATH] [--now-unix TS] [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -3989,6 +3990,7 @@ fn cmd_dr(args: &[String]) -> i32 {
             let mut new_key_id: Option<String> = None;
             let mut new_secret_file: Option<PathBuf> = None;
             let mut lost_secret_file: Option<PathBuf> = None;
+            let mut audit_ledger_file: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
             let mut now_unix: Option<u64> = None;
             let mut json_out = false;
@@ -4007,6 +4009,7 @@ fn cmd_dr(args: &[String]) -> i32 {
                     | "--new-key-id"
                     | "--new-secret-hex-file"
                     | "--lost-secret-hex-file"
+                    | "--audit-ledger"
                     | "--out"
                     | "--now-unix") => {
                         let Some(val) = args.get(i + 1) else {
@@ -4023,6 +4026,7 @@ fn cmd_dr(args: &[String]) -> i32 {
                             "--new-key-id" => new_key_id = Some(val.clone()),
                             "--new-secret-hex-file" => new_secret_file = Some(PathBuf::from(val)),
                             "--lost-secret-hex-file" => lost_secret_file = Some(PathBuf::from(val)),
+                            "--audit-ledger" => audit_ledger_file = Some(PathBuf::from(val)),
                             "--out" => out = Some(PathBuf::from(val)),
                             "--now-unix" => match val.parse::<u64>() {
                                 Ok(n) => now_unix = Some(n),
@@ -4095,6 +4099,7 @@ fn cmd_dr(args: &[String]) -> i32 {
                 &new_sk,
                 &lost_sk,
                 now_unix.unwrap_or_else(default_now),
+                audit_ledger_file.as_deref(),
             ) {
                 Ok(report) => {
                     let serialized = serde_json::to_string_pretty(&report.to_json_value()).unwrap();
@@ -4109,9 +4114,10 @@ fn cmd_dr(args: &[String]) -> i32 {
                         println!("{serialized}");
                     } else {
                         println!(
-                            "DR_DRILL_PASS target={} epoch={} lost_rejected={} new_accepted={} rpo_secs={} rto_ms={}",
+                            "DR_DRILL_PASS target={} epoch={} mode={} lost_rejected={} new_accepted={} rpo_secs={} rto_ms={}",
                             report.target_host_id,
                             report.restored_trust_epoch,
+                            report.audit_verification_mode,
                             report.lost_key_rejected,
                             report.new_key_accepted,
                             report.rpo_secs,
@@ -4506,8 +4512,106 @@ mod cli_lv66_ab_deploy_and_dr_tests {
         assert_eq!(rep_val["lost_key_rejected"], json!(true));
         assert_eq!(rep_val["new_key_accepted"], json!(true));
         assert_eq!(rep_val["audit_chain_intact"], json!(true));
+        assert_eq!(rep_val["audit_verification_mode"], json!("anchor_only"));
         assert_eq!(rep_val["secret_leaked_bytes"], json!(0));
         assert_eq!(rep_val["rpo_secs"], json!(20));
+
+        // Verify `--audit-ledger` CLI mode with a real hash-chained WORM ledger (`veil-arena-ledger-v1`).
+        let worm_ledger = base.join("worm-ledger.jsonl");
+        let auth_signer = SignerBackend::from_seed_file(&auth_sk_file).unwrap();
+        let l_e1 = append_ledger_entry(
+            &worm_ledger,
+            "hub-auth-1",
+            &auth_signer,
+            "run-dr-1",
+            "linux-stack-oversight",
+            "s0_baseline:none",
+            "pass",
+            &"c".repeat(64),
+            &"d".repeat(64),
+        )
+        .unwrap();
+        let l_e2 = append_ledger_entry(
+            &worm_ledger,
+            "hub-auth-1",
+            &auth_signer,
+            "run-dr-2",
+            "linux-stack-oversight",
+            "s0_baseline:none",
+            "pass",
+            &"e".repeat(64),
+            &"f".repeat(64),
+        )
+        .unwrap();
+        let bundle_ledger_out = base.join("dr-bundle-ledger.json");
+        assert_eq!(
+            cmd_dr(&[
+                "create-bundle".into(),
+                "--bundle-id".into(),
+                "dr-cli-02".into(),
+                "--source-host-id".into(),
+                "mac-mini-hub".into(),
+                "--policy-sha256".into(),
+                "a".repeat(64),
+                "--audit-tip-sha256".into(),
+                l_e2.entry_sha256,
+                "--audit-seq".into(),
+                "2".into(),
+                "--trust-epoch".into(),
+                "5".into(),
+                "--lost-device-id".into(),
+                "lost-laptop-1".into(),
+                "--lost-key-id".into(),
+                "lost-k4".into(),
+                "--lost-public-hex-file".into(),
+                lost_pk_file.display().to_string(),
+                "--authority-key-id".into(),
+                "hub-auth-1".into(),
+                "--authority-secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--out".into(),
+                bundle_ledger_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ]),
+            0
+        );
+        let restored_ledger_dir = base.join("dr-restored-ledger");
+        let drill_ledger_rep_out = base.join("dr-report-ledger.json");
+        assert_eq!(
+            cmd_dr(&[
+                "execute-drill".into(),
+                "--bundle".into(),
+                bundle_ledger_out.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--target-host-id".into(),
+                "linux-standby-2".into(),
+                "--target-state-dir".into(),
+                restored_ledger_dir.display().to_string(),
+                "--new-key-id".into(),
+                "standby-k6".into(),
+                "--new-secret-hex-file".into(),
+                new_sk_file.display().to_string(),
+                "--lost-secret-hex-file".into(),
+                lost_sk_file.display().to_string(),
+                "--audit-ledger".into(),
+                worm_ledger.display().to_string(),
+                "--out".into(),
+                drill_ledger_rep_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000025".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let rep_ledger_val = read_json(&drill_ledger_rep_out).unwrap();
+        assert_eq!(
+            rep_ledger_val["audit_verification_mode"],
+            json!("ledger_verified")
+        );
+        assert_eq!(rep_ledger_val["audit_entries_lost"], json!(0));
+        let _ = l_e1;
 
         let _ = fs::remove_dir_all(&base);
     }

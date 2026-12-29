@@ -23,6 +23,27 @@ pub const BRIDGE_DOMAIN_V1_1: &[u8] = b"VEIL_HOME_BRIDGE_V1_1\0";
 pub const EXPECTED_LAYERS: [&str; 7] = ["L1", "L2", "L3", "L4", "L5", "L6", "L7"];
 pub const MAX_RECOVERY_GUIDE_ITEMS: usize = 16;
 
+pub const MAX_SLA_LATENCY_MS: f64 = 600_000.0;
+pub const MAX_SLA_LATENCY_MS_X1000: u64 = 600_000_000;
+pub const MAX_SLA_FP_RATE_PCT: f64 = 100.0;
+pub const MAX_SLA_FP_RATE_PPM: u64 = 1_000_000;
+pub const MAX_SLA_RSS_SLOPE_ABS_KIB_PER_HOUR: f64 = 1.0e9;
+pub const MAX_SLA_RSS_SLOPE_ABS_X100: i64 = 100_000_000_000;
+pub const MAX_SLA_DISK_USAGE_PCT: f64 = 100.0;
+pub const MAX_SLA_DISK_USAGE_PCT_X100: u64 = 10_000;
+
+pub const ALLOWED_RECOVERY_VEIL_CLIS: &[&str] = &[
+    "veil-status",
+    "veil-arena-resilience",
+    "veil-presign",
+    "veil-proxy",
+    "veil-blackhole",
+    "veil-warden",
+    "veil-db-guard",
+    "veil-tell",
+    "veil-amnesia",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeBridgeLayerItem {
     pub layer: String,
@@ -269,29 +290,61 @@ impl BridgeSlaSummary {
             .ok_or_else(|| "missing or non-i64 sla.rss_slope_kib_per_hour_x100".to_owned())?;
         let disk_pct = get_u64("disk_usage_pct_x100")?;
 
-        let verify_opt_u64_float = |fk: &str, scale: f64, expected: u64| -> Result<(), String> {
-            if let Some(fv) = obj.get(fk) {
-                let f = fv
-                    .as_f64()
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .ok_or_else(|| format!("invalid float sla.{fk}"))?;
-                let scaled = (f * scale).round() as u64;
-                if scaled != expected {
-                    return Err(format!(
-                        "sla.{fk} ({f}) mismatches canonical fixed-point value ({expected})"
-                    ));
+        if p50 > MAX_SLA_LATENCY_MS_X1000 || p99 > MAX_SLA_LATENCY_MS_X1000 {
+            return Err(format!(
+                "sla latency exceeds {MAX_SLA_LATENCY_MS_X1000} us (600,000 ms) domain bound"
+            ));
+        }
+        if p99 < p50 {
+            return Err("sla.p99_latency_ms_x1000 < sla.p50_latency_ms_x1000".to_owned());
+        }
+        if fp_rate_ppm > MAX_SLA_FP_RATE_PPM {
+            return Err(format!(
+                "sla.fp_rate_ppm ({fp_rate_ppm}) exceeds {MAX_SLA_FP_RATE_PPM}"
+            ));
+        }
+        if !(-MAX_SLA_RSS_SLOPE_ABS_X100..=MAX_SLA_RSS_SLOPE_ABS_X100).contains(&rss_slope) {
+            return Err(
+                "sla.rss_slope_kib_per_hour_x100 out of -1e9..=1e9 KiB/h domain".to_owned(),
+            );
+        }
+        if disk_pct > MAX_SLA_DISK_USAGE_PCT_X100 {
+            return Err(format!(
+                "sla.disk_usage_pct_x100 ({disk_pct}) exceeds {MAX_SLA_DISK_USAGE_PCT_X100}"
+            ));
+        }
+
+        let verify_opt_u64_float =
+            |fk: &str, max_f: f64, scale: f64, expected: u64| -> Result<(), String> {
+                if let Some(fv) = obj.get(fk) {
+                    let f = fv
+                        .as_f64()
+                        .filter(|n| n.is_finite() && (0.0..=max_f).contains(n))
+                        .ok_or_else(|| format!("invalid or out-of-bounds float sla.{fk}"))?;
+                    let scaled = (f * scale).round() as u64;
+                    if scaled != expected {
+                        return Err(format!(
+                            "sla.{fk} ({f}) mismatches canonical fixed-point value ({expected})"
+                        ));
+                    }
                 }
-            }
-            Ok(())
-        };
-        verify_opt_u64_float("p50_latency_ms", 1000.0, p50)?;
-        verify_opt_u64_float("p99_latency_ms", 1000.0, p99)?;
-        verify_opt_u64_float("disk_usage_pct", 100.0, disk_pct)?;
+                Ok(())
+            };
+        verify_opt_u64_float("p50_latency_ms", MAX_SLA_LATENCY_MS, 1000.0, p50)?;
+        verify_opt_u64_float("p99_latency_ms", MAX_SLA_LATENCY_MS, 1000.0, p99)?;
+        verify_opt_u64_float("disk_usage_pct", MAX_SLA_DISK_USAGE_PCT, 100.0, disk_pct)?;
         if let Some(fv) = obj.get("rss_slope_kib_per_hour") {
             let f = fv
                 .as_f64()
-                .filter(|n| n.is_finite())
-                .ok_or_else(|| "invalid float sla.rss_slope_kib_per_hour".to_owned())?;
+                .filter(|n| {
+                    n.is_finite()
+                        && (-MAX_SLA_RSS_SLOPE_ABS_KIB_PER_HOUR
+                            ..=MAX_SLA_RSS_SLOPE_ABS_KIB_PER_HOUR)
+                            .contains(n)
+                })
+                .ok_or_else(|| {
+                    "invalid or out-of-bounds float sla.rss_slope_kib_per_hour".to_owned()
+                })?;
             let scaled = (f * 100.0).round() as i64;
             if scaled != rss_slope {
                 return Err(format!(
@@ -310,7 +363,8 @@ impl BridgeSlaSummary {
     }
 
     /// Flexible parser for `--sla-json` CLI input: accepts either canonical fixed-point integers
-    /// (`*_x1000`, `*_x100`) or float metrics (`p50_latency_ms`, `p99_latency_ms`, etc.).
+    /// (`*_x1000`, `*_x100`) or bounded finite float metrics (`p50_latency_ms`, `p99_latency_ms`,
+    /// `fp_rate_pct`, `rss_slope_kib_per_hour`, `disk_usage_pct`).
     pub fn from_input_json_value(v: &Value) -> Result<Self, String> {
         if let Ok(exact) = Self::from_json_value(v) {
             return Ok(exact);
@@ -324,6 +378,7 @@ impl BridgeSlaSummary {
                 "p50_latency_ms_x1000"
                     | "p99_latency_ms_x1000"
                     | "fp_rate_ppm"
+                    | "fp_rate_pct"
                     | "rss_slope_kib_per_hour_x100"
                     | "disk_usage_pct_x100"
                     | "p50_latency_ms"
@@ -334,48 +389,169 @@ impl BridgeSlaSummary {
                 return Err(format!("unexpected SLA input field `{k}`"));
             }
         }
-        let read_scaled_u64 = |int_k: &str, float_k: &str, scale: f64| -> Result<u64, String> {
-            if let Some(iv) = obj.get(int_k) {
-                return iv.as_u64().ok_or_else(|| format!("invalid u64 `{int_k}`"));
+        let read_scaled_u64 = |int_k: &str,
+                               float_k: &str,
+                               max_int: u64,
+                               max_float: f64,
+                               scale: f64|
+         -> Result<u64, String> {
+            let from_int = match obj.get(int_k) {
+                Some(iv) => {
+                    let n = iv
+                        .as_u64()
+                        .ok_or_else(|| format!("invalid u64 `{int_k}`"))?;
+                    if n > max_int {
+                        return Err(format!("`{int_k}` ({n}) exceeds domain max {max_int}"));
+                    }
+                    Some(n)
+                }
+                None => None,
+            };
+            let from_float = match obj.get(float_k) {
+                Some(fv) => {
+                    let f = fv
+                        .as_f64()
+                        .filter(|n| n.is_finite() && (0.0..=max_float).contains(n))
+                        .ok_or_else(|| {
+                            format!("`{float_k}` must be a finite float within 0.0..={max_float}")
+                        })?;
+                    Some((f * scale).round() as u64)
+                }
+                None => None,
+            };
+            match (from_int, from_float) {
+                (Some(i), Some(fl)) if i != fl => {
+                    Err(format!("`{int_k}` ({i}) mismatches `{float_k}` ({fl})"))
+                }
+                (Some(i), _) => Ok(i),
+                (None, Some(fl)) => Ok(fl),
+                (None, None) => Err(format!("missing `{int_k}` or `{float_k}`")),
             }
-            let f = obj
-                .get(float_k)
-                .and_then(Value::as_f64)
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .ok_or_else(|| format!("missing `{int_k}` or `{float_k}`"))?;
-            Ok((f * scale).round() as u64)
         };
-        let rss_slope = if let Some(iv) = obj.get("rss_slope_kib_per_hour_x100") {
-            iv.as_i64()
-                .ok_or_else(|| "invalid i64 `rss_slope_kib_per_hour_x100`".to_owned())?
-        } else {
-            let f = obj
-                .get("rss_slope_kib_per_hour")
-                .and_then(Value::as_f64)
-                .filter(|n| n.is_finite())
-                .ok_or_else(|| {
-                    "missing `rss_slope_kib_per_hour_x100` or `rss_slope_kib_per_hour`".to_owned()
-                })?;
-            (f * 100.0).round() as i64
+
+        let p50 = read_scaled_u64(
+            "p50_latency_ms_x1000",
+            "p50_latency_ms",
+            MAX_SLA_LATENCY_MS_X1000,
+            MAX_SLA_LATENCY_MS,
+            1000.0,
+        )?;
+        let p99 = read_scaled_u64(
+            "p99_latency_ms_x1000",
+            "p99_latency_ms",
+            MAX_SLA_LATENCY_MS_X1000,
+            MAX_SLA_LATENCY_MS,
+            1000.0,
+        )?;
+        if p99 < p50 {
+            return Err("SLA input `p99_latency_ms` must be >= `p50_latency_ms`".to_owned());
+        }
+
+        let fp_from_ppm = match obj.get("fp_rate_ppm") {
+            Some(pv) => {
+                if let Some(n) = pv.as_u64() {
+                    if n > MAX_SLA_FP_RATE_PPM {
+                        return Err(format!("`fp_rate_ppm` ({n}) exceeds {MAX_SLA_FP_RATE_PPM}"));
+                    }
+                    Some(n)
+                } else {
+                    let f = pv
+                        .as_f64()
+                        .filter(|n| {
+                            n.is_finite() && (0.0..=(MAX_SLA_FP_RATE_PPM as f64)).contains(n)
+                        })
+                        .ok_or_else(|| "`fp_rate_ppm` must be within 0..=1_000_000".to_owned())?;
+                    Some(f.round() as u64)
+                }
+            }
+            None => None,
         };
-        let fp_rate_ppm = obj
-            .get("fp_rate_ppm")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "missing or non-u64 `fp_rate_ppm`".to_owned())?;
+        let fp_from_pct = match obj.get("fp_rate_pct") {
+            Some(fv) => {
+                let f = fv
+                    .as_f64()
+                    .filter(|n| n.is_finite() && (0.0..=MAX_SLA_FP_RATE_PCT).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "`fp_rate_pct` must be a finite float within 0.0..={MAX_SLA_FP_RATE_PCT}"
+                        )
+                    })?;
+                Some((f * 10_000.0).round() as u64)
+            }
+            None => None,
+        };
+        let fp_rate_ppm = match (fp_from_ppm, fp_from_pct) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(format!(
+                    "`fp_rate_ppm` ({a}) mismatches `fp_rate_pct` ({b} ppm)"
+                ));
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Err("missing `fp_rate_ppm` or `fp_rate_pct`".to_owned()),
+        };
+
+        let rss_from_int = match obj.get("rss_slope_kib_per_hour_x100") {
+            Some(iv) => {
+                let n = iv
+                    .as_i64()
+                    .ok_or_else(|| "invalid i64 `rss_slope_kib_per_hour_x100`".to_owned())?;
+                if !(-MAX_SLA_RSS_SLOPE_ABS_X100..=MAX_SLA_RSS_SLOPE_ABS_X100).contains(&n) {
+                    return Err(
+                        "`rss_slope_kib_per_hour_x100` out of -1e9..=1e9 KiB/h domain".to_owned(),
+                    );
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        let rss_from_float = match obj.get("rss_slope_kib_per_hour") {
+            Some(fv) => {
+                let f = fv
+                    .as_f64()
+                    .filter(|n| {
+                        n.is_finite()
+                            && (-MAX_SLA_RSS_SLOPE_ABS_KIB_PER_HOUR
+                                ..=MAX_SLA_RSS_SLOPE_ABS_KIB_PER_HOUR)
+                                .contains(n)
+                    })
+                    .ok_or_else(|| {
+                        "`rss_slope_kib_per_hour` must be a finite float within -1e9..=1e9"
+                            .to_owned()
+                    })?;
+                Some((f * 100.0).round() as i64)
+            }
+            None => None,
+        };
+        let rss_slope = match (rss_from_int, rss_from_float) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(format!(
+                    "`rss_slope_kib_per_hour_x100` ({a}) mismatches `rss_slope_kib_per_hour` ({b})"
+                ));
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                return Err(
+                    "missing `rss_slope_kib_per_hour_x100` or `rss_slope_kib_per_hour`".to_owned(),
+                );
+            }
+        };
+
+        let disk = read_scaled_u64(
+            "disk_usage_pct_x100",
+            "disk_usage_pct",
+            MAX_SLA_DISK_USAGE_PCT_X100,
+            MAX_SLA_DISK_USAGE_PCT,
+            100.0,
+        )?;
+
         Ok(Self {
-            p50_latency_ms_x1000: read_scaled_u64(
-                "p50_latency_ms_x1000",
-                "p50_latency_ms",
-                1000.0,
-            )?,
-            p99_latency_ms_x1000: read_scaled_u64(
-                "p99_latency_ms_x1000",
-                "p99_latency_ms",
-                1000.0,
-            )?,
+            p50_latency_ms_x1000: p50,
+            p99_latency_ms_x1000: p99,
             fp_rate_ppm,
             rss_slope_kib_per_hour_x100: rss_slope,
-            disk_usage_pct_x100: read_scaled_u64("disk_usage_pct_x100", "disk_usage_pct", 100.0)?,
+            disk_usage_pct_x100: disk,
         })
     }
 }
@@ -515,11 +691,17 @@ fn validate_recovery_one_action_cmd(cmd: &str) -> Result<(), String> {
                 | b'?'
                 | b'~'
                 | b'/'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b'#'
+                | b'!'
         )
     }) || cmd.contains("..")
     {
         return Err(
-            "recovery_guide.one_action_cmd forbids shell chaining/injection metacharacters and filesystem paths"
+            "recovery_guide.one_action_cmd forbids shell chaining, brace/glob/comment metacharacters, and filesystem paths"
                 .to_owned(),
         );
     }
@@ -530,15 +712,10 @@ fn validate_recovery_one_action_cmd(cmd: &str) -> Result<(), String> {
         );
     }
     let first_tok = cmd.split_whitespace().next().unwrap_or("");
-    if !first_tok.starts_with("veil-")
-        || !first_tok
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(
-            "recovery_guide.one_action_cmd must invoke an allowlisted `veil-*` CLI binary"
-                .to_owned(),
-        );
+    if !ALLOWED_RECOVERY_VEIL_CLIS.contains(&first_tok) {
+        return Err(format!(
+            "recovery_guide.one_action_cmd first token `{first_tok}` is not in explicit Veil CLI allowlist"
+        ));
     }
     Ok(())
 }
@@ -1126,15 +1303,30 @@ pub fn validate_home_bridge_snapshot(
             ));
         }
         if let Some(sla) = &snapshot.sla {
+            if sla.p50_latency_ms_x1000 > MAX_SLA_LATENCY_MS_X1000
+                || sla.p99_latency_ms_x1000 > MAX_SLA_LATENCY_MS_X1000
+            {
+                return Err(
+                    "invalid sla summary: latency exceeds 600,000 ms domain bound".to_owned(),
+                );
+            }
             if sla.p99_latency_ms_x1000 < sla.p50_latency_ms_x1000 {
                 return Err(
                     "invalid sla summary: p99_latency_ms_x1000 < p50_latency_ms_x1000".to_owned(),
                 );
             }
-            if sla.fp_rate_ppm > 1_000_000 {
+            if sla.fp_rate_ppm > MAX_SLA_FP_RATE_PPM {
                 return Err("invalid sla summary: fp_rate_ppm > 1_000_000".to_owned());
             }
-            if sla.disk_usage_pct_x100 > 10_000 {
+            if !(-MAX_SLA_RSS_SLOPE_ABS_X100..=MAX_SLA_RSS_SLOPE_ABS_X100)
+                .contains(&sla.rss_slope_kib_per_hour_x100)
+            {
+                return Err(
+                    "invalid sla summary: rss_slope_kib_per_hour_x100 out of -1e9..=1e9 KiB/h domain"
+                        .to_owned(),
+                );
+            }
+            if sla.disk_usage_pct_x100 > MAX_SLA_DISK_USAGE_PCT_X100 {
                 return Err(
                     "invalid sla summary: disk_usage_pct_x100 > 10_000 (100.00%)".to_owned(),
                 );
@@ -1755,5 +1947,69 @@ mod tests {
             export_home_bridge_snapshot(&sample_summary(now), sample_opts(), Some(&sk)).unwrap();
         assert!(canonical_bridge_bytes(&v1_snap).starts_with(BRIDGE_DOMAIN_V1));
         assert!(canonical_bridge_bytes(&snap).starts_with(BRIDGE_DOMAIN_V1_1));
+    }
+
+    #[test]
+    fn r1_14_sla_domain_bounds_and_recovery_cmd_allowlist_and_metachar_rejection() {
+        // 1. Valid domain-bounded SLA inputs (including fp_rate_pct) parse accurately.
+        let ok_sla = BridgeSlaSummary::from_input_json_value(&json!({
+            "p50_latency_ms": 0.5,
+            "p99_latency_ms": 2.25,
+            "fp_rate_pct": 0.05,
+            "rss_slope_kib_per_hour": -12.5,
+            "disk_usage_pct": 42.15
+        }))
+        .expect("valid SLA input");
+        assert_eq!(ok_sla.p50_latency_ms_x1000, 500);
+        assert_eq!(ok_sla.p99_latency_ms_x1000, 2250);
+        assert_eq!(ok_sla.fp_rate_ppm, 500);
+        assert_eq!(ok_sla.rss_slope_kib_per_hour_x100, -1250);
+        assert_eq!(ok_sla.disk_usage_pct_x100, 4215);
+
+        // 2. Out-of-domain floats/integers rejected before saturating cast.
+        for bad_sla in [
+            json!({"p50_latency_ms": -0.1, "p99_latency_ms": 1.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 600_000.1, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 10.0, "p99_latency_ms": 5.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_pct": 100.01, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_pct": -0.01, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 1_000_001, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 1.5e9, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": -1.5e9, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 1.0e300, "disk_usage_pct": 10.0}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": 100.01}),
+            json!({"p50_latency_ms": 1.0, "p99_latency_ms": 2.0, "fp_rate_ppm": 0, "rss_slope_kib_per_hour": 0.0, "disk_usage_pct": -1.0}),
+        ] {
+            assert!(
+                BridgeSlaSummary::from_input_json_value(&bad_sla).is_err(),
+                "out-of-domain SLA input {bad_sla} must be rejected"
+            );
+        }
+
+        // 3. Explicit allowlist of 9 Veil CLIs + brace/glob/comment metacharacter rejection.
+        for allowed_cli in ALLOWED_RECOVERY_VEIL_CLIS {
+            let cmd = format!("{allowed_cli} --version");
+            assert!(
+                validate_recovery_one_action_cmd(&cmd).is_ok(),
+                "allowlisted CLI `{cmd}` must pass"
+            );
+        }
+        for rejected_cmd in [
+            "veil-unknown-tool check --json",
+            "veil-evil --pwn",
+            "veil-status check {a,b}",
+            "veil-status check {--json}",
+            "veil-status check [a-z]",
+            "veil-status check # trailing comment",
+            "veil-status check !bang",
+            "veil-status check ~user",
+            "veil-status check *.json",
+            "veil-status check file?.json",
+        ] {
+            assert!(
+                validate_recovery_one_action_cmd(rejected_cmd).is_err(),
+                "disallowed CLI or metacharacter in `{rejected_cmd}` must be rejected"
+            );
+        }
     }
 }

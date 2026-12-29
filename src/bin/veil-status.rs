@@ -19,7 +19,8 @@ use ab_deploy_ops::AbDeployStateV1;
 use breakglass_ops::{
     BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
     BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state,
-    load_breakglass_ledger, open_breakglass, revoke_breakglass, verify_breakglass_grant,
+    evaluate_breakglass_state_with_pin, load_breakglass_ledger, open_breakglass, revoke_breakglass,
+    verify_breakglass_grant,
 };
 use deadman_ops::{
     DeadmanEvaluation, DeadmanHeartbeatV1, DeadmanState, FlapController, HeartbeatIssueRequest,
@@ -83,8 +84,10 @@ Usage:
   veil-status breakglass revoke --id ID --reason REASON --key-id ID
                         --secret-hex-file PATH --ledger PATH [--now-unix TS] [--json]
   veil-status breakglass status --ledger PATH --public-hex-file PATH
-                        [--grant PATH --layer L1..L7 --scope SCOPE] [--now-unix TS] [--json]
-  veil-status breakglass audit --ledger PATH --public-hex-file PATH [--now-unix TS] [--json]
+                        [--grant PATH --layer L1..L7 --scope SCOPE] [--min-seq N]
+                        [--expected-tip-sha256 HEX64] [--now-unix TS] [--json]
+  veil-status breakglass audit --ledger PATH --public-hex-file PATH [--min-seq N]
+                        [--expected-tip-sha256 HEX64] [--now-unix TS] [--json]
 
 Snapshot Boundaries:
   `check` and `bridge export` inspect local state files under --state-dir and do not probe
@@ -1306,6 +1309,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let mut grant_file = None;
                     let mut exp_layer = None;
                     let mut exp_scope = None;
+                    let mut min_seq = None;
+                    let mut expected_tip_sha256 = None;
                     let mut now_unix = None;
                     let mut json = false;
                     let mut i = 2;
@@ -1330,6 +1335,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                             }
                             "--scope" if !is_audit => {
                                 exp_scope = Some(next_arg(&args, &mut i, "--scope")?);
+                            }
+                            "--min-seq" => {
+                                min_seq = Some(
+                                    next_arg(&args, &mut i, "--min-seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --min-seq".to_owned())?,
+                                );
+                            }
+                            "--expected-tip-sha256" => {
+                                expected_tip_sha256 =
+                                    Some(next_arg(&args, &mut i, "--expected-tip-sha256")?);
                             }
                             "--now-unix" => {
                                 now_unix = Some(
@@ -1361,10 +1377,18 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         .map_err(|_| "invalid Ed25519 public key".to_owned())?;
                     let now = now_unix.unwrap_or_else(now_unix_secs);
 
-                    let eval_res = load_breakglass_ledger(&ledger_path, !is_audit)
+                    let allow_missing =
+                        !is_audit && min_seq.unwrap_or(0) == 0 && expected_tip_sha256.is_none();
+                    let eval_res = load_breakglass_ledger(&ledger_path, allow_missing)
                         .and_then(|entries| {
-                            evaluate_breakglass_state(&entries, &vk, now)
-                                .map(|state| (entries, state))
+                            evaluate_breakglass_state_with_pin(
+                                &entries,
+                                &vk,
+                                now,
+                                min_seq,
+                                expected_tip_sha256.as_deref(),
+                            )
+                            .map(|state| (entries, state))
                         })
                         .and_then(|(entries, state)| {
                             if let Some(gp) = &grant_file {
@@ -1963,12 +1987,49 @@ mod tests {
                 bg_ledger.display().to_string(),
                 "--public-hex-file".into(),
                 pk_file.display().to_string(),
+                "--min-seq".into(),
+                "3".into(),
                 "--now-unix".into(),
                 "1800000400".into(),
                 "--json".into(),
             ])
             .unwrap(),
             0
+        );
+        // Truncated ledger simulation: `--min-seq 4` on a 3-entry ledger must fail closed (exit code 3).
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--min-seq".into(),
+                "4".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--min-seq".into(),
+                "4".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
         );
 
         // 1-byte tamper in ledger file must return exit code 3 on both status and audit.

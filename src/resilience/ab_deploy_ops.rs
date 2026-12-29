@@ -590,7 +590,8 @@ fn save_deploy_state(root: &Path, state: &AbDeployStateV1) -> Result<(), String>
     )
 }
 
-/// Load `deploy-state.json` from an initialized A/B deploy root fail-closed.
+/// Load `deploy-state.json` from an initialized A/B deploy root fail-closed, verifying that
+/// `<root>/current` is a symlink matching `state.active_slot`.
 pub fn load_ab_deploy_state(root: &Path) -> Result<AbDeployStateV1, String> {
     ensure_safe_deploy_root(root, false)?;
     let path = deploy_state_path(root);
@@ -621,7 +622,28 @@ pub fn load_ab_deploy_state(root: &Path) -> Result<AbDeployStateV1, String> {
     let raw = String::from_utf8(buf).map_err(|e| format!("UTF-8 error: {e}"))?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse deploy-state.json: {e}"))?;
-    AbDeployStateV1::from_json_value(&val)
+    let state = AbDeployStateV1::from_json_value(&val)?;
+
+    let link_path = current_symlink_path(root);
+    let link_meta = fs::symlink_metadata(&link_path)
+        .map_err(|e| format!("stat current symlink {}: {e}", link_path.display()))?;
+    if !link_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing non-symlink `current` pointer at {}",
+            link_path.display()
+        ));
+    }
+    let actual_target =
+        fs::read_link(&link_path).map_err(|e| format!("read_link {}: {e}", link_path.display()))?;
+    let expected_target = slot_relative_bin_path(state.active_slot, &state.bin_name);
+    if actual_target != expected_target {
+        return Err(format!(
+            "A/B deploy current symlink desync: current -> `{}`, deploy-state active_slot expects `{}`",
+            actual_target.display(),
+            expected_target.display()
+        ));
+    }
+    Ok(state)
 }
 
 /// Remove temporary dotfile staging remnants (`.tmp`) under `root`, `root/slots`, `slot_a`, `slot_b`.
@@ -831,6 +853,11 @@ pub fn deploy_candidate(
 
 pub type PostSwitchCheckFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
+enum InactiveSlotRecovery<'a> {
+    Untouched,
+    Restore(Option<&'a [u8]>),
+}
+
 /// Deploy a candidate binary with an optional post-switch live verification callback (invoked
 /// after `<root>/current` is swapped to the candidate slot and passes its CLI health probe).
 #[allow(clippy::too_many_arguments)]
@@ -843,6 +870,31 @@ pub fn deploy_candidate_with_post_check(
     health_args: &[String],
     health_timeout_ms: u64,
     post_switch_check: Option<PostSwitchCheckFn<'_>>,
+) -> Result<AbDeployReport, String> {
+    deploy_candidate_internal(
+        root,
+        bin_name,
+        candidate_bin_path,
+        version,
+        expected_sha256,
+        health_args,
+        health_timeout_ms,
+        post_switch_check,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_candidate_internal(
+    root: &Path,
+    bin_name: &str,
+    candidate_bin_path: &Path,
+    version: &str,
+    expected_sha256: &str,
+    health_args: &[String],
+    health_timeout_ms: u64,
+    post_switch_check: Option<PostSwitchCheckFn<'_>>,
+    simulated_min_rollback_ms: u64,
 ) -> Result<AbDeployReport, String> {
     let deploy_start = Instant::now();
     validate_bin_name(bin_name)?;
@@ -870,9 +922,7 @@ pub fn deploy_candidate_with_post_check(
         ));
     }
 
-    // Reject symlink/non-regular candidate paths before touching slots or tripping rollback state?
-    // Note: symlink/missing input is a caller IO/input error, whereas corrupt contents / SHA mismatch /
-    // crash / timeout are candidate release failures that trigger auto-rollback accounting.
+    // Reject symlink/non-regular candidate paths before touching slots or tripping rollback state.
     let (candidate_bytes, actual_sha256) = read_regular_binary_bounded(candidate_bin_path)?;
 
     let prev_active_slot = state.active_slot;
@@ -885,28 +935,30 @@ pub fn deploy_candidate_with_post_check(
     let record_rollback = |state: &mut AbDeployStateV1,
                            reason: String,
                            rb_start: Instant,
-                           backup_bytes: Option<&[u8]>|
+                           slot_recovery: InactiveSlotRecovery<'_>|
      -> Result<AbDeployReport, String> {
-        // 1. Atomically ensure `<root>/current` points back to previous active slot.
-        atomic_swap_symlink(&current_link, &prev_rel_target)?;
-        // 2. Restore prior inactive slot binary if one existed, or remove failed candidate binary.
-        match backup_bytes {
-            Some(prior) => {
+        // 1. Atomically ensure `<root>/current` points back to previous active slot if swapped.
+        if fs::read_link(&current_link).ok().as_deref() != Some(prev_rel_target.as_path()) {
+            atomic_swap_symlink(&current_link, &prev_rel_target)?;
+        }
+        // 2. Restore prior inactive slot binary only if `target_bin` was promoted/mutated.
+        match slot_recovery {
+            InactiveSlotRecovery::Untouched => {}
+            InactiveSlotRecovery::Restore(Some(prior)) => {
                 let _ = write_atomic_regular(&target_bin, prior, 0o755);
             }
-            None => {
+            InactiveSlotRecovery::Restore(None) => {
                 let _ = fs::remove_file(&target_bin);
             }
         }
         // 3. Clean all temporary `.tmp` staging remnants across root & slots.
         let cleaned = clean_temp_remnants(root) && count_staging_remnants(root) == 0;
-        let rb_ms = u64::try_from(rb_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if rb_ms >= AUTO_ROLLBACK_SLO_MS {
-            return Err(format!(
-                "auto-rollback exceeded {AUTO_ROLLBACK_SLO_MS}ms SLO (took {rb_ms}ms)"
-            ));
-        }
+        let rb_ms = u64::try_from(rb_start.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(simulated_min_rollback_ms);
 
+        // 4. ALWAYS update rollback counters & boot-loop circuit breaker and persist state
+        //    BEFORE enforcing the auto-rollback SLO check so slow rollbacks still trip the breaker.
         state.rollback_count = state.rollback_count.saturating_add(1);
         state.consecutive_rollbacks = state.consecutive_rollbacks.saturating_add(1);
         state.last_rollback_ms = Some(rb_ms);
@@ -914,6 +966,12 @@ pub fn deploy_candidate_with_post_check(
             state.boot_loop_tripped = true;
         }
         save_deploy_state(root, state)?;
+
+        if rb_ms >= AUTO_ROLLBACK_SLO_MS {
+            return Err(format!(
+                "auto-rollback exceeded {AUTO_ROLLBACK_SLO_MS}ms SLO (took {rb_ms}ms)"
+            ));
+        }
 
         let total_ms = u64::try_from(deploy_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(AbDeployReport {
@@ -936,29 +994,18 @@ pub fn deploy_candidate_with_post_check(
     };
 
     // Step 1: Pre-verify SHA-256 BEFORE staging into inactive slot.
+    // Leave `target_bin` in the inactive slot 100% untouched (no read, rewrite, or delete).
     if actual_sha256 != expected_sha256 {
         let rb_start = Instant::now();
-        let prior_inactive = if target_bin.is_file() {
-            fs::read(&target_bin).ok()
-        } else {
-            None
-        };
         return record_rollback(
             &mut state,
             format!("sha256_mismatch:expected={expected_sha256},actual={actual_sha256}"),
             rb_start,
-            prior_inactive.as_deref(),
+            InactiveSlotRecovery::Untouched,
         );
     }
 
-    // Preserve prior inactive slot binary in memory if one existed so rollback leaves zero failed artifacts.
-    let prior_inactive_bytes = if target_bin.exists() {
-        Some(read_regular_binary_bounded(&target_bin)?.0)
-    } else {
-        None
-    };
-
-    // Step 2: Stage candidate into inactive slot (`0755` atomic write & fsync, fd closed before exec).
+    // Step 2: Stage candidate into inactive slot temp file (`0755` atomic write & fsync, fd closed before exec).
     let stage_tmp = target_dir.join(format!(".stage.{bin_name}.{}.tmp", next_unique_suffix()));
     if let Err(err) = write_atomic_regular(&stage_tmp, &candidate_bytes, 0o755) {
         let rb_start = Instant::now();
@@ -966,11 +1013,11 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("staging_write_failed:{err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Untouched,
         );
     }
 
-    // Step 3: Pre-switch health probe on staged candidate BEFORE touching `<root>/current`.
+    // Step 3: Pre-switch health probe on staged candidate BEFORE touching `target_bin` or `<root>/current`.
     if let Err(probe_err) = run_health_probe_bounded(&stage_tmp, health_args, health_timeout_ms) {
         let rb_start = Instant::now();
         let _ = fs::remove_file(&stage_tmp);
@@ -978,9 +1025,28 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("pre_switch_{probe_err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Untouched,
         );
     }
+
+    // Preserve prior inactive slot binary in bounded regular-file memory right before slot promotion.
+    let prior_inactive_bytes = match fs::symlink_metadata(&target_bin) {
+        Ok(_) => match read_regular_binary_bounded(&target_bin) {
+            Ok((bytes, _)) => Some(bytes),
+            Err(err) => {
+                let _ = fs::remove_file(&stage_tmp);
+                return Err(format!("invalid existing inactive slot binary: {err}"));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = fs::remove_file(&stage_tmp);
+            return Err(format!(
+                "stat inactive slot binary {}: {e}",
+                target_bin.display()
+            ));
+        }
+    };
 
     // Move verified staged binary into `slots/<target_slot>/<bin_name>`.
     if let Err(err) = fs::rename(&stage_tmp, &target_bin) {
@@ -990,7 +1056,7 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("slot_promote_failed:{err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Untouched,
         );
     }
 
@@ -1002,7 +1068,7 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("symlink_swap_failed:{err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Restore(prior_inactive_bytes.as_deref()),
         );
     }
 
@@ -1013,7 +1079,7 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("post_switch_{live_err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Restore(prior_inactive_bytes.as_deref()),
         );
     }
     if let Some(check_fn) = post_switch_check
@@ -1024,7 +1090,7 @@ pub fn deploy_candidate_with_post_check(
             &mut state,
             format!("post_switch_check_failed:{custom_err}"),
             rb_start,
-            prior_inactive_bytes.as_deref(),
+            InactiveSlotRecovery::Restore(prior_inactive_bytes.as_deref()),
         );
     }
 
@@ -1295,6 +1361,135 @@ mod tests {
         assert_eq!(ok_v3.active_version, "1.3.0");
         assert_eq!(ok_v3.consecutive_rollbacks, 0);
         assert_eq!(ok_v3.rollback_count, 5);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_10_pre_staging_sha_mismatch_preserves_inactive_inode_slow_rollback_persists_breaker_and_symlink_desync_fails_closed()
+     {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let base = env::temp_dir().join(format!("veil-ab-r1-10-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let root = base.join("deploy-root");
+        let bins = base.join("candidates");
+        fs::create_dir_all(&bins).unwrap();
+        let health_args = vec!["--version".to_owned()];
+
+        let v1_bin = bins.join("veil-svc-v1");
+        let v1_sha = write_test_executable(&v1_bin, b"#!/bin/sh\nexit 0\n");
+        let v2_bin = bins.join("veil-svc-v2");
+        let v2_sha = write_test_executable(&v2_bin, b"#!/bin/sh\necho v2; exit 0\n");
+        let crash_bin = bins.join("veil-svc-crash");
+        let crash_sha = write_test_executable(&crash_bin, b"#!/bin/sh\nexit 1\n");
+
+        init_ab_root(&root, "veil-svc", &v1_bin, "1.0.0", &v1_sha).unwrap();
+        deploy_candidate(
+            &root,
+            "veil-svc",
+            &v2_bin,
+            "1.1.0",
+            &v2_sha,
+            &health_args,
+            1500,
+        )
+        .unwrap();
+
+        // Active slot is now slot_b; inactive slot_a holds v1.0.0.
+        let slot_a_bin = root.join("slots/slot_a/veil-svc");
+        let before_meta = fs::symlink_metadata(&slot_a_bin).unwrap();
+        let before_bytes = fs::read(&slot_a_bin).unwrap();
+
+        // 1. Pre-staging SHA-256 mismatch must leave inactive slot_a 100% untouched (exact inode, mtime, bytes).
+        let bad_sha = "0".repeat(64);
+        let mismatch_rep = deploy_candidate(
+            &root,
+            "veil-svc",
+            &v1_bin,
+            "1.2.0-badsha",
+            &bad_sha,
+            &health_args,
+            1500,
+        )
+        .unwrap();
+        assert!(mismatch_rep.rolled_back && !mismatch_rep.deployed);
+        let after_meta = fs::symlink_metadata(&slot_a_bin).unwrap();
+        let after_bytes = fs::read(&slot_a_bin).unwrap();
+        assert_eq!(before_bytes, after_bytes);
+        #[cfg(unix)]
+        assert_eq!(
+            before_meta.ino(),
+            after_meta.ino(),
+            "inactive slot binary inode must not be rewritten or replaced on pre-staging SHA mismatch"
+        );
+
+        // 2. Slow rollback exceeding AUTO_ROLLBACK_SLO_MS returns Err, yet STILL increments counters and trips boot-loop state on disk!
+        for expected_consec in 2..=3 {
+            let slow_err = deploy_candidate_internal(
+                &root,
+                "veil-svc",
+                &crash_bin,
+                &format!("1.2.{expected_consec}-slow"),
+                &crash_sha,
+                &health_args,
+                1500,
+                None,
+                AUTO_ROLLBACK_SLO_MS + 250,
+            );
+            assert!(slow_err.is_err());
+            assert!(slow_err.unwrap_err().contains("exceeded 10000ms SLO"));
+            let persisted = load_ab_deploy_state(&root).unwrap();
+            assert_eq!(persisted.consecutive_rollbacks, expected_consec);
+            assert_eq!(persisted.rollback_count, u64::from(expected_consec));
+            assert_eq!(
+                persisted.boot_loop_tripped,
+                expected_consec >= persisted.max_consecutive_rollbacks
+            );
+        }
+
+        // Subsequent deploy must be blocked by the persisted boot-loop breaker!
+        let blocked = deploy_candidate(
+            &root,
+            "veil-svc",
+            &v2_bin,
+            "1.2.4",
+            &v2_sha,
+            &health_args,
+            1500,
+        );
+        assert!(blocked.is_err());
+        assert!(
+            blocked
+                .unwrap_err()
+                .contains("boot_loop_circuit_breaker_tripped")
+        );
+
+        reset_boot_loop_breaker(&root).unwrap();
+
+        // 3. Symlink/state desync (`current` pointing to slot_a while state says slot_b) fails closed!
+        atomic_swap_symlink(
+            &root.join("current"),
+            &slot_relative_bin_path(AbSlot::SlotA, "veil-svc"),
+        )
+        .unwrap();
+        let desync_load = load_ab_deploy_state(&root);
+        assert!(desync_load.is_err());
+        assert!(desync_load.unwrap_err().contains("desync"));
+
+        let desync_deploy = deploy_candidate(
+            &root,
+            "veil-svc",
+            &v1_bin,
+            "1.3.0",
+            &v1_sha,
+            &health_args,
+            1500,
+        );
+        assert!(desync_deploy.is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

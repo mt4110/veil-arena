@@ -327,7 +327,13 @@ fn is_forbidden_writable_system_root(path_str: &str) -> bool {
             | "/proc"
             | "/sys"
             | "/dev"
-    ) || normalized.starts_with("/root/")
+    ) || normalized.starts_with("/etc/")
+        || normalized.starts_with("/usr/")
+        || normalized.starts_with("/bin/")
+        || normalized.starts_with("/sbin/")
+        || normalized.starts_with("/lib/")
+        || normalized.starts_with("/lib64/")
+        || normalized.starts_with("/root/")
         || normalized.starts_with("/proc/")
         || normalized.starts_with("/sys/")
         || normalized.starts_with("/dev/")
@@ -385,23 +391,39 @@ fn check_token_non_loopback(token: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    let candidate = if let Some((_, rhs)) = cleaned.split_once('=') {
+    let candidate = if let Some((_, rhs)) = cleaned.rsplit_once('=') {
         rhs.trim_matches(|c| matches!(c, '"' | '\''))
     } else {
         cleaned
     };
+    if candidate.is_empty() {
+        return None;
+    }
     if candidate == "0.0.0.0" || candidate == "::" || candidate == "[::]" {
         return Some(candidate.to_owned());
     }
-    if let Some(port_str) = candidate.strip_prefix("*:")
+    if let Some(port_str) = candidate
+        .strip_prefix("*:")
+        .or_else(|| candidate.strip_prefix(':'))
+        && !port_str.starts_with('+')
         && port_str.parse::<u16>().is_ok_and(|p| p > 0)
     {
         return Some(candidate.to_owned());
     }
-    if let Ok(sock) = candidate.parse::<SocketAddr>()
-        && !sock.ip().is_loopback()
+    if let Ok(sock) = candidate.parse::<SocketAddr>() {
+        if !sock.ip().is_loopback() {
+            return Some(sock.to_string());
+        }
+        return None;
+    }
+    let bare_ip_str = candidate
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(candidate);
+    if let Ok(ip) = bare_ip_str.parse::<IpAddr>()
+        && !ip.is_loopback()
     {
-        return Some(sock.to_string());
+        return Some(ip.to_string());
     }
     None
 }
@@ -784,6 +806,11 @@ pub fn validate_systemd_unit_text(
             if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                 && matches!(sec, "Unit" | "Service" | "Install")
             {
+                if sections.contains_key(sec) {
+                    errors.push(format!(
+                        "line {line_no}: duplicate section header `[{sec}]` is forbidden"
+                    ));
+                }
                 current_section = Some(sec.to_owned());
                 sections.entry(sec.to_owned()).or_default();
             } else {
@@ -828,16 +855,101 @@ pub fn validate_systemd_unit_text(
     let svc_entries = sections.get("Service").cloned().unwrap_or_default();
     let install_entries = sections.get("Install").cloned().unwrap_or_default();
 
+    // Enforce strict per-section directive allowlists matching `render_systemd_unit` (fail-closed
+    // on unknown or dangerous directives like `ExecStartPre`/`Post`/`Reload`/`Stop`,
+    // `SupplementaryGroups`, `BindPaths`, `BindReadOnlyPaths`, `EnvironmentFile`, `RootDirectory`,
+    // `RootImage`, `SystemCallErrorNumber`, `Condition*`, etc.).
+    const ALLOWED_UNIT_KEYS: &[&str] = &[
+        "Description",
+        "After",
+        "Wants",
+        "StartLimitIntervalSec",
+        "StartLimitBurst",
+    ];
+    const ALLOWED_SERVICE_KEYS: &[&str] = &[
+        "Type",
+        "NotifyAccess",
+        "WatchdogSec",
+        "DynamicUser",
+        "User",
+        "Group",
+        "WorkingDirectory",
+        "ExecStart",
+        "Environment",
+        "Restart",
+        "RestartSec",
+        "NoNewPrivileges",
+        "ProtectSystem",
+        "ProtectHome",
+        "PrivateTmp",
+        "PrivateDevices",
+        "ReadWritePaths",
+        "ReadOnlyPaths",
+        "UMask",
+        "CapabilityBoundingSet",
+        "AmbientCapabilities",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "ProtectControlGroups",
+        "LockPersonality",
+        "MemoryDenyWriteExecute",
+        "RestrictRealtime",
+        "RestrictSUIDSGID",
+        "SystemCallArchitectures",
+        "SystemCallFilter",
+        "RestrictAddressFamilies",
+        "MemoryMax",
+        "TasksMax",
+    ];
+    const ALLOWED_INSTALL_KEYS: &[&str] = &["WantedBy"];
+
+    let mut unit_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (k, _) in &unit_entries {
+        if !ALLOWED_UNIT_KEYS.contains(&k.as_str()) {
+            errors.push(format!(
+                "disallowed `[Unit]` directive `{k}` (not in strict Veil unit allowlist)"
+            ));
+        }
+        *unit_counts.entry(k.as_str()).or_insert(0) += 1;
+    }
+    for &uk in ALLOWED_UNIT_KEYS {
+        if unit_counts.get(uk).copied().unwrap_or(0) > 1 {
+            errors.push(format!("duplicate `[Unit]` directive `{uk}` is forbidden"));
+        }
+    }
+
+    let mut install_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (k, _) in &install_entries {
+        if !ALLOWED_INSTALL_KEYS.contains(&k.as_str()) {
+            errors.push(format!(
+                "disallowed `[Install]` directive `{k}` (not in strict Veil install allowlist)"
+            ));
+        }
+        *install_counts.entry(k.as_str()).or_insert(0) += 1;
+    }
+    for &ik in ALLOWED_INSTALL_KEYS {
+        if install_counts.get(ik).copied().unwrap_or(0) > 1 {
+            errors.push(format!(
+                "duplicate `[Install]` directive `{ik}` is forbidden"
+            ));
+        }
+    }
+
     // Forbid duplicate single-value security directives in [Service] to prevent override smuggling.
     const SINGLE_VALUE_SVC_KEYS: &[&str] = &[
         "Type",
+        "NotifyAccess",
         "User",
         "Group",
         "DynamicUser",
+        "WorkingDirectory",
         "ExecStart",
         "ProtectSystem",
         "ProtectHome",
         "PrivateTmp",
+        "PrivateDevices",
+        "ReadWritePaths",
+        "ReadOnlyPaths",
         "NoNewPrivileges",
         "ProtectKernelTunables",
         "ProtectKernelModules",
@@ -860,6 +972,11 @@ pub fn validate_systemd_unit_text(
     ];
     let mut svc_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for (k, _) in &svc_entries {
+        if !ALLOWED_SERVICE_KEYS.contains(&k.as_str()) {
+            errors.push(format!(
+                "disallowed `[Service]` directive `{k}` (not in strict Veil service allowlist)"
+            ));
+        }
         *svc_counts.entry(k.as_str()).or_insert(0) += 1;
     }
     for &single_key in SINGLE_VALUE_SVC_KEYS {
@@ -876,35 +993,30 @@ pub fn validate_systemd_unit_text(
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     };
-    let get_unit_or_svc = |name: &str| -> Option<&str> {
+    let get_unit = |name: &str| -> Option<&str> {
         unit_entries
             .iter()
             .find(|(k, _)| k == name)
-            .or_else(|| svc_entries.iter().find(|(k, _)| k == name))
             .map(|(_, v)| v.as_str())
     };
 
     // [Unit] checks
-    match unit_entries
-        .iter()
-        .find(|(k, _)| k == "Description")
-        .map(|(_, v)| v.as_str())
-    {
+    match get_unit("Description") {
         Some(d) if !d.is_empty() => {}
         _ => errors.push("missing non-empty `Description=` in `[Unit]`".to_owned()),
     }
-    match get_unit_or_svc("StartLimitIntervalSec") {
+    match get_unit("StartLimitIntervalSec") {
         Some(v) => match parse_seconds_val(v, "StartLimitIntervalSec") {
             Ok(60) => {}
             Ok(other) => errors.push(format!("expected `StartLimitIntervalSec=60`, got {other}")),
             Err(e) => errors.push(e),
         },
-        None => errors.push("missing mandatory `StartLimitIntervalSec=60`".to_owned()),
+        None => errors.push("missing mandatory `StartLimitIntervalSec=60` in `[Unit]`".to_owned()),
     }
-    match get_unit_or_svc("StartLimitBurst") {
+    match get_unit("StartLimitBurst") {
         Some("5") => {}
         Some(other) => errors.push(format!("expected `StartLimitBurst=5`, got `{other}`")),
-        None => errors.push("missing mandatory `StartLimitBurst=5`".to_owned()),
+        None => errors.push("missing mandatory `StartLimitBurst=5` in `[Unit]`".to_owned()),
     }
 
     // [Install] check
@@ -930,6 +1042,16 @@ pub fn validate_systemd_unit_text(
             None
         }
     };
+
+    if let Some(na) = get_svc("NotifyAccess") {
+        if na != "main" {
+            errors.push(format!(
+                "weakened `NotifyAccess={na}` (required `NotifyAccess=main`)"
+            ));
+        }
+    } else if parsed_type == Some(SystemdServiceType::Notify) {
+        errors.push("`Type=notify` requires `NotifyAccess=main`".to_owned());
+    }
 
     let watchdog_secs = match get_svc("WatchdogSec") {
         Some(raw) => match parse_seconds_val(raw, "WatchdogSec") {
@@ -1067,6 +1189,7 @@ pub fn validate_systemd_unit_text(
     for bool_key in [
         "ProtectHome",
         "PrivateTmp",
+        "PrivateDevices",
         "NoNewPrivileges",
         "ProtectKernelTunables",
         "ProtectKernelModules",
@@ -1085,34 +1208,13 @@ pub fn validate_systemd_unit_text(
         }
     }
 
-    // SystemCallFilter check
+    // SystemCallFilter check (strictly exact `@system-service`, no extra syscalls or groups)
     match get_svc("SystemCallFilter") {
+        Some("@system-service") => {}
         Some(v) => {
-            let tokens: Vec<&str> = v.split_whitespace().collect();
-            if tokens.first().copied() != Some("@system-service") {
-                errors.push(format!(
-                    "`SystemCallFilter={v}` must start with allowlist `@system-service`"
-                ));
-            }
-            for &tok in &tokens {
-                if matches!(
-                    tok,
-                    "@privileged"
-                        | "@mount"
-                        | "@reboot"
-                        | "@swap"
-                        | "@module"
-                        | "@raw-io"
-                        | "@obsolete"
-                        | "@debug"
-                        | "@clock"
-                        | "@cpu-emulation"
-                ) {
-                    errors.push(format!(
-                        "`SystemCallFilter` grants forbidden syscall group `{tok}`"
-                    ));
-                }
-            }
+            errors.push(format!(
+                "`SystemCallFilter={v}` must be strictly `@system-service` (no trailing syscalls or groups)"
+            ));
         }
         None => errors.push("missing mandatory `SystemCallFilter=@system-service`".to_owned()),
     }
@@ -1890,6 +1992,152 @@ mod tests {
         );
         let nul_injected = format!("{proxy_unit}\0");
         assert!(!validate_systemd_unit_text(&nul_injected, VeilLinuxService::VeilProxy).passed);
+    }
+
+    #[test]
+    fn r1_02_enforces_strict_section_allowlists_private_devices_syscall_filter_writable_roots_and_bare_ip_exposure()
+     {
+        let proxy_unit =
+            render_systemd_unit(&SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy))
+                .unwrap();
+
+        // 1. Strict per-section directive allowlist rejects unknown/dangerous directives across [Unit], [Service], [Install].
+        for dangerous_svc_line in [
+            "ExecStartPre=/usr/bin/id",
+            "ExecStartPost=/usr/bin/id",
+            "ExecReload=/usr/bin/true",
+            "ExecStop=/usr/bin/true",
+            "ExecStopPost=/usr/bin/true",
+            "SupplementaryGroups=docker",
+            "BindPaths=/var/lib/veil-proxy",
+            "BindReadOnlyPaths=/etc/veil",
+            "EnvironmentFile=/etc/default/veil-proxy",
+            "RootDirectory=/var/chroot/veil",
+            "RootImage=/var/lib/veil.raw",
+            "SystemCallErrorNumber=EPERM",
+            "DeviceAllow=/dev/mem rw",
+        ] {
+            let injected =
+                proxy_unit.replace("[Service]\n", &format!("[Service]\n{dangerous_svc_line}\n"));
+            let rep = validate_systemd_unit_text(&injected, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "dangerous `[Service]` directive `{dangerous_svc_line}` must be rejected"
+            );
+        }
+
+        for dangerous_unit_line in [
+            "ConditionPathExists=/etc/veil/override",
+            "ConditionUser=veil-proxy",
+            "AssertPathExists=/var/lib/veil-proxy",
+            "OnFailure=emergency-shell.service",
+        ] {
+            let injected =
+                proxy_unit.replace("[Unit]\n", &format!("[Unit]\n{dangerous_unit_line}\n"));
+            let rep = validate_systemd_unit_text(&injected, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "disallowed `[Unit]` directive `{dangerous_unit_line}` must be rejected"
+            );
+        }
+
+        for dangerous_install_line in ["Also=evil.service", "Alias=sshd.service", "User=root"] {
+            let injected = format!("{proxy_unit}{dangerous_install_line}\n");
+            let rep = validate_systemd_unit_text(&injected, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "disallowed `[Install]` directive `{dangerous_install_line}` must be rejected"
+            );
+        }
+
+        // 2. PrivateDevices=true is strictly required (missing or false rejected).
+        let missing_priv_dev = proxy_unit.replace("PrivateDevices=true\n", "");
+        assert!(!validate_systemd_unit_text(&missing_priv_dev, VeilLinuxService::VeilProxy).passed);
+        let false_priv_dev = proxy_unit.replace("PrivateDevices=true", "PrivateDevices=false");
+        assert!(!validate_systemd_unit_text(&false_priv_dev, VeilLinuxService::VeilProxy).passed);
+
+        // 3. SystemCallFilter must be strictly `@system-service` (no trailing syscalls like ptrace or mount).
+        for bad_seccomp in [
+            "SystemCallFilter=@system-service ptrace",
+            "SystemCallFilter=@system-service mount",
+            "SystemCallFilter=@system-service bpf",
+            "SystemCallFilter=~@privileged",
+        ] {
+            let mutated = proxy_unit.replace("SystemCallFilter=@system-service", bad_seccomp);
+            let rep = validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "expanded SystemCallFilter `{bad_seccomp}` must be rejected"
+            );
+        }
+
+        // 4. Writable system subpaths under /etc/*, /usr/*, /bin/*, /sbin/*, /lib/*, /lib64/* rejected fail-closed.
+        for forbidden_rw in [
+            "/etc/cron.d",
+            "/etc/shadow",
+            "/etc/ssh",
+            "/usr/local/bin",
+            "/bin/veil",
+            "/sbin/veil",
+            "/lib/modules",
+            "/lib64/security",
+        ] {
+            let mut spec = SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy);
+            spec.read_write_paths = vec![forbidden_rw.to_owned()];
+            assert!(
+                render_systemd_unit(&spec).is_err(),
+                "writable system path `{forbidden_rw}` must be rejected in spec"
+            );
+
+            let mutated = proxy_unit.replace(
+                "ReadWritePaths=/var/lib/veil-proxy",
+                &format!("ReadWritePaths=/var/lib/veil-proxy {forbidden_rw}"),
+            );
+            assert!(
+                !validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "writable system path `{forbidden_rw}` must be rejected in unit text"
+            );
+        }
+
+        // 5. Bare non-loopback IPs and bare `:PORT` wildcards rejected in ExecStart (`--listen=192.168.1.50`) and Environment (`Environment=BIND_ADDR=10.0.0.5`).
+        for bad_exec_arg in [
+            "--listen=192.168.1.50",
+            "--listen=10.0.0.5",
+            "--listen=0.0.0.0",
+            "--listen=::",
+            "--listen=[::]",
+            "--listen=[2001:db8::1]",
+            "--listen=:18080",
+            ":18080",
+        ] {
+            let mutated = proxy_unit.replace("--listen 127.0.0.1:18080", bad_exec_arg);
+            assert!(
+                !validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "non-loopback ExecStart arg `{bad_exec_arg}` must be rejected"
+            );
+        }
+
+        for bad_env in [
+            "Environment=BIND_ADDR=10.0.0.5",
+            "Environment=\"BIND_ADDR=192.168.1.50\"",
+            "Environment=BIND_ADDR=0.0.0.0",
+            "Environment=BIND_ADDR=::",
+            "Environment=LISTEN=:18080",
+        ] {
+            let mutated =
+                proxy_unit.replace("Restart=always\n", &format!("{bad_env}\nRestart=always\n"));
+            assert!(
+                !validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "non-loopback Environment `{bad_env}` must be rejected"
+            );
+        }
+
+        // Loopback bare IP in Environment (`127.0.0.1`, `::1`) remains valid.
+        let safe_env = proxy_unit.replace(
+            "Restart=always\n",
+            "Environment=BIND_ADDR=127.0.0.1\nEnvironment=BIND_V6=::1\nRestart=always\n",
+        );
+        assert!(validate_systemd_unit_text(&safe_env, VeilLinuxService::VeilProxy).passed);
     }
 
     #[test]

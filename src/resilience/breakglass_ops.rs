@@ -231,6 +231,17 @@ pub fn contains_host_path_fragment(text: &str) -> bool {
             if rhs_clean.starts_with('/')
                 || rhs_clean.starts_with("~/")
                 || rhs_clean.starts_with("./")
+                || rhs_clean.starts_with("../")
+            {
+                return true;
+            }
+        }
+        for rhs in trimmed.split(':').skip(1) {
+            let rhs_clean = rhs.trim_start_matches(['"', '\'', '(', '[', '{']);
+            if rhs_clean.starts_with('/')
+                || rhs_clean.starts_with("~/")
+                || rhs_clean.starts_with("./")
+                || rhs_clean.starts_with("../")
             {
                 return true;
             }
@@ -577,6 +588,25 @@ pub fn evaluate_breakglass_state(
     verifying_key: &VerifyingKey,
     now_unix: u64,
 ) -> Result<BreakGlassStateReport, String> {
+    evaluate_breakglass_state_with_pin(ledger_entries, verifying_key, now_unix, None, None)
+}
+
+/// Evaluate a hash-chained Break-Glass audit ledger with optional external sequence and/or
+/// tip-hash pinning (`min_expected_seq`, `expected_tip_hash`) to detect ledger truncation attacks
+/// (e.g., an attacker dropping a trailing `revoke` entry so a revoked grant appears active).
+pub fn evaluate_breakglass_state_with_pin(
+    ledger_entries: &[BreakGlassAuditEntryV1],
+    verifying_key: &VerifyingKey,
+    now_unix: u64,
+    min_expected_seq: Option<u64>,
+    expected_tip_hash: Option<&str>,
+) -> Result<BreakGlassStateReport, String> {
+    if let Some(exp_tip) = expected_tip_hash
+        && !is_lower_hex_exact(exp_tip, 64)
+    {
+        return Err("expected_tip_hash must be 64 lowercase hex chars".to_owned());
+    }
+
     let mut expected_prev = GENESIS_PREV_HASH.to_owned();
     let mut last_ts: u64 = 0;
     let mut grants: BTreeMap<String, TrackedGrant> = BTreeMap::new();
@@ -740,6 +770,22 @@ pub fn evaluate_breakglass_state(
                 });
             }
         }
+    }
+
+    let actual_seq = ledger_entries.len() as u64;
+    if let Some(min_seq) = min_expected_seq
+        && actual_seq < min_seq
+    {
+        return Err(format!(
+            "truncated breakglass ledger detected: actual_seq={actual_seq} < min_expected_seq={min_seq}"
+        ));
+    }
+    if let Some(exp_tip) = expected_tip_hash
+        && expected_prev != exp_tip
+    {
+        return Err(format!(
+            "breakglass ledger tip hash mismatch: actual={expected_prev}, expected={exp_tip}"
+        ));
     }
 
     Ok(BreakGlassStateReport {
@@ -1301,6 +1347,113 @@ mod tests {
         assert!(
             evaluate_breakglass_state(&drift_chain, &vk, now + 900).is_err(),
             "TTL mutation on revoke must fail closed even with valid signature"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_14_breakglass_pin_detects_truncated_revoke_and_colon_rhs_host_paths_rejected() {
+        // 1. Colon-prefixed host paths (`src:/custom/secret`, `file:~/secret`) must be rejected!
+        for colon_path_reason in [
+            "triage reading src:/custom/secret config",
+            "triage reading key:~/custom/id_ed25519 file",
+            "triage reading nested:tag:/custom/data/db",
+            "triage reading cfg:./local/override",
+        ] {
+            assert!(
+                contains_host_path_fragment(colon_path_reason),
+                "`{colon_path_reason}` must be detected as host path fragment"
+            );
+        }
+        assert!(!contains_host_path_fragment(
+            "incident triage for scope sql:orders:readonly"
+        ));
+
+        // 2. Pinning `min_expected_seq` and `expected_tip_hash` catches truncated ledger hiding a `revoke`.
+        let now = 1_800_000_000u64;
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let vk = sk.verifying_key();
+        let base = std::env::temp_dir().join(format!("veil-bg-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ledger = base.join("bg-pin.jsonl");
+
+        // Reject colon-path reason in open_breakglass as well.
+        assert!(
+            open_breakglass(
+                &ledger,
+                BreakGlassOpenRequest {
+                    grant_id: "bg-colon-path".into(),
+                    layer: "L5".into(),
+                    scope: "db.orders".into(),
+                    reason: "reading src:/custom/secret during outage".into(),
+                    ttl_secs: 300,
+                    now_unix: now,
+                    key_id: "hub-k1".into(),
+                },
+                &sk,
+            )
+            .is_err()
+        );
+
+        open_breakglass(
+            &ledger,
+            BreakGlassOpenRequest {
+                grant_id: "bg-trunc-1".into(),
+                layer: "L4".into(),
+                scope: "proxy.hotfix".into(),
+                reason: "emergency upstream failover check".into(),
+                ttl_secs: 600,
+                now_unix: now,
+                key_id: "hub-k1".into(),
+            },
+            &sk,
+        )
+        .unwrap();
+        let rev_entry = revoke_breakglass(
+            &ledger,
+            BreakGlassRevokeRequest {
+                grant_id: "bg-trunc-1".into(),
+                reason: "failover check finished revoking".into(),
+                now_unix: now + 30,
+                key_id: "hub-k1".into(),
+            },
+            &sk,
+        )
+        .unwrap();
+
+        let full_entries = load_breakglass_ledger(&ledger, false).unwrap();
+        assert_eq!(full_entries.len(), 2);
+
+        // Full ledger passes with min_expected_seq = Some(2) and expected_tip_hash = Some(&rev_entry.entry_hash).
+        let pinned_ok = evaluate_breakglass_state_with_pin(
+            &full_entries,
+            &vk,
+            now + 60,
+            Some(2),
+            Some(&rev_entry.entry_hash),
+        )
+        .unwrap();
+        assert_eq!(pinned_ok.active_count, 0);
+        assert_eq!(pinned_ok.revoked_count, 1);
+
+        // Truncated ledger (only seq=1 `open`, dropping seq=2 `revoke`) MUST be rejected by min_expected_seq OR expected_tip_hash!
+        let truncated = &full_entries[..1];
+        assert!(
+            evaluate_breakglass_state_with_pin(truncated, &vk, now + 60, Some(2), None).is_err(),
+            "min_expected_seq=2 must reject truncated 1-entry ledger"
+        );
+        assert!(
+            evaluate_breakglass_state_with_pin(
+                truncated,
+                &vk,
+                now + 60,
+                None,
+                Some(&rev_entry.entry_hash),
+            )
+            .is_err(),
+            "expected_tip_hash must reject truncated 1-entry ledger"
         );
 
         let _ = fs::remove_dir_all(&base);
