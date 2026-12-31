@@ -82,6 +82,7 @@ jobs:
           install -m 755 "target/$TARGET/release/veil-arena-resilience" "dist/$name/veil-arena-resilience"
           install -m 755 "target/$TARGET/release/veil-status" "dist/$name/veil-status"
           install -m 644 LICENSE "dist/$name/LICENSE" 2>/dev/null || true
+          install -m 644 README.md "dist/$name/README.md"
           (
             cd dist
             COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"

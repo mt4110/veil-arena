@@ -135,10 +135,34 @@ USAGE:
   veil-arena-resilience microvm-bench [--vm NAME] [--warden-tarball PATH]
                                       [--warden-tarball-sha256 HEX64] [--no-stop] [--out PATH]
   veil-arena-resilience lan-boundary (render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp --addr IP:PORT [--timeout-ms MS]) [--json]
+  veil-arena-resilience systemd render --service SVC [--unit-name NAME] [--exec-start PATH] [--arg ARG]...
+                                       [--user USER --group GROUP | --dynamic-user] [--state-dir PATH]
+                                       [--config-path PATH] [--read-write-path PATH]... [--type notify|simple]
+                                       [--memory-max-mib N] [--tasks-max N] [--watchdog-secs N]
+                                       [--out FILE | --out-dir DIR] [--json]
+  veil-arena-resilience systemd validate --service SVC --unit-file PATH [--systemd-analyze] [--json]
+  veil-arena-resilience systemd pack --out-dir DIR [--services s1,s2,...] [--bin-dir PATH]
+                                     [--type notify|simple] [--dynamic-user] [--json]
+  veil-arena-resilience systemd notify (--state STATE | --ready | --watchdog | --stopping) [--socket SPEC] [--json]
   veil-arena-resilience upgrade-check [--state-dir PATH] [--bridge-file PATH]
                                       [--bridge-public-hex-file PATH] [--allow-unsigned-bridge]
                                       [--inject-fault none|btf_missing|seatbelt_broken|key_expired|signature_mismatch|openssl_too_old|bridge_tampered]
                                       [--now-unix TS] [--json]
+  veil-arena-resilience ab-deploy init --root DIR --name BIN --binary PATH --version VER --expected-sha256 HEX64 [--json]
+  veil-arena-resilience ab-deploy apply --root DIR --name BIN --binary PATH --version VER --expected-sha256 HEX64
+                                        [--health-arg ARG]... [--timeout-ms MS] [--clear-boot-loop] [--json]
+  veil-arena-resilience ab-deploy status --root DIR [--json]
+  veil-arena-resilience dr create-bundle --bundle-id ID --source-host-id HOST --policy-sha256 HEX64
+                                         --audit-tip-sha256 HEX64 --audit-seq N --trust-epoch N
+                                         --lost-device-id DEV --lost-key-id KEY
+                                         (--lost-public-hex-file PATH | --lost-public-hex HEX64)
+                                         --authority-key-id AUTH_KEY --authority-secret-hex-file PATH
+                                         --out PATH [--now-unix TS] [--json]
+  veil-arena-resilience dr execute-drill --bundle PATH --authority-public-hex-file PATH
+                                         --target-host-id HOST --target-state-dir DIR
+                                         --new-key-id KEY --new-secret-hex-file PATH
+                                         --lost-secret-hex-file PATH [--audit-ledger PATH]
+                                         [--out PATH] [--now-unix TS] [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -2948,6 +2972,1178 @@ fn cmd_microvm_bench(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_systemd(args: &[String]) -> i32 {
+    use resilience::systemd_ops::{
+        SD_NOTIFY_READY, SD_NOTIFY_STOPPING, SD_NOTIFY_WATCHDOG, SYSTEMD_UNIT_SCHEMA_V1,
+        SystemdServiceType, SystemdUnitSpec, VeilLinuxService, pack_systemd_units,
+        render_systemd_unit, sd_notify, sd_notify_with_socket, validate_systemd_unit_file,
+        write_systemd_artifact_atomic,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("systemd subcommand required: render | validate | pack | notify");
+        return 2;
+    };
+
+    match sub {
+        "render" => {
+            let mut service: Option<VeilLinuxService> = None;
+            let mut unit_name: Option<String> = None;
+            let mut exec_start: Option<String> = None;
+            let mut exec_args: Vec<String> = Vec::new();
+            let mut user: Option<String> = None;
+            let mut group: Option<String> = None;
+            let mut dynamic_user = false;
+            let mut state_dir: Option<String> = None;
+            let mut config_path: Option<String> = None;
+            let mut rw_paths: Vec<String> = Vec::new();
+            let mut svc_type: Option<SystemdServiceType> = None;
+            let mut memory_max_mib: Option<u32> = None;
+            let mut tasks_max: Option<u32> = None;
+            let mut watchdog_secs: Option<u64> = None;
+            let mut out_file: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--dynamic-user" => {
+                        dynamic_user = true;
+                        i += 1;
+                    }
+                    flag @ ("--service" | "--unit-name" | "--exec-start" | "--arg" | "--user"
+                    | "--group" | "--state-dir" | "--config-path" | "--read-write-path"
+                    | "--type" | "--memory-max-mib" | "--tasks-max" | "--watchdog-secs"
+                    | "--out" | "--out-dir") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--service" => match VeilLinuxService::parse(val) {
+                                Ok(s) => service = Some(s),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--unit-name" => unit_name = Some(val.clone()),
+                            "--exec-start" => exec_start = Some(val.clone()),
+                            "--arg" => exec_args.push(val.clone()),
+                            "--user" => user = Some(val.clone()),
+                            "--group" => group = Some(val.clone()),
+                            "--state-dir" => state_dir = Some(val.clone()),
+                            "--config-path" => config_path = Some(val.clone()),
+                            "--read-write-path" => rw_paths.push(val.clone()),
+                            "--type" => match SystemdServiceType::parse(val) {
+                                Ok(t) => svc_type = Some(t),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--memory-max-mib" => match val.parse::<u32>() {
+                                Ok(n) => memory_max_mib = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --memory-max-mib: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--tasks-max" => match val.parse::<u32>() {
+                                Ok(n) => tasks_max = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --tasks-max: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--watchdog-secs" => match val.parse::<u64>() {
+                                Ok(n) => watchdog_secs = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --watchdog-secs: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--out" => out_file = Some(PathBuf::from(val)),
+                            "--out-dir" => out_dir = Some(PathBuf::from(val)),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd render option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            if out_file.is_some() && out_dir.is_some() {
+                eprintln!("specify at most one of --out or --out-dir");
+                return 2;
+            }
+            let Some(svc) = service else {
+                eprintln!("--service is required for `systemd render`");
+                return 2;
+            };
+            let mut spec = SystemdUnitSpec::default_for(svc);
+            if let Some(u) = unit_name {
+                spec.unit_name = u;
+            }
+            if let Some(bin) = exec_start {
+                spec.exec_start_bin = bin;
+            }
+            if !exec_args.is_empty() {
+                spec.exec_start_args = exec_args;
+            }
+            if dynamic_user {
+                spec.dynamic_user = true;
+                if user.is_none() {
+                    spec.user = None;
+                }
+                if group.is_none() {
+                    spec.group = None;
+                }
+            }
+            if let Some(u) = user {
+                spec.user = Some(u);
+            }
+            if let Some(g) = group {
+                spec.group = Some(g);
+            }
+            if let Some(sd) = state_dir {
+                spec.state_dir = sd;
+            }
+            if let Some(cp) = config_path {
+                spec.config_path = cp;
+            }
+            if !rw_paths.is_empty() {
+                spec.read_write_paths = rw_paths;
+            }
+            if let Some(t) = svc_type {
+                spec.service_type = t;
+            }
+            if let Some(m) = memory_max_mib {
+                spec.memory_max_mib = m;
+            }
+            if let Some(t) = tasks_max {
+                spec.tasks_max = t;
+            }
+            if let Some(w) = watchdog_secs {
+                spec.watchdog_secs = w;
+            }
+
+            let rendered = match render_systemd_unit(&spec) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("systemd render error: {e}");
+                    return 1;
+                }
+            };
+            let written_path = if let Some(p) = out_file {
+                if let Err(e) = write_systemd_artifact_atomic(&p, rendered.as_bytes(), 0o644) {
+                    eprintln!("systemd render write error: {e}");
+                    return 3;
+                }
+                Some(p)
+            } else if let Some(dir) = out_dir {
+                let target = dir.join(&spec.unit_name);
+                if let Err(e) = write_systemd_artifact_atomic(&target, rendered.as_bytes(), 0o644) {
+                    eprintln!("systemd render write error: {e}");
+                    return 3;
+                }
+                Some(target)
+            } else {
+                None
+            };
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": SYSTEMD_UNIT_SCHEMA_V1,
+                        "service": spec.service.as_str(),
+                        "unit_name": spec.unit_name,
+                        "dry_run_only": true,
+                        "mutated_host_systemd": false,
+                        "sha256": sha256_hex(rendered.as_bytes()),
+                        "written_path": written_path.map(|p| p.display().to_string()),
+                        "unit_text": rendered,
+                    }))
+                    .unwrap()
+                );
+            } else if let Some(p) = written_path {
+                println!(
+                    "SYSTEMD_RENDERED service={} unit={} out={}",
+                    spec.service.as_str(),
+                    spec.unit_name,
+                    p.display()
+                );
+            } else {
+                print!("{rendered}");
+            }
+            0
+        }
+        "validate" => {
+            let mut service: Option<VeilLinuxService> = None;
+            let mut unit_file: Option<PathBuf> = None;
+            let mut run_analyze = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--systemd-analyze" => {
+                        run_analyze = true;
+                        i += 1;
+                    }
+                    flag @ ("--service" | "--unit-file") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--service" => match VeilLinuxService::parse(val) {
+                                Ok(s) => service = Some(s),
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            "--unit-file" => unit_file = Some(PathBuf::from(val)),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd validate option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(svc), Some(path)) = (service, unit_file) else {
+                eprintln!("--service and --unit-file are required for `systemd validate`");
+                return 2;
+            };
+            match validate_systemd_unit_file(&path, svc, run_analyze) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json()).unwrap()
+                        );
+                    } else if report.passed {
+                        println!(
+                            "SYSTEMD_VALID service={} analyze={}",
+                            report.service.as_str(),
+                            report.systemd_analyze.status
+                        );
+                    } else {
+                        eprintln!(
+                            "SYSTEMD_INVALID service={} errors={}",
+                            report.service.as_str(),
+                            report.errors.join("; ")
+                        );
+                    }
+                    if report.passed { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("systemd validate IO error: {e}");
+                    3
+                }
+            }
+        }
+        "pack" => {
+            let mut out_dir: Option<PathBuf> = None;
+            let mut services_csv: Option<String> = None;
+            let mut bin_dir = "/usr/local/bin".to_owned();
+            let mut svc_type = SystemdServiceType::Notify;
+            let mut dynamic_user = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--dynamic-user" => {
+                        dynamic_user = true;
+                        i += 1;
+                    }
+                    flag @ ("--out-dir" | "--services" | "--bin-dir" | "--type") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--out-dir" => out_dir = Some(PathBuf::from(val)),
+                            "--services" => services_csv = Some(val.clone()),
+                            "--bin-dir" => bin_dir = val.clone(),
+                            "--type" => match SystemdServiceType::parse(val) {
+                                Ok(t) => svc_type = t,
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd pack option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(dir) = out_dir else {
+                eprintln!("--out-dir DIR is required for `systemd pack`");
+                return 2;
+            };
+            let services: Vec<VeilLinuxService> = match services_csv {
+                Some(csv) => {
+                    let mut list = Vec::new();
+                    for raw in csv.split(',').filter(|s| !s.trim().is_empty()) {
+                        match VeilLinuxService::parse(raw) {
+                            Ok(s) => list.push(s),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return 2;
+                            }
+                        }
+                    }
+                    if list.is_empty() {
+                        eprintln!("--services must list at least one service");
+                        return 2;
+                    }
+                    list
+                }
+                None => VeilLinuxService::all().to_vec(),
+            };
+            let mut specs = Vec::with_capacity(services.len());
+            for svc in services {
+                let mut sp = SystemdUnitSpec::default_for_with_bin_dir(svc, &bin_dir);
+                sp.service_type = svc_type;
+                if dynamic_user {
+                    sp.dynamic_user = true;
+                    sp.user = None;
+                    sp.group = None;
+                }
+                specs.push(sp);
+            }
+            match pack_systemd_units(&dir, &specs) {
+                Ok(manifest) => {
+                    if json_out {
+                        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+                    } else {
+                        println!(
+                            "SYSTEMD_PACKED units={} out_dir={} dry_run_only=true",
+                            specs.len(),
+                            dir.display()
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("systemd pack error: {e}");
+                    3
+                }
+            }
+        }
+        "notify" => {
+            let mut state: Option<String> = None;
+            let mut socket_override: Option<String> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--ready" => {
+                        state = Some(SD_NOTIFY_READY.to_owned());
+                        i += 1;
+                    }
+                    "--watchdog" => {
+                        state = Some(SD_NOTIFY_WATCHDOG.to_owned());
+                        i += 1;
+                    }
+                    "--stopping" => {
+                        state = Some(SD_NOTIFY_STOPPING.to_owned());
+                        i += 1;
+                    }
+                    flag @ ("--state" | "--socket") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--state" => state = Some(val.clone()),
+                            "--socket" => socket_override = Some(val.clone()),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown systemd notify option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(payload) = state else {
+                eprintln!(
+                    "systemd notify requires one of --state STATE, --ready, --watchdog, or --stopping"
+                );
+                return 2;
+            };
+            let res = match &socket_override {
+                Some(spec) => sd_notify_with_socket(Some(spec.as_str()), &payload),
+                None => sd_notify(&payload),
+            };
+            match res {
+                Ok(delivered) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "delivered": delivered,
+                                "payload_bytes": payload.len(),
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("SD_NOTIFY delivered={delivered} bytes={}", payload.len());
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("sd_notify error: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown systemd subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn load_secret_key_0600_safe(path: &Path) -> Result<ed25519_dalek::SigningKey, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular secret key file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    if (fmeta.permissions().mode() & 0o777) != 0o600 {
+        return Err(format!(
+            "secret key file {} must have 0600 permissions (got {:04o})",
+            path.display(),
+            fmeta.permissions().mode() & 0o777
+        ));
+    }
+    if fmeta.len() > 1024 {
+        return Err(format!(
+            "secret key file {} exceeds 1024 B limit",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(1025)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > 1024 {
+        buf.fill(0);
+        std::hint::black_box(&mut buf);
+        return Err(format!(
+            "secret key file {} exceeds 1024 B limit",
+            path.display()
+        ));
+    }
+    let decoded = std::str::from_utf8(&buf)
+        .map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
+        .and_then(|s| hex_decode(s.trim()));
+    buf.fill(0);
+    std::hint::black_box(&mut buf);
+    let mut raw = decoded?;
+    if raw.len() != 32 {
+        raw.fill(0);
+        std::hint::black_box(&mut raw);
+        return Err("expected 32-byte (64-hex) Ed25519 secret seed".to_owned());
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    raw.fill(0);
+    std::hint::black_box(&mut raw);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&arr);
+    arr.fill(0);
+    std::hint::black_box(&mut arr);
+    Ok(sk)
+}
+
+fn load_public_key_regular(path: &Path) -> Result<ed25519_dalek::VerifyingKey, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular public key file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !fmeta.is_file() || fmeta.len() > 1024 {
+        return Err(format!("invalid public key file {}", path.display()));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(1025)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > 1024 {
+        return Err(format!("public key file {} exceeds 1024 B", path.display()));
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("UTF-8 {}: {e}", path.display()))?;
+    let raw = hex_decode(text.trim())?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "expected 32-byte (64-hex) Ed25519 public key".to_owned())?;
+    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+        .map_err(|_| "invalid Ed25519 public key".to_owned())
+}
+
+fn cmd_ab_deploy(args: &[String]) -> i32 {
+    use resilience::ab_deploy_ops::{
+        DEFAULT_HEALTH_TIMEOUT_MS, deploy_candidate_with_options, init_ab_root,
+        load_ab_deploy_state,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("ab-deploy subcommand required: init | apply | status");
+        return 2;
+    };
+
+    match sub {
+        "init" => {
+            let mut root: Option<PathBuf> = None;
+            let mut bin_name: Option<String> = None;
+            let mut binary: Option<PathBuf> = None;
+            let mut version: Option<String> = None;
+            let mut expected_sha256: Option<String> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--root" | "--name" | "--binary" | "--version"
+                    | "--expected-sha256") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--root" => root = Some(PathBuf::from(val)),
+                            "--name" => bin_name = Some(val.clone()),
+                            "--binary" => binary = Some(PathBuf::from(val)),
+                            "--version" => version = Some(val.clone()),
+                            "--expected-sha256" => expected_sha256 = Some(val.clone()),
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy init option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(root), Some(name), Some(bin), Some(ver), Some(sha)) =
+                (root, bin_name, binary, version, expected_sha256)
+            else {
+                eprintln!(
+                    "ab-deploy init requires --root, --name, --binary, --version, and --expected-sha256"
+                );
+                return 2;
+            };
+            match init_ab_root(&root, &name, &bin, &ver, &sha) {
+                Ok(state) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&state.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "AB_DEPLOY_INIT slot={} version={} sha256={}",
+                            state.active_slot.as_str(),
+                            state.active_version,
+                            state.active_sha256
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy init error: {e}");
+                    3
+                }
+            }
+        }
+        "apply" => {
+            let mut root: Option<PathBuf> = None;
+            let mut bin_name: Option<String> = None;
+            let mut binary: Option<PathBuf> = None;
+            let mut version: Option<String> = None;
+            let mut expected_sha256: Option<String> = None;
+            let mut health_args: Vec<String> = Vec::new();
+            let mut timeout_ms: u64 = DEFAULT_HEALTH_TIMEOUT_MS;
+            let mut clear_boot_loop = false;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--clear-boot-loop" => {
+                        clear_boot_loop = true;
+                        i += 1;
+                    }
+                    flag @ ("--root" | "--name" | "--binary" | "--version"
+                    | "--expected-sha256" | "--health-arg" | "--timeout-ms") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--root" => root = Some(PathBuf::from(val)),
+                            "--name" => bin_name = Some(val.clone()),
+                            "--binary" => binary = Some(PathBuf::from(val)),
+                            "--version" => version = Some(val.clone()),
+                            "--expected-sha256" => expected_sha256 = Some(val.clone()),
+                            "--health-arg" => health_args.push(val.clone()),
+                            "--timeout-ms" => match val.parse::<u64>() {
+                                Ok(ms) => timeout_ms = ms,
+                                Err(_) => {
+                                    eprintln!("invalid --timeout-ms: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy apply option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(root), Some(name), Some(bin), Some(ver), Some(sha)) =
+                (root, bin_name, binary, version, expected_sha256)
+            else {
+                eprintln!(
+                    "ab-deploy apply requires --root, --name, --binary, --version, and --expected-sha256"
+                );
+                return 2;
+            };
+            if health_args.is_empty() {
+                health_args.push("--version".to_owned());
+            }
+            match deploy_candidate_with_options(
+                &root,
+                &name,
+                &bin,
+                &ver,
+                &sha,
+                &health_args,
+                timeout_ms,
+                clear_boot_loop,
+            ) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json_value()).unwrap()
+                        );
+                    } else if report.deployed {
+                        println!(
+                            "AB_DEPLOY_APPLIED slot={} version={} duration_ms={}",
+                            report.active_slot.as_str(),
+                            report.active_version,
+                            report.total_duration_ms
+                        );
+                    } else {
+                        eprintln!(
+                            "AB_DEPLOY_ROLLED_BACK active_slot={} active_version={} rollback_ms={} reason={}",
+                            report.active_slot.as_str(),
+                            report.active_version,
+                            report.rollback_duration_ms.unwrap_or(0),
+                            report.failure_reason.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    if report.deployed && !report.rolled_back {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy apply error: {e}");
+                    if e.contains("boot_loop_circuit_breaker_tripped") {
+                        1
+                    } else {
+                        3
+                    }
+                }
+            }
+        }
+        "status" => {
+            let mut root: Option<PathBuf> = None;
+            let mut json_out = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--root" => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for --root");
+                            return 2;
+                        };
+                        root = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown ab-deploy status option: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(root) = root else {
+                eprintln!("ab-deploy status requires --root DIR");
+                return 2;
+            };
+            match load_ab_deploy_state(&root) {
+                Ok(state) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&state.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "AB_DEPLOY_STATUS slot={} version={} rollbacks={} consecutive={} boot_loop_tripped={}",
+                            state.active_slot.as_str(),
+                            state.active_version,
+                            state.rollback_count,
+                            state.consecutive_rollbacks,
+                            state.boot_loop_tripped
+                        );
+                    }
+                    if state.boot_loop_tripped { 1 } else { 0 }
+                }
+                Err(e) => {
+                    eprintln!("ab-deploy status error: {e}");
+                    3
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown ab-deploy subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn cmd_dr(args: &[String]) -> i32 {
+    use resilience::dr_ops::{
+        DrBundleCreateRequest, create_dr_bundle, execute_dr_drill, write_dr_atomic_0600,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("dr subcommand required: create-bundle | execute-drill");
+        return 2;
+    };
+
+    let default_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    match sub {
+        "create-bundle" => {
+            let mut bundle_id: Option<String> = None;
+            let mut source_host_id: Option<String> = None;
+            let mut policy_sha256: Option<String> = None;
+            let mut audit_tip_sha256: Option<String> = None;
+            let mut audit_seq: Option<u64> = None;
+            let mut trust_epoch: Option<u64> = None;
+            let mut lost_device_id: Option<String> = None;
+            let mut lost_key_id: Option<String> = None;
+            let mut lost_public_hex_file: Option<PathBuf> = None;
+            let mut lost_public_hex: Option<String> = None;
+            let mut authority_key_id: Option<String> = None;
+            let mut authority_secret_file: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--bundle-id"
+                    | "--source-host-id"
+                    | "--policy-sha256"
+                    | "--audit-tip-sha256"
+                    | "--audit-seq"
+                    | "--trust-epoch"
+                    | "--lost-device-id"
+                    | "--lost-key-id"
+                    | "--lost-public-hex-file"
+                    | "--lost-public-hex"
+                    | "--authority-key-id"
+                    | "--authority-secret-hex-file"
+                    | "--out"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--bundle-id" => bundle_id = Some(val.clone()),
+                            "--source-host-id" => source_host_id = Some(val.clone()),
+                            "--policy-sha256" => policy_sha256 = Some(val.clone()),
+                            "--audit-tip-sha256" => audit_tip_sha256 = Some(val.clone()),
+                            "--audit-seq" => match val.parse::<u64>() {
+                                Ok(n) => audit_seq = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --audit-seq: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--trust-epoch" => match val.parse::<u64>() {
+                                Ok(n) => trust_epoch = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --trust-epoch: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--lost-device-id" => lost_device_id = Some(val.clone()),
+                            "--lost-key-id" => lost_key_id = Some(val.clone()),
+                            "--lost-public-hex-file" => {
+                                lost_public_hex_file = Some(PathBuf::from(val));
+                            }
+                            "--lost-public-hex" => lost_public_hex = Some(val.clone()),
+                            "--authority-key-id" => authority_key_id = Some(val.clone()),
+                            "--authority-secret-hex-file" => {
+                                authority_secret_file = Some(PathBuf::from(val));
+                            }
+                            "--out" => out = Some(PathBuf::from(val)),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr create-bundle option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let lost_pk = match (lost_public_hex, lost_public_hex_file) {
+                (Some(h), None) => h.trim().to_owned(),
+                (None, Some(p)) => match load_public_key_regular(&p) {
+                    Ok(vk) => hex_encode(vk.as_bytes()),
+                    Err(e) => {
+                        eprintln!("dr create-bundle error: {e}");
+                        return 3;
+                    }
+                },
+                _ => {
+                    eprintln!(
+                        "dr create-bundle requires exactly one of --lost-public-hex-file or --lost-public-hex"
+                    );
+                    return 2;
+                }
+            };
+            let (
+                Some(bundle_id),
+                Some(source_host_id),
+                Some(policy_sha256),
+                Some(audit_tip_sha256),
+                Some(audit_seq),
+                Some(trust_epoch),
+                Some(lost_device_id),
+                Some(lost_key_id),
+                Some(authority_key_id),
+                Some(auth_sk_path),
+                Some(out_path),
+            ) = (
+                bundle_id,
+                source_host_id,
+                policy_sha256,
+                audit_tip_sha256,
+                audit_seq,
+                trust_epoch,
+                lost_device_id,
+                lost_key_id,
+                authority_key_id,
+                authority_secret_file,
+                out,
+            )
+            else {
+                eprintln!("missing required arguments for `dr create-bundle`");
+                return 2;
+            };
+
+            let auth_sk = match load_secret_key_0600_safe(&auth_sk_path) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr create-bundle key error: {e}");
+                    return 3;
+                }
+            };
+            let req = DrBundleCreateRequest {
+                bundle_id,
+                created_at_unix: now_unix.unwrap_or_else(default_now),
+                source_host_id,
+                policy_sha256,
+                audit_chain_tip_sha256: audit_tip_sha256,
+                audit_chain_seq: audit_seq,
+                trust_bundle_epoch: trust_epoch,
+                lost_device_id,
+                lost_key_id,
+                lost_public_key_hex: lost_pk,
+                authority_key_id,
+            };
+            match create_dr_bundle(req, &auth_sk, &out_path) {
+                Ok(bundle) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&bundle.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DR_BUNDLE_CREATED id={} source_host={} epoch={} lost_key={}",
+                            bundle.bundle_id,
+                            bundle.source_host_id,
+                            bundle.trust_bundle_epoch,
+                            bundle.lost_key_id
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("dr create-bundle error: {e}");
+                    3
+                }
+            }
+        }
+        "execute-drill" => {
+            let mut bundle_path: Option<PathBuf> = None;
+            let mut auth_pub_file: Option<PathBuf> = None;
+            let mut target_host_id: Option<String> = None;
+            let mut target_state_dir: Option<PathBuf> = None;
+            let mut new_key_id: Option<String> = None;
+            let mut new_secret_file: Option<PathBuf> = None;
+            let mut lost_secret_file: Option<PathBuf> = None;
+            let mut audit_ledger_file: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--bundle"
+                    | "--authority-public-hex-file"
+                    | "--target-host-id"
+                    | "--target-state-dir"
+                    | "--new-key-id"
+                    | "--new-secret-hex-file"
+                    | "--lost-secret-hex-file"
+                    | "--audit-ledger"
+                    | "--out"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--bundle" => bundle_path = Some(PathBuf::from(val)),
+                            "--authority-public-hex-file" => {
+                                auth_pub_file = Some(PathBuf::from(val));
+                            }
+                            "--target-host-id" => target_host_id = Some(val.clone()),
+                            "--target-state-dir" => target_state_dir = Some(PathBuf::from(val)),
+                            "--new-key-id" => new_key_id = Some(val.clone()),
+                            "--new-secret-hex-file" => new_secret_file = Some(PathBuf::from(val)),
+                            "--lost-secret-hex-file" => lost_secret_file = Some(PathBuf::from(val)),
+                            "--audit-ledger" => audit_ledger_file = Some(PathBuf::from(val)),
+                            "--out" => out = Some(PathBuf::from(val)),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr execute-drill option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let (
+                Some(bundle_path),
+                Some(auth_pub_file),
+                Some(target_host_id),
+                Some(target_state_dir),
+                Some(new_key_id),
+                Some(new_secret_file),
+                Some(lost_secret_file),
+            ) = (
+                bundle_path,
+                auth_pub_file,
+                target_host_id,
+                target_state_dir,
+                new_key_id,
+                new_secret_file,
+                lost_secret_file,
+            )
+            else {
+                eprintln!("missing required arguments for `dr execute-drill`");
+                return 2;
+            };
+
+            let auth_vk = match load_public_key_regular(&auth_pub_file) {
+                Ok(vk) => vk,
+                Err(e) => {
+                    eprintln!("dr execute-drill authority key error: {e}");
+                    return 3;
+                }
+            };
+            let new_sk = match load_secret_key_0600_safe(&new_secret_file) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr execute-drill replacement key error: {e}");
+                    return 3;
+                }
+            };
+            let lost_sk = match load_secret_key_0600_safe(&lost_secret_file) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr execute-drill lost key probe error: {e}");
+                    return 3;
+                }
+            };
+
+            match execute_dr_drill(
+                &bundle_path,
+                &auth_vk,
+                &target_host_id,
+                &target_state_dir,
+                &new_key_id,
+                &new_sk,
+                &lost_sk,
+                now_unix.unwrap_or_else(default_now),
+                audit_ledger_file.as_deref(),
+            ) {
+                Ok(report) => {
+                    let serialized = serde_json::to_string_pretty(&report.to_json_value()).unwrap();
+                    if let Some(out_path) = out
+                        && let Err(e) =
+                            write_dr_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())
+                    {
+                        eprintln!("dr execute-drill write --out error: {e}");
+                        return 3;
+                    }
+                    if json_out {
+                        println!("{serialized}");
+                    } else {
+                        println!(
+                            "DR_DRILL_PASS target={} epoch={} mode={} lost_rejected={} new_accepted={} rpo_secs={} rto_ms={}",
+                            report.target_host_id,
+                            report.restored_trust_epoch,
+                            report.audit_verification_mode,
+                            report.lost_key_rejected,
+                            report.new_key_accepted,
+                            report.rpo_secs,
+                            report.rto_ms
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("dr execute-drill failed: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown dr subcommand: {other}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -2988,7 +4184,10 @@ fn main() {
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("microvm-bench") => cmd_microvm_bench(&args[1..]),
         Some("lan-boundary") => cmd_lan_boundary(&args[1..]),
+        Some("systemd") => cmd_systemd(&args[1..]),
         Some("upgrade-check") => cmd_upgrade_check(&args[1..]),
+        Some("ab-deploy") => cmd_ab_deploy(&args[1..]),
+        Some("dr") => cmd_dr(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
@@ -3008,4 +4207,417 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(all(test, unix))]
+mod cli_systemd_tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn cli_systemd_render_validate_pack_and_notify_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "veil-resilience-systemd-cli-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unit_out = dir.join("veil-proxy.service");
+        assert_eq!(
+            cmd_systemd(&[
+                "render".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--out".into(),
+                unit_out.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            cmd_systemd(&[
+                "validate".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--unit-file".into(),
+                unit_out.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        // Reject root user via CLI render and reject /etc/systemd/system via CLI pack.
+        assert_eq!(
+            cmd_systemd(&[
+                "render".into(),
+                "--service".into(),
+                "veil-proxy".into(),
+                "--user".into(),
+                "root".into(),
+            ]),
+            1
+        );
+        assert_eq!(
+            cmd_systemd(&[
+                "pack".into(),
+                "--out-dir".into(),
+                "/etc/systemd/system".into(),
+            ]),
+            3
+        );
+
+        let pack_dir = dir.join("packed");
+        assert_eq!(
+            cmd_systemd(&[
+                "pack".into(),
+                "--out-dir".into(),
+                pack_dir.display().to_string(),
+                "--dynamic-user".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert!(pack_dir.join("systemd-pack-manifest.json").is_file());
+        assert!(pack_dir.join("veil-warden.service").is_file());
+
+        let sock = dir.join("notify.sock");
+        let rx = UnixDatagram::bind(&sock).unwrap();
+        assert_eq!(
+            cmd_systemd(&[
+                "notify".into(),
+                "--ready".into(),
+                "--socket".into(),
+                sock.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let mut buf = [0u8; 32];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cli_lv66_ab_deploy_and_dr_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &[u8]) -> String {
+        let tmp = path.with_extension("tmp");
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(&tmp)
+            .unwrap();
+        f.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        f.write_all(body).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        fs::rename(&tmp, path).unwrap();
+        sha256_hex(body)
+    }
+
+    #[test]
+    fn cli_ab_deploy_and_dr_drill_end_to_end() {
+        let base = std::env::temp_dir().join(format!("veil-lv66-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Part 1: A/B deploy CLI init -> apply -> rollback -> status -> clear-boot-loop.
+        let ab_root = base.join("ab-root");
+        let bin_v1 = base.join("svc-v1");
+        let sha_v1 = write_exec(&bin_v1, b"#!/bin/sh\nexit 0\n");
+        let bin_v2 = base.join("svc-v2");
+        let sha_v2 = write_exec(&bin_v2, b"#!/bin/sh\nexit 0\n");
+        let bin_bad = base.join("svc-bad");
+        let sha_bad = write_exec(&bin_bad, b"#!/bin/sh\nexit 1\n");
+
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "init".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v1.display().to_string(),
+                "--version".into(),
+                "0.24.0".into(),
+                "--expected-sha256".into(),
+                sha_v1,
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "apply".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v2.display().to_string(),
+                "--version".into(),
+                "0.24.1".into(),
+                "--expected-sha256".into(),
+                sha_v2.clone(),
+                "--timeout-ms".into(),
+                "1000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // 3 consecutive failed deploys trip the boot-loop circuit breaker (exit code 1).
+        for attempt in 1..=3 {
+            assert_eq!(
+                cmd_ab_deploy(&[
+                    "apply".into(),
+                    "--root".into(),
+                    ab_root.display().to_string(),
+                    "--name".into(),
+                    "veil-svc".into(),
+                    "--binary".into(),
+                    bin_bad.display().to_string(),
+                    "--version".into(),
+                    format!("0.24.2-bad{attempt}"),
+                    "--expected-sha256".into(),
+                    sha_bad.clone(),
+                    "--timeout-ms".into(),
+                    "1000".into(),
+                    "--json".into(),
+                ]),
+                1
+            );
+        }
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "status".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--json".into(),
+            ]),
+            1
+        );
+        // Clear boot-loop and redeploy clean binary.
+        assert_eq!(
+            cmd_ab_deploy(&[
+                "apply".into(),
+                "--root".into(),
+                ab_root.display().to_string(),
+                "--name".into(),
+                "veil-svc".into(),
+                "--binary".into(),
+                bin_v2.display().to_string(),
+                "--version".into(),
+                "0.24.3".into(),
+                "--expected-sha256".into(),
+                sha_v2,
+                "--clear-boot-loop".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        // Part 2: DR CLI create-bundle -> execute-drill + tamper failure.
+        let auth_sk_file = base.join("auth.sk");
+        let auth_pk_file = base.join("auth.pk");
+        let lost_sk_file = base.join("lost.sk");
+        let lost_pk_file = base.join("lost.pk");
+        let new_sk_file = base.join("new.sk");
+        let new_pk_file = base.join("new.pk");
+
+        for (sk_p, pk_p) in [
+            (&auth_sk_file, &auth_pk_file),
+            (&lost_sk_file, &lost_pk_file),
+            (&new_sk_file, &new_pk_file),
+        ] {
+            assert_eq!(
+                cmd_keygen(&[
+                    "--seed-out".into(),
+                    sk_p.display().to_string(),
+                    "--pub-out".into(),
+                    pk_p.display().to_string(),
+                ]),
+                0
+            );
+        }
+
+        let bundle_out = base.join("dr-bundle.json");
+        assert_eq!(
+            cmd_dr(&[
+                "create-bundle".into(),
+                "--bundle-id".into(),
+                "dr-cli-01".into(),
+                "--source-host-id".into(),
+                "mac-mini-hub".into(),
+                "--policy-sha256".into(),
+                "a".repeat(64),
+                "--audit-tip-sha256".into(),
+                "b".repeat(64),
+                "--audit-seq".into(),
+                "108".into(),
+                "--trust-epoch".into(),
+                "4".into(),
+                "--lost-device-id".into(),
+                "lost-laptop-1".into(),
+                "--lost-key-id".into(),
+                "lost-k4".into(),
+                "--lost-public-hex-file".into(),
+                lost_pk_file.display().to_string(),
+                "--authority-key-id".into(),
+                "hub-auth-1".into(),
+                "--authority-secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--out".into(),
+                bundle_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        let restored_dir = base.join("dr-restored");
+        let drill_report_out = base.join("dr-report.json");
+        assert_eq!(
+            cmd_dr(&[
+                "execute-drill".into(),
+                "--bundle".into(),
+                bundle_out.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--target-host-id".into(),
+                "linux-standby-1".into(),
+                "--target-state-dir".into(),
+                restored_dir.display().to_string(),
+                "--new-key-id".into(),
+                "standby-k5".into(),
+                "--new-secret-hex-file".into(),
+                new_sk_file.display().to_string(),
+                "--lost-secret-hex-file".into(),
+                lost_sk_file.display().to_string(),
+                "--out".into(),
+                drill_report_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000020".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let rep_val = read_json(&drill_report_out).unwrap();
+        assert_eq!(rep_val["restored_ok"], json!(true));
+        assert_eq!(rep_val["lost_key_rejected"], json!(true));
+        assert_eq!(rep_val["new_key_accepted"], json!(true));
+        assert_eq!(rep_val["audit_chain_intact"], json!(true));
+        assert_eq!(rep_val["audit_verification_mode"], json!("anchor_only"));
+        assert_eq!(rep_val["secret_leaked_bytes"], json!(0));
+        assert_eq!(rep_val["rpo_secs"], json!(20));
+
+        // Verify `--audit-ledger` CLI mode with a real hash-chained WORM ledger (`veil-arena-ledger-v1`).
+        let worm_ledger = base.join("worm-ledger.jsonl");
+        let auth_signer = SignerBackend::from_seed_file(&auth_sk_file).unwrap();
+        let l_e1 = append_ledger_entry(
+            &worm_ledger,
+            "hub-auth-1",
+            &auth_signer,
+            "run-dr-1",
+            "linux-stack-oversight",
+            "s0_baseline:none",
+            "pass",
+            &"c".repeat(64),
+            &"d".repeat(64),
+        )
+        .unwrap();
+        let l_e2 = append_ledger_entry(
+            &worm_ledger,
+            "hub-auth-1",
+            &auth_signer,
+            "run-dr-2",
+            "linux-stack-oversight",
+            "s0_baseline:none",
+            "pass",
+            &"e".repeat(64),
+            &"f".repeat(64),
+        )
+        .unwrap();
+        let bundle_ledger_out = base.join("dr-bundle-ledger.json");
+        assert_eq!(
+            cmd_dr(&[
+                "create-bundle".into(),
+                "--bundle-id".into(),
+                "dr-cli-02".into(),
+                "--source-host-id".into(),
+                "mac-mini-hub".into(),
+                "--policy-sha256".into(),
+                "a".repeat(64),
+                "--audit-tip-sha256".into(),
+                l_e2.entry_sha256,
+                "--audit-seq".into(),
+                "2".into(),
+                "--trust-epoch".into(),
+                "5".into(),
+                "--lost-device-id".into(),
+                "lost-laptop-1".into(),
+                "--lost-key-id".into(),
+                "lost-k4".into(),
+                "--lost-public-hex-file".into(),
+                lost_pk_file.display().to_string(),
+                "--authority-key-id".into(),
+                "hub-auth-1".into(),
+                "--authority-secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--out".into(),
+                bundle_ledger_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ]),
+            0
+        );
+        let restored_ledger_dir = base.join("dr-restored-ledger");
+        let drill_ledger_rep_out = base.join("dr-report-ledger.json");
+        assert_eq!(
+            cmd_dr(&[
+                "execute-drill".into(),
+                "--bundle".into(),
+                bundle_ledger_out.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--target-host-id".into(),
+                "linux-standby-2".into(),
+                "--target-state-dir".into(),
+                restored_ledger_dir.display().to_string(),
+                "--new-key-id".into(),
+                "standby-k6".into(),
+                "--new-secret-hex-file".into(),
+                new_sk_file.display().to_string(),
+                "--lost-secret-hex-file".into(),
+                lost_sk_file.display().to_string(),
+                "--audit-ledger".into(),
+                worm_ledger.display().to_string(),
+                "--out".into(),
+                drill_ledger_rep_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000025".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let rep_ledger_val = read_json(&drill_ledger_rep_out).unwrap();
+        assert_eq!(
+            rep_ledger_val["audit_verification_mode"],
+            json!("ledger_verified")
+        );
+        assert_eq!(rep_ledger_val["audit_entries_lost"], json!(0));
+        let _ = l_e1;
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

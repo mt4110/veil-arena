@@ -1,21 +1,37 @@
 //! Lightweight Pure-Rust unified L1-L7 observability & short-TTL exception CLI (`veil-status`).
 
+#[allow(dead_code)]
+#[path = "../resilience/ab_deploy_ops.rs"]
+mod ab_deploy_ops;
+#[path = "../resilience/breakglass_ops.rs"]
+mod breakglass_ops;
 #[path = "../resilience/deadman_ops.rs"]
 mod deadman_ops;
+#[allow(dead_code)]
+#[path = "../resilience/dr_ops.rs"]
+mod dr_ops;
 #[path = "../resilience/home_bridge.rs"]
 mod home_bridge;
 #[path = "../resilience/status_ops.rs"]
 mod status_ops;
 
+use ab_deploy_ops::AbDeployStateV1;
+use breakglass_ops::{
+    BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
+    BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state_with_pin,
+    load_breakglass_ledger, open_breakglass, revoke_breakglass, verify_breakglass_grant,
+};
 use deadman_ops::{
     DeadmanEvaluation, DeadmanHeartbeatV1, DeadmanState, FlapController, HeartbeatIssueRequest,
     build_zero_secret_alert, evaluate_deadman_heartbeat, issue_deadman_heartbeat,
     post_webhook_alert,
 };
+use dr_ops::DrDrillReportV1;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use home_bridge::{
-    HomeBridgeExportOptions, HomeBridgeSnapshotV1, export_home_bridge_snapshot,
-    validate_home_bridge_snapshot,
+    BridgeAbDeploySummary, BridgeBreakGlassSummary, BridgeDrSummary, BridgeSlaSummary,
+    HomeBridgeExportOptions, HomeBridgeSnapshotV1, HomeBridgeTelemetryV1_1,
+    export_home_bridge_snapshot, export_home_bridge_snapshot_v1_1, validate_home_bridge_snapshot,
 };
 use status_ops::{
     LayerHealth, MAX_STATE_FILE_BYTES, TempExceptionGrant, TempExceptionIssueRequest,
@@ -44,6 +60,9 @@ Usage:
   veil-status --version | -V
   veil-status check --state-dir PATH [--json] [--now-unix TS]
   veil-status bridge export --state-dir PATH --host-id ID --release-version VER --binary-sha256 HEX
+                        [--schema-v1-1] [--breakglass-ledger PATH] [--breakglass-public-hex-file PATH]
+                        [--breakglass-min-seq N] [--breakglass-expected-tip-sha256 HEX64]
+                        [--ab-state PATH] [--dr-report PATH] [--sla-json PATH]
                         [--secret-hex-file PATH] [--out PATH] [--now-unix TS]
   veil-status bridge validate --input PATH (--public-hex-file PATH | --allow-unsigned)
                         [--max-age-secs SECS] [--now-unix TS] [--json]
@@ -59,6 +78,16 @@ Usage:
                         --secret-hex-file PATH --out PATH [--log-jsonl PATH] [--now-unix TS]
   veil-status exception verify --grant PATH --public-hex-file PATH
                         --layer L1..L7 --scope SCOPE [--now-unix TS] [--json]
+  veil-status breakglass open --id ID --layer L1..L7 --scope SCOPE --reason REASON
+                        --ttl-secs 1..900 --key-id ID --secret-hex-file PATH
+                        --ledger PATH [--out PATH] [--now-unix TS] [--json]
+  veil-status breakglass revoke --id ID --reason REASON --key-id ID
+                        --secret-hex-file PATH --ledger PATH [--now-unix TS] [--json]
+  veil-status breakglass status --ledger PATH --public-hex-file PATH
+                        [--grant PATH --layer L1..L7 --scope SCOPE] [--min-seq N]
+                        [--expected-tip-sha256 HEX64] [--now-unix TS] [--json]
+  veil-status breakglass audit --ledger PATH --public-hex-file PATH [--min-seq N]
+                        [--expected-tip-sha256 HEX64] [--now-unix TS] [--json]
 
 Snapshot Boundaries:
   `check` and `bridge export` inspect local state files under --state-dir and do not probe
@@ -297,6 +326,14 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let mut release_version: Option<String> = None;
                     let mut binary_sha256: Option<String> = None;
                     let mut secret_hex_file: Option<PathBuf> = None;
+                    let mut schema_v1_1 = false;
+                    let mut breakglass_ledger: Option<PathBuf> = None;
+                    let mut breakglass_pub_file: Option<PathBuf> = None;
+                    let mut breakglass_min_seq: Option<u64> = None;
+                    let mut breakglass_expected_tip: Option<String> = None;
+                    let mut ab_state_file: Option<PathBuf> = None;
+                    let mut dr_report_file: Option<PathBuf> = None;
+                    let mut sla_json_file: Option<PathBuf> = None;
                     let mut out: Option<PathBuf> = None;
                     let mut now_unix: Option<u64> = None;
                     let mut i = 2;
@@ -321,6 +358,47 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                     "--secret-hex-file",
                                 )?));
                             }
+                            "--schema-v1-1" => schema_v1_1 = true,
+                            "--breakglass-ledger" => {
+                                breakglass_ledger = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-ledger",
+                                )?));
+                            }
+                            "--breakglass-public-hex-file" => {
+                                breakglass_pub_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-public-hex-file",
+                                )?));
+                            }
+                            "--breakglass-min-seq" => {
+                                breakglass_min_seq = Some(
+                                    next_arg(&args, &mut i, "--breakglass-min-seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --breakglass-min-seq".to_owned())?,
+                                );
+                            }
+                            "--breakglass-expected-tip-sha256" => {
+                                breakglass_expected_tip = Some(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--breakglass-expected-tip-sha256",
+                                )?);
+                            }
+                            "--ab-state" => {
+                                ab_state_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--ab-state")?));
+                            }
+                            "--dr-report" => {
+                                dr_report_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--dr-report")?));
+                            }
+                            "--sla-json" => {
+                                sla_json_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--sla-json")?));
+                            }
                             "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
                             "--now-unix" => {
                                 now_unix = Some(
@@ -333,6 +411,28 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         }
                         i += 1;
                     }
+                    if !schema_v1_1
+                        && (breakglass_ledger.is_some()
+                            || breakglass_pub_file.is_some()
+                            || breakglass_min_seq.is_some()
+                            || breakglass_expected_tip.is_some()
+                            || ab_state_file.is_some()
+                            || dr_report_file.is_some()
+                            || sla_json_file.is_some())
+                    {
+                        return Err(
+                            "v1.1 telemetry flags (--breakglass-ledger, --breakglass-min-seq, --breakglass-expected-tip-sha256, --ab-state, --dr-report, --sla-json) require --schema-v1-1"
+                                .to_owned(),
+                        );
+                    }
+                    if breakglass_ledger.is_none()
+                        && (breakglass_min_seq.is_some() || breakglass_expected_tip.is_some())
+                    {
+                        return Err(
+                            "--breakglass-min-seq and --breakglass-expected-tip-sha256 require --breakglass-ledger"
+                                .to_owned(),
+                        );
+                    }
                     let dir = state_dir.ok_or_else(|| "--state-dir is required".to_owned())?;
                     let now = now_unix.unwrap_or_else(now_unix_secs);
                     let summary = inspect_stack_status(&dir, now)?;
@@ -340,19 +440,124 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                         Some(p) => Some(load_secret_signing_key(&p)?),
                         None => None,
                     };
-                    let snap = export_home_bridge_snapshot(
-                        &summary,
-                        HomeBridgeExportOptions {
-                            host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
-                            host_os: env::consts::OS.to_owned(),
-                            host_arch: env::consts::ARCH.to_owned(),
-                            release_version: release_version
-                                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
-                            binary_sha256: binary_sha256
-                                .ok_or_else(|| "--binary-sha256 is required".to_owned())?,
-                        },
-                        sk.as_ref(),
-                    )?;
+                    let export_opts = HomeBridgeExportOptions {
+                        host_id: host_id.ok_or_else(|| "--host-id is required".to_owned())?,
+                        host_os: env::consts::OS.to_owned(),
+                        host_arch: env::consts::ARCH.to_owned(),
+                        release_version: release_version
+                            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+                        binary_sha256: binary_sha256
+                            .ok_or_else(|| "--binary-sha256 is required".to_owned())?,
+                    };
+                    let snap = if schema_v1_1 {
+                        let breakglass = match breakglass_ledger {
+                            Some(bg_path) => {
+                                // Ensure regular non-symlink file exists first.
+                                let _ = read_regular_string_strict(&bg_path, MAX_STATE_FILE_BYTES)?;
+                                let bg_vk = match &breakglass_pub_file {
+                                    Some(pp) => {
+                                        let pk_raw =
+                                            read_regular_string_strict(pp, MAX_KEY_FILE_BYTES)?;
+                                        VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                                            .map_err(|_| "invalid Ed25519 public key".to_owned())?
+                                    }
+                                    None => sk.as_ref().map(SigningKey::verifying_key).ok_or_else(
+                                        || {
+                                            "--breakglass-ledger requires --breakglass-public-hex-file or --secret-hex-file"
+                                                .to_owned()
+                                        },
+                                    )?,
+                                };
+                                match load_breakglass_ledger(&bg_path, false).and_then(|entries| {
+                                    evaluate_breakglass_state_with_pin(
+                                        &entries,
+                                        &bg_vk,
+                                        now,
+                                        breakglass_min_seq,
+                                        breakglass_expected_tip.as_deref(),
+                                    )
+                                }) {
+                                    Ok(st) => Some(BridgeBreakGlassSummary {
+                                        active_count: st.active_count,
+                                        expired_count: st.expired_count,
+                                        revoked_count: st.revoked_count,
+                                        chain_valid: true,
+                                    }),
+                                    Err(e)
+                                        if breakglass_min_seq.is_some()
+                                            || breakglass_expected_tip.is_some() =>
+                                    {
+                                        return Err(format!(
+                                            "breakglass ledger pin verification failed: {e}"
+                                        ));
+                                    }
+                                    Err(_) => Some(BridgeBreakGlassSummary {
+                                        active_count: 0,
+                                        expired_count: 0,
+                                        revoked_count: 0,
+                                        chain_valid: false,
+                                    }),
+                                }
+                            }
+                            None => None,
+                        };
+                        let ab_deploy = match ab_state_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --ab-state JSON: {e}"))?;
+                                let st = AbDeployStateV1::from_json_value(&val)?;
+                                Some(BridgeAbDeploySummary {
+                                    active_slot: st.active_slot.as_str().to_owned(),
+                                    active_version: st.active_version,
+                                    rollback_count: st.rollback_count,
+                                    last_rollback_ms: st.last_rollback_ms,
+                                    boot_loop_guarded: st.max_consecutive_rollbacks > 0
+                                        && !st.boot_loop_tripped,
+                                })
+                            }
+                            None => None,
+                        };
+                        let dr = match dr_report_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --dr-report JSON: {e}"))?;
+                                let rep = DrDrillReportV1::from_json_value(&val)?;
+                                Some(BridgeDrSummary {
+                                    last_verified_unix: rep.verified_at_unix,
+                                    rpo_secs: rep.rpo_secs,
+                                    rto_ms: rep.rto_ms,
+                                    revoked_lost_key_rejected: rep.lost_key_rejected
+                                        && rep.restored_ok,
+                                })
+                            }
+                            None => None,
+                        };
+                        let sla = match sla_json_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --sla-json: {e}"))?;
+                                Some(BridgeSlaSummary::from_input_json_value(&val)?)
+                            }
+                            None => None,
+                        };
+                        export_home_bridge_snapshot_v1_1(
+                            &summary,
+                            export_opts,
+                            HomeBridgeTelemetryV1_1 {
+                                breakglass,
+                                ab_deploy,
+                                dr,
+                                sla,
+                                recovery_guide: None,
+                            },
+                            sk.as_ref(),
+                        )?
+                    } else {
+                        export_home_bridge_snapshot(&summary, export_opts, sk.as_ref())?
+                    };
                     let serialized = serde_json::to_string_pretty(&snap.to_json_value())
                         .map_err(|e| e.to_string())?;
                     if let Some(out_path) = out {
@@ -360,11 +565,15 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     } else {
                         println!("{serialized}");
                     }
-                    Ok(if snap.overall_health == LayerHealth::Healthy {
-                        0
-                    } else {
-                        1
-                    })
+                    Ok(
+                        if snap.overall_health == LayerHealth::Healthy
+                            && snap.breakglass.as_ref().is_none_or(|b| b.chain_valid)
+                        {
+                            0
+                        } else {
+                            1
+                        },
+                    )
                 }
                 "validate" => {
                     let mut input: Option<PathBuf> = None;
@@ -437,7 +646,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                             "{}",
                             serde_json::json!({
                                 "valid": res.is_ok(),
-                                "schema_version": home_bridge::BRIDGE_SCHEMA_V1,
+                                "schema_version": res
+                                    .as_ref()
+                                    .ok()
+                                    .map(|s| s.schema_version.as_str())
+                                    .unwrap_or(home_bridge::BRIDGE_SCHEMA_V1),
                                 "host_id": res.as_ref().ok().map(|s| s.host_id.as_str()),
                                 "overall_health": res.as_ref().ok().map(|s| s.overall_health.as_str()),
                                 "error": res.as_ref().err(),
@@ -957,6 +1170,373 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 _ => Err("exception subcommand must be `issue` or `verify`".to_owned()),
             }
         }
+        "breakglass" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "open" => {
+                    let mut id = None;
+                    let mut layer = None;
+                    let mut scope = None;
+                    let mut reason = None;
+                    let mut ttl_secs = None;
+                    let mut key_id = None;
+                    let mut secret_hex_file = None;
+                    let mut ledger = None;
+                    let mut out = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--id" => id = Some(next_arg(&args, &mut i, "--id")?),
+                            "--layer" => layer = Some(next_arg(&args, &mut i, "--layer")?),
+                            "--scope" => scope = Some(next_arg(&args, &mut i, "--scope")?),
+                            "--reason" => reason = Some(next_arg(&args, &mut i, "--reason")?),
+                            "--ttl-secs" => {
+                                ttl_secs = Some(
+                                    next_arg(&args, &mut i, "--ttl-secs")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --ttl-secs".to_owned())?,
+                                );
+                            }
+                            "--key-id" => key_id = Some(next_arg(&args, &mut i, "--key-id")?),
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => return Err(format!("unknown breakglass open flag: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let sk_path = secret_hex_file
+                        .ok_or_else(|| "--secret-hex-file is required".to_owned())?;
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    if let Some(out_path) = &out
+                        && let Ok(meta) = fs::symlink_metadata(out_path)
+                        && (meta.file_type().is_symlink() || !meta.is_file())
+                    {
+                        return Err(format!(
+                            "refusing symlink or non-regular output {}",
+                            out_path.display()
+                        ));
+                    }
+                    let sk = load_secret_signing_key(&sk_path)?;
+                    let (grant, audit_entry) = open_breakglass(
+                        &ledger_path,
+                        BreakGlassOpenRequest {
+                            grant_id: id.ok_or_else(|| "--id is required".to_owned())?,
+                            layer: layer.ok_or_else(|| "--layer is required".to_owned())?,
+                            scope: scope.ok_or_else(|| "--scope is required".to_owned())?,
+                            reason: reason.ok_or_else(|| "--reason is required".to_owned())?,
+                            ttl_secs: ttl_secs
+                                .ok_or_else(|| "--ttl-secs is required".to_owned())?,
+                            now_unix: now_unix.unwrap_or_else(now_unix_secs),
+                            key_id: key_id.ok_or_else(|| "--key-id is required".to_owned())?,
+                        },
+                        &sk,
+                    )?;
+                    if let Some(out_path) = out {
+                        let serialized = serde_json::to_string_pretty(&grant.to_json_value())
+                            .map_err(|e| e.to_string())?;
+                        write_atomic_0600(&out_path, format!("{serialized}\n").as_bytes())?;
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "grant": grant.to_json_value(),
+                                "audit_entry": audit_entry.to_json_value(),
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "BREAKGLASS_OPENED id={} layer={} scope={} expires_at={} seq={}",
+                            grant.grant_id,
+                            grant.layer,
+                            grant.scope,
+                            grant.expires_at_unix,
+                            audit_entry.seq
+                        );
+                    }
+                    Ok(0)
+                }
+                "revoke" => {
+                    let mut id = None;
+                    let mut reason = None;
+                    let mut key_id = None;
+                    let mut secret_hex_file = None;
+                    let mut ledger = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--id" => id = Some(next_arg(&args, &mut i, "--id")?),
+                            "--reason" => reason = Some(next_arg(&args, &mut i, "--reason")?),
+                            "--key-id" => key_id = Some(next_arg(&args, &mut i, "--key-id")?),
+                            "--secret-hex-file" => {
+                                secret_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--secret-hex-file",
+                                )?));
+                            }
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!("unknown breakglass revoke flag: {other}"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    let sk = load_secret_signing_key(
+                        &secret_hex_file
+                            .ok_or_else(|| "--secret-hex-file is required".to_owned())?,
+                    )?;
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    let audit_entry = revoke_breakglass(
+                        &ledger_path,
+                        BreakGlassRevokeRequest {
+                            grant_id: id.ok_or_else(|| "--id is required".to_owned())?,
+                            reason: reason.ok_or_else(|| "--reason is required".to_owned())?,
+                            now_unix: now_unix.unwrap_or_else(now_unix_secs),
+                            key_id: key_id.ok_or_else(|| "--key-id is required".to_owned())?,
+                        },
+                        &sk,
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "revoked": true,
+                                "audit_entry": audit_entry.to_json_value(),
+                            }))
+                            .map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "BREAKGLASS_REVOKED id={} seq={}",
+                            audit_entry.grant_id, audit_entry.seq
+                        );
+                    }
+                    Ok(0)
+                }
+                "status" | "audit" => {
+                    let is_audit = sub == "audit";
+                    let mut ledger = None;
+                    let mut pub_hex_file = None;
+                    let mut grant_file = None;
+                    let mut exp_layer = None;
+                    let mut exp_scope = None;
+                    let mut min_seq = None;
+                    let mut expected_tip_sha256 = None;
+                    let mut now_unix = None;
+                    let mut json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--ledger" => {
+                                ledger = Some(PathBuf::from(next_arg(&args, &mut i, "--ledger")?));
+                            }
+                            "--public-hex-file" => {
+                                pub_hex_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--public-hex-file",
+                                )?));
+                            }
+                            "--grant" if !is_audit => {
+                                grant_file =
+                                    Some(PathBuf::from(next_arg(&args, &mut i, "--grant")?));
+                            }
+                            "--layer" if !is_audit => {
+                                exp_layer = Some(next_arg(&args, &mut i, "--layer")?);
+                            }
+                            "--scope" if !is_audit => {
+                                exp_scope = Some(next_arg(&args, &mut i, "--scope")?);
+                            }
+                            "--min-seq" => {
+                                min_seq = Some(
+                                    next_arg(&args, &mut i, "--min-seq")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --min-seq".to_owned())?,
+                                );
+                            }
+                            "--expected-tip-sha256" => {
+                                expected_tip_sha256 =
+                                    Some(next_arg(&args, &mut i, "--expected-tip-sha256")?);
+                            }
+                            "--now-unix" => {
+                                now_unix = Some(
+                                    next_arg(&args, &mut i, "--now-unix")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                                );
+                            }
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!("unknown breakglass {sub} flag: {other}"));
+                            }
+                        }
+                        i += 1;
+                    }
+                    if grant_file.is_some() && (exp_layer.is_none() || exp_scope.is_none()) {
+                        return Err(
+                            "--grant requires --layer and --scope on `breakglass status`"
+                                .to_owned(),
+                        );
+                    }
+                    let ledger_path = ledger.ok_or_else(|| "--ledger is required".to_owned())?;
+                    let pk_path = pub_hex_file.ok_or_else(|| {
+                        "--public-hex-file is required (unsigned breakglass evaluation is forbidden)"
+                            .to_owned()
+                    })?;
+                    let pk_raw = read_regular_string_strict(&pk_path, MAX_KEY_FILE_BYTES)?;
+                    let vk = VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                        .map_err(|_| "invalid Ed25519 public key".to_owned())?;
+                    let now = now_unix.unwrap_or_else(now_unix_secs);
+
+                    let allow_missing =
+                        !is_audit && min_seq.unwrap_or(0) == 0 && expected_tip_sha256.is_none();
+                    let eval_res = load_breakglass_ledger(&ledger_path, allow_missing)
+                        .and_then(|entries| {
+                            evaluate_breakglass_state_with_pin(
+                                &entries,
+                                &vk,
+                                now,
+                                min_seq,
+                                expected_tip_sha256.as_deref(),
+                            )
+                            .map(|state| (entries, state))
+                        })
+                        .and_then(|(entries, state)| {
+                            if let Some(gp) = &grant_file {
+                                let g_raw = read_regular_string_strict(gp, MAX_GRANT_FILE_BYTES)?;
+                                let g_val: serde_json::Value = serde_json::from_str(&g_raw)
+                                    .map_err(|e| format!("parse grant: {e}"))?;
+                                let grant = BreakGlassGrantV1::from_json_value(&g_val)?;
+                                verify_breakglass_grant(
+                                    &grant,
+                                    &vk,
+                                    exp_layer.as_deref().unwrap_or(""),
+                                    exp_scope.as_deref().unwrap_or(""),
+                                    now,
+                                )?;
+                                let active_in_ledger = state.active_grants.iter().any(|a| {
+                                    a.grant_id == grant.grant_id
+                                        && a.layer == grant.layer
+                                        && a.scope == grant.scope
+                                        && a.expires_at_unix == grant.expires_at_unix
+                                });
+                                if !active_in_ledger {
+                                    return Err(
+                                        "grant is absent or revoked in breakglass audit ledger"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            Ok((entries, state))
+                        });
+                    match eval_res {
+                        Ok((entries, state)) => {
+                            if json {
+                                if is_audit {
+                                    let entry_vals: Vec<serde_json::Value> = entries
+                                        .iter()
+                                        .map(breakglass_ops::BreakGlassAuditEntryV1::to_json_value)
+                                        .collect();
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "valid": true,
+                                            "schema_version": BREAKGLASS_AUDIT_SCHEMA_V1,
+                                            "state": state.to_json_value(),
+                                            "entries": entry_vals,
+                                        }))
+                                        .map_err(|e| e.to_string())?
+                                    );
+                                } else {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&state.to_json_value())
+                                            .map_err(|e| e.to_string())?
+                                    );
+                                }
+                            } else if is_audit {
+                                println!(
+                                    "BREAKGLASS_AUDIT_VALID entries={} tip={} active={} expired={} revoked={}",
+                                    state.ledger_entries_verified,
+                                    state.chain_tip_hash,
+                                    state.active_count,
+                                    state.expired_count,
+                                    state.revoked_count
+                                );
+                            } else {
+                                println!(
+                                    "BREAKGLASS_STATUS engaged={} active={} expired={} revoked={}",
+                                    state.breakglass_engaged,
+                                    state.active_count,
+                                    state.expired_count,
+                                    state.revoked_count
+                                );
+                            }
+                            Ok(0)
+                        }
+                        Err(_) => {
+                            // Emit static zero-path, zero-secret error codes so host paths never leak.
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "valid": false,
+                                        "schema_version": if is_audit {
+                                            BREAKGLASS_AUDIT_SCHEMA_V1
+                                        } else {
+                                            BREAKGLASS_STATUS_SCHEMA_V1
+                                        },
+                                        "error": "breakglass_ledger_verification_failed",
+                                    })
+                                );
+                            } else {
+                                eprintln!(
+                                    "BREAKGLASS_INVALID: breakglass_ledger_verification_failed"
+                                );
+                            }
+                            Ok(3)
+                        }
+                    }
+                }
+                _ => Err(
+                    "breakglass subcommand must be `open`, `revoke`, `status`, or `audit`"
+                        .to_owned(),
+                ),
+            }
+        }
         other => Err(format!("unknown subcommand `{other}`. Run --help.")),
     }
 }
@@ -1224,6 +1804,563 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(bstale, 3);
+
+        // Break-Glass CLI end-to-end: open -> status -> post-TTL auto-relock -> revoke -> audit -> tamper fail-closed.
+        let bg_ledger = base.join("breakglass.jsonl");
+        let bg_grant = base.join("breakglass-grant.json");
+
+        // Reject TTL > 900s, scope wildcard/`all`, and secret/path in reason on CLI.
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-bad-ttl".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--reason".into(),
+                "emergency cert rotation triage".into(),
+                "--ttl-secs".into(),
+                "901".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-bad-scope".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "all".into(),
+                "--reason".into(),
+                "emergency cert rotation triage".into(),
+                "--ttl-secs".into(),
+                "300".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .is_err()
+        );
+
+        // Missing --public-hex-file on status/audit must be rejected fail-closed.
+        assert!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+            ])
+            .is_err()
+        );
+
+        // Valid open writes 0600 ledger + 0600 grant.
+        let bg_open1 = run(vec![
+            "breakglass".into(),
+            "open".into(),
+            "--id".into(),
+            "bg-cli-1".into(),
+            "--layer".into(),
+            "L4".into(),
+            "--scope".into(),
+            "proxy.hotfix".into(),
+            "--reason".into(),
+            "emergency cert rotation triage".into(),
+            "--ttl-secs".into(),
+            "300".into(),
+            "--key-id".into(),
+            "hub-root".into(),
+            "--secret-hex-file".into(),
+            sk_file.display().to_string(),
+            "--ledger".into(),
+            bg_ledger.display().to_string(),
+            "--out".into(),
+            bg_grant.display().to_string(),
+            "--now-unix".into(),
+            "1800000000".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(bg_open1, 0);
+        assert_eq!(
+            fs::symlink_metadata(&bg_ledger)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&bg_grant)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Open second grant and explicitly revoke it; verify status & audit pass.
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-cli-2".into(),
+                "--layer".into(),
+                "L5".into(),
+                "--scope".into(),
+                "db.readonly".into(),
+                "--reason".into(),
+                "emergency billing verification".into(),
+                "--ttl-secs".into(),
+                "600".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "revoke".into(),
+                "--id".into(),
+                "bg-cli-2".into(),
+                "--reason".into(),
+                "verification complete early".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000060".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        // Active grant verified against both grant JSON + hash-chained ledger; auto-relocked after 300s TTL.
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--grant".into(),
+                bg_grant.display().to_string(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--now-unix".into(),
+                "1800000100".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--grant".into(),
+                bg_grant.display().to_string(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.hotfix".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--min-seq".into(),
+                "3".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        // Truncated ledger simulation: `--min-seq 4` on a 3-entry ledger must fail closed (exit code 3).
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--min-seq".into(),
+                "4".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--min-seq".into(),
+                "4".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+
+        // 1-byte tamper in ledger file must return exit code 3 on both status and audit.
+        let mut raw_ledger = fs::read_to_string(&bg_ledger).unwrap();
+        raw_ledger = raw_ledger.replacen("proxy.hotfix", "proxy.hotfiX", 1);
+        fs::write(&bg_ledger, raw_ledger).unwrap();
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "status".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "audit".into(),
+                "--ledger".into(),
+                bg_ledger.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            3
+        );
+
+        // Lv 67: Bridge v1.1 export & validate CLI roundtrip with breakglass, ab-state, dr-report, sla-json.
+        let bg_v11_ledger = base.join("bg-v11.jsonl");
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-v11-1".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy.diag".into(),
+                "--reason".into(),
+                "emergency latency inspection".into(),
+                "--ttl-secs".into(),
+                "300".into(),
+                "--key-id".into(),
+                "hub-root".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let ab_state_json = base.join("ab-state.json");
+        fs::write(
+            &ab_state_json,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "veil-ab-deploy-state.v1",
+                "bin_name": "veil-proxy",
+                "active_slot": "slot_b",
+                "active_version": "0.24.0",
+                "active_sha256": "a".repeat(64),
+                "previous_slot": "slot_a",
+                "previous_version": "0.23.0",
+                "previous_sha256": "b".repeat(64),
+                "rollback_count": 1,
+                "consecutive_rollbacks": 0,
+                "max_consecutive_rollbacks": 3,
+                "last_rollback_ms": 95,
+                "boot_loop_tripped": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dr_rep_json = base.join("dr-report.json");
+        fs::write(
+            &dr_rep_json,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "veil-dr-drill-report.v1",
+                "bundle_id": "dr-01",
+                "source_host_id": "mac-mini-hub",
+                "target_host_id": "linux-standby",
+                "verified_at_unix": 1799999950u64,
+                "restored_trust_epoch": 4,
+                "revoked_device_id": "lost-mb",
+                "revoked_key_id": "lost-k1",
+                "replacement_key_id": "standby-k2",
+                "policy_sha256": "c".repeat(64),
+                "audit_chain_tip_sha256": "d".repeat(64),
+                "audit_chain_seq": 19,
+                "audit_entries_lost": 0,
+                "restored_ok": true,
+                "lost_key_rejected": true,
+                "new_key_accepted": true,
+                "audit_chain_intact": true,
+                "secret_leaked_bytes": 0,
+                "rpo_secs": 10,
+                "rto_ms": 12
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sla_file = base.join("sla.json");
+        fs::write(
+            &sla_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "p50_latency_ms": 0.45,
+                "p99_latency_ms": 1.92,
+                "fp_rate_ppm": 0,
+                "rss_slope_kib_per_hour": -0.5,
+                "disk_usage_pct": 28.75
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Passing v1.1 flags without --schema-v1-1 must fail closed so v1 stays untouched.
+        assert!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--ab-state".into(),
+                ab_state_json.display().to_string(),
+            ])
+            .is_err()
+        );
+
+        let bridge_v11_out = base.join("bridge-v11.json");
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--ab-state".into(),
+                ab_state_json.display().to_string(),
+                "--dr-report".into(),
+                dr_rep_json.display().to_string(),
+                "--sla-json".into(),
+                sla_file.display().to_string(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_v11_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "validate".into(),
+                "--input".into(),
+                bridge_v11_out.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--max-age-secs".into(),
+                "300".into(),
+                "--now-unix".into(),
+                "1800000030".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let raw_v11 = fs::read_to_string(&bridge_v11_out).unwrap();
+        let parsed_v11: serde_json::Value = serde_json::from_str(&raw_v11).unwrap();
+        assert_eq!(parsed_v11["schema_version"], "veil-home-bridge.v1.1");
+        assert_eq!(parsed_v11["breakglass"]["active_count"], 1);
+        assert_eq!(parsed_v11["ab_deploy"]["active_slot"], "slot_b");
+        assert_eq!(parsed_v11["dr"]["revoked_lost_key_rejected"], true);
+        assert_eq!(parsed_v11["sla"]["p99_latency_ms_x1000"], 1920);
+
+        // 1-byte tamper in v1.1 SLA telemetry must fail validation (exit code 3).
+        let tampered_v11 = base.join("bridge-v11-tampered.json");
+        fs::write(
+            &tampered_v11,
+            raw_v11.replacen("\"rollback_count\": 1", "\"rollback_count\": 0", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "validate".into(),
+                "--input".into(),
+                tampered_v11.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
+            ])
+            .unwrap(),
+            3
+        );
+
+        // R2A-09: Truncated Break-Glass ledger must fail closed when `--breakglass-min-seq` is passed.
+        let bridge_pin_fail_out = base.join("bridge-v11-pin-fail.json");
+        assert!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--breakglass-min-seq".into(),
+                "2".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_pin_fail_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .is_err(),
+            "truncated 1-entry ledger must fail closed when --breakglass-min-seq 2 is passed"
+        );
+        assert!(
+            !bridge_pin_fail_out.exists(),
+            "pin-failed bridge export must not write output snapshot"
+        );
+
+        // Passing matching `--breakglass-min-seq 1` succeeds cleanly.
+        let bridge_pin_ok_out = base.join("bridge-v11-pin-ok.json");
+        assert_eq!(
+            run(vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.24.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--breakglass-ledger".into(),
+                bg_v11_ledger.display().to_string(),
+                "--breakglass-min-seq".into(),
+                "1".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                bridge_pin_ok_out.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ])
+            .unwrap(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

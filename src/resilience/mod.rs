@@ -1,11 +1,21 @@
+#[allow(dead_code)]
+pub mod ab_deploy_ops;
 pub mod audit_pack;
+#[allow(dead_code)]
+pub mod breakglass_ops;
 pub mod crypto;
+#[allow(dead_code)]
+pub mod deadman_ops;
 pub mod doctor;
+#[allow(dead_code)]
+pub mod dr_ops;
 pub mod faults;
 #[cfg(test)]
 mod fuzz_regression;
 #[allow(dead_code)]
 pub mod home_bridge;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(any(target_os = "linux", test))]
 pub mod keeper_adapter;
 pub mod lan_boundary;
@@ -42,6 +52,7 @@ pub mod sink;
 pub mod soak;
 #[allow(dead_code)]
 pub mod status_ops;
+pub mod systemd_ops;
 pub mod tell_adapter;
 pub mod upgrade_check;
 #[cfg(any(target_os = "linux", test))]

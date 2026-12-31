@@ -499,6 +499,73 @@ struct SubjectThrottleEntry {
     last_notified_unix: u64,
 }
 
+/// Pure deterministic anti-flap notification decision for an already-tracked subject.
+///
+/// Invariants:
+/// - Upward/distinct state escalation into `Tampered` or `Rollback` is NEVER suppressed.
+/// - Backward clock jump (`detected_at_unix < last_notified_unix`) ALWAYS notifies (fail-open for alerting).
+/// - Identical state within `dedup_window_secs` or non-critical transition within
+///   `min_notify_interval_secs` is suppressed (`false`).
+pub fn decide_flap_notification(
+    last_state: DeadmanState,
+    new_state: DeadmanState,
+    last_notified_unix: u64,
+    detected_at_unix: u64,
+    min_notify_interval_secs: u64,
+    dedup_window_secs: u64,
+) -> bool {
+    let clock_stepped_back = detected_at_unix < last_notified_unix;
+    let elapsed = detected_at_unix.saturating_sub(last_notified_unix);
+    // Exempt upward security escalations to Tampered/Rollback from rate suppression.
+    let critical_escalation = last_state != new_state
+        && matches!(new_state, DeadmanState::Tampered | DeadmanState::Rollback);
+    !(!clock_stepped_back
+        && !critical_escalation
+        && ((last_state == new_state && elapsed < dedup_window_secs)
+            || elapsed < min_notify_interval_secs))
+}
+
+/// Validates `FlapController` capacity bounds fail-closed against hard O(1) caps.
+pub const fn validate_flap_bounds(max_queue_len: usize, max_subjects: usize) -> bool {
+    max_queue_len >= 1
+        && max_queue_len <= MAX_FLAP_QUEUE_HARD_CAP
+        && max_subjects >= 1
+        && max_subjects <= MAX_FLAP_SUBJECTS_HARD_CAP
+}
+
+/// Pure O(1) ring capacity plan `(evict_front_count, post_insert_len)` when inserting 1 item
+/// under `1 <= cap <= hard_cap`, guaranteeing `post_insert_len <= effective_cap <= hard_cap`
+/// without integer overflow across the entire `usize` domain.
+pub const fn bounded_ring_insert_plan(
+    current_len: usize,
+    cap: usize,
+    hard_cap: usize,
+) -> (usize, usize) {
+    let effective_cap = if cap < 1 {
+        1
+    } else if cap > hard_cap {
+        hard_cap
+    } else {
+        cap
+    };
+    if current_len >= effective_cap {
+        let evict = (current_len - effective_cap) + 1;
+        (evict, effective_cap)
+    } else {
+        (0, current_len + 1)
+    }
+}
+
+/// Pure bounded capacity plan for `FlapController::subjects` (`<= MAX_FLAP_SUBJECTS_HARD_CAP`).
+pub const fn plan_subject_insert(current_len: usize, max_subjects: usize) -> (usize, usize) {
+    bounded_ring_insert_plan(current_len, max_subjects, MAX_FLAP_SUBJECTS_HARD_CAP)
+}
+
+/// Pure bounded capacity plan for `FlapController::outage_queue` (`<= MAX_FLAP_QUEUE_HARD_CAP`).
+pub const fn plan_outage_queue_insert(current_len: usize, max_queue_len: usize) -> (usize, usize) {
+    bounded_ring_insert_plan(current_len, max_queue_len, MAX_FLAP_QUEUE_HARD_CAP)
+}
+
 /// Strictly O(1) bounded anti-flap controller:
 /// - Deduplicates identical subject+state alerts within `dedup_window_secs`
 /// - Rate-limits notifications per subject (`min_notify_interval_secs`)
@@ -522,12 +589,12 @@ impl FlapController {
         max_queue_len: usize,
         max_subjects: usize,
     ) -> Result<Self, String> {
-        if !(1..=MAX_FLAP_QUEUE_HARD_CAP).contains(&max_queue_len) {
-            return Err(format!(
-                "max_queue_len must be in 1..={MAX_FLAP_QUEUE_HARD_CAP}"
-            ));
-        }
-        if !(1..=MAX_FLAP_SUBJECTS_HARD_CAP).contains(&max_subjects) {
+        if !validate_flap_bounds(max_queue_len, max_subjects) {
+            if !(1..=MAX_FLAP_QUEUE_HARD_CAP).contains(&max_queue_len) {
+                return Err(format!(
+                    "max_queue_len must be in 1..={MAX_FLAP_QUEUE_HARD_CAP}"
+                ));
+            }
             return Err(format!(
                 "max_subjects must be in 1..={MAX_FLAP_SUBJECTS_HARD_CAP}"
             ));
@@ -554,19 +621,16 @@ impl FlapController {
             .position(|e| e.subject_id == alert.subject_id)
         {
             let mut entry = self.subjects.remove(pos).expect("valid index");
-            let clock_stepped_back = alert.detected_at_unix < entry.last_notified_unix;
-            let elapsed = alert
-                .detected_at_unix
-                .saturating_sub(entry.last_notified_unix);
-            // Exempt upward security escalations to Tampered/Rollback from rate suppression.
-            let critical_escalation = entry.last_state != alert.state
-                && matches!(alert.state, DeadmanState::Tampered | DeadmanState::Rollback);
-            if !clock_stepped_back
-                && !critical_escalation
-                && ((entry.last_state == alert.state && elapsed < self.dedup_window_secs)
-                    || elapsed < self.min_notify_interval_secs)
-            {
-                self.suppressed_count += 1;
+            let notify = decide_flap_notification(
+                entry.last_state,
+                alert.state,
+                entry.last_notified_unix,
+                alert.detected_at_unix,
+                self.min_notify_interval_secs,
+                self.dedup_window_secs,
+            );
+            if !notify {
+                self.suppressed_count = self.suppressed_count.saturating_add(1);
                 self.subjects.push_back(entry);
                 return false;
             }
@@ -575,7 +639,8 @@ impl FlapController {
             self.subjects.push_back(entry);
             return true;
         }
-        if self.subjects.len() >= self.max_subjects {
+        let (evict, expected_len) = plan_subject_insert(self.subjects.len(), self.max_subjects);
+        for _ in 0..evict {
             self.subjects.pop_front();
         }
         self.subjects.push_back(SubjectThrottleEntry {
@@ -583,15 +648,20 @@ impl FlapController {
             last_state: alert.state,
             last_notified_unix: alert.detected_at_unix,
         });
+        debug_assert_eq!(self.subjects.len(), expected_len);
         true
     }
 
     pub fn enqueue_for_retry(&mut self, alert: DeadmanAlertV1) {
-        if self.outage_queue.len() >= self.max_queue_len {
-            self.outage_queue.pop_front();
-            self.dropped_overflow_count += 1;
+        let (evict, expected_len) =
+            plan_outage_queue_insert(self.outage_queue.len(), self.max_queue_len);
+        for _ in 0..evict {
+            if self.outage_queue.pop_front().is_some() {
+                self.dropped_overflow_count = self.dropped_overflow_count.saturating_add(1);
+            }
         }
         self.outage_queue.push_back(alert);
+        debug_assert_eq!(self.outage_queue.len(), expected_len);
     }
 
     pub fn queue_len(&self) -> usize {

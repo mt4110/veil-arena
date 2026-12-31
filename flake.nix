@@ -29,10 +29,10 @@
       '';
       arenaFor = pkgs: pkgs.rustPlatform.buildRustPackage {
         pname = "veil-arena";
-        version = "0.8.0";
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
         src = nixpkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = nixpkgs.lib.fileset.unions [ ./src ./Cargo.toml ./Cargo.lock ];
+          fileset = nixpkgs.lib.fileset.unions [ ./src ./tests ./Cargo.toml ./Cargo.lock ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         doCheck = true;
