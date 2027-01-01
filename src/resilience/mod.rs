@@ -6,6 +6,8 @@ pub mod breakglass_ops;
 pub mod crypto;
 #[allow(dead_code)]
 pub mod deadman_ops;
+#[allow(dead_code)]
+pub mod defense_scorecard;
 pub mod doctor;
 #[allow(dead_code)]
 pub mod dr_ops;

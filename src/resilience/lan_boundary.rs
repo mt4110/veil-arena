@@ -1370,6 +1370,1027 @@ pub fn probe_tcp_endpoint(ip: IpAddr, port: u16, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.clamp(50, 5000))).is_ok()
 }
 
+// ============================================================================
+// Lv 76 — Read-Only LAN Self-Lockout Inspector (`veil-lan-inspect.v1`)
+// ============================================================================
+
+pub const LAN_INSPECT_SCHEMA_V1: &str = "veil-lan-inspect.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostInterfaceInfo {
+    pub ifname: String,
+    pub ipv4_cidrs: Vec<String>,
+    pub ipv6_cidrs: Vec<String>,
+    pub is_up: bool,
+    pub is_dynamic_dhcp: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRouteInfo {
+    pub family: IpFamily,
+    pub dst: String,
+    pub dev: String,
+    pub via: Option<String>,
+    pub is_dhcp: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNeighborInfo {
+    pub family: IpFamily,
+    pub ip: String,
+    pub dev: String,
+    pub is_link_local: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNetworkSnapshot {
+    pub host_os: String,
+    pub ssh_client_ip: Option<String>,
+    pub ssh_client_cidr: Option<String>,
+    pub ssh_mgmt_ifname: Option<String>,
+    pub interfaces: Vec<HostInterfaceInfo>,
+    pub routes: Vec<HostRouteInfo>,
+    pub neighbors: Vec<HostNeighborInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfLockoutFinding {
+    pub code: String,
+    pub severity: String,
+    pub detail: String,
+    pub remediation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanInspectReportV1 {
+    pub schema_version: String,
+    pub host_os: String,
+    pub readonly_enforced: bool,
+    pub mutated_host_state: bool,
+    pub touches_physical_router_or_ufw: bool,
+    pub interface_count: usize,
+    pub route_count: usize,
+    pub neighbor_count: usize,
+    pub ipv6_active: bool,
+    pub dhcp_active: bool,
+    pub ssh_session_detected: bool,
+    pub lockout_risk_detected: bool,
+    pub findings: Vec<SelfLockoutFinding>,
+}
+
+impl HostNetworkSnapshot {
+    #[allow(dead_code)]
+    pub fn to_json_value(&self) -> Value {
+        let ifaces: Vec<Value> = self
+            .interfaces
+            .iter()
+            .map(|i| {
+                json!({
+                    "ifname": i.ifname,
+                    "ipv4_cidrs": i.ipv4_cidrs,
+                    "ipv6_cidrs": i.ipv6_cidrs,
+                    "is_up": i.is_up,
+                    "is_dynamic_dhcp": i.is_dynamic_dhcp,
+                })
+            })
+            .collect();
+        let routes: Vec<Value> = self
+            .routes
+            .iter()
+            .map(|r| {
+                json!({
+                    "family": r.family.as_str(),
+                    "dst": r.dst,
+                    "dev": r.dev,
+                    "via": r.via,
+                    "is_dhcp": r.is_dhcp,
+                })
+            })
+            .collect();
+        let neighs: Vec<Value> = self
+            .neighbors
+            .iter()
+            .map(|n| {
+                json!({
+                    "family": n.family.as_str(),
+                    "ip": n.ip,
+                    "dev": n.dev,
+                    "is_link_local": n.is_link_local,
+                })
+            })
+            .collect();
+        json!({
+            "host_os": self.host_os,
+            "ssh_client_ip": self.ssh_client_ip,
+            "ssh_client_cidr": self.ssh_client_cidr,
+            "ssh_mgmt_ifname": self.ssh_mgmt_ifname,
+            "interfaces": ifaces,
+            "routes": routes,
+            "neighbors": neighs,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "host network snapshot root must be a JSON object".to_owned())?;
+        let host_os = obj
+            .get("host_os")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let opt_str = |k: &str| -> Result<Option<String>, String> {
+            match obj.get(k) {
+                Some(Value::Null) | None => Ok(None),
+                Some(val) => val
+                    .as_str()
+                    .map(|s| Some(s.to_owned()))
+                    .ok_or_else(|| format!("field `{k}` must be string or null")),
+            }
+        };
+        let mut interfaces = Vec::new();
+        if let Some(arr) = obj.get("interfaces").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let iobj = item
+                    .as_object()
+                    .ok_or_else(|| format!("interfaces[{idx}] must be an object"))?;
+                let ifname = iobj
+                    .get("ifname")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("interfaces[{idx}].ifname missing"))?;
+                let parse_str_vec = |k: &str| -> Vec<String> {
+                    iobj.get(k)
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                interfaces.push(HostInterfaceInfo {
+                    ifname,
+                    ipv4_cidrs: parse_str_vec("ipv4_cidrs"),
+                    ipv6_cidrs: parse_str_vec("ipv6_cidrs"),
+                    is_up: iobj.get("is_up").and_then(Value::as_bool).unwrap_or(true),
+                    is_dynamic_dhcp: iobj
+                        .get("is_dynamic_dhcp")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+        let parse_family = |raw: &str| -> Result<IpFamily, String> {
+            match raw {
+                "ipv4" => Ok(IpFamily::Ipv4),
+                "ipv6" => Ok(IpFamily::Ipv6),
+                other => Err(format!("invalid IP family `{other}`")),
+            }
+        };
+        let mut routes = Vec::new();
+        if let Some(arr) = obj.get("routes").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let robj = item
+                    .as_object()
+                    .ok_or_else(|| format!("routes[{idx}] must be an object"))?;
+                let fam =
+                    parse_family(robj.get("family").and_then(Value::as_str).unwrap_or("ipv4"))?;
+                let dst = robj
+                    .get("dst")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("routes[{idx}].dst missing"))?;
+                let dev = robj
+                    .get("dev")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default();
+                let via = robj
+                    .get("via")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let is_dhcp = robj
+                    .get("is_dhcp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                routes.push(HostRouteInfo {
+                    family: fam,
+                    dst,
+                    dev,
+                    via,
+                    is_dhcp,
+                });
+            }
+        }
+        let mut neighbors = Vec::new();
+        if let Some(arr) = obj.get("neighbors").and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                let nobj = item
+                    .as_object()
+                    .ok_or_else(|| format!("neighbors[{idx}] must be an object"))?;
+                let fam =
+                    parse_family(nobj.get("family").and_then(Value::as_str).unwrap_or("ipv4"))?;
+                let ip = nobj
+                    .get("ip")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("neighbors[{idx}].ip missing"))?;
+                let dev = nobj
+                    .get("dev")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default();
+                let is_link_local = nobj
+                    .get("is_link_local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| ip.to_ascii_lowercase().starts_with("fe80:"));
+                neighbors.push(HostNeighborInfo {
+                    family: fam,
+                    ip,
+                    dev,
+                    is_link_local,
+                });
+            }
+        }
+        Ok(Self {
+            host_os,
+            ssh_client_ip: opt_str("ssh_client_ip")?,
+            ssh_client_cidr: opt_str("ssh_client_cidr")?,
+            ssh_mgmt_ifname: opt_str("ssh_mgmt_ifname")?,
+            interfaces,
+            routes,
+            neighbors,
+        })
+    }
+}
+
+impl LanInspectReportV1 {
+    pub fn to_json_value(&self) -> Value {
+        let findings: Vec<Value> = self
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "code": f.code,
+                    "severity": f.severity,
+                    "detail": f.detail,
+                    "remediation": f.remediation,
+                })
+            })
+            .collect();
+        json!({
+            "schema_version": self.schema_version,
+            "host_os": self.host_os,
+            "readonly_enforced": self.readonly_enforced,
+            "mutated_host_state": self.mutated_host_state,
+            "touches_physical_router_or_ufw": self.touches_physical_router_or_ufw,
+            "interface_count": self.interface_count,
+            "route_count": self.route_count,
+            "neighbor_count": self.neighbor_count,
+            "ipv6_active": self.ipv6_active,
+            "dhcp_active": self.dhcp_active,
+            "ssh_session_detected": self.ssh_session_detected,
+            "lockout_risk_detected": self.lockout_risk_detected,
+            "findings": findings,
+        })
+    }
+}
+
+fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u32>() else {
+        return false;
+    };
+    match (ip, net_str.parse::<IpAddr>()) {
+        (IpAddr::V4(a), Ok(IpAddr::V4(net))) if prefix <= 32 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(a) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(a), Ok(IpAddr::V6(net))) if prefix <= 128 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(a) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn cidr_within_cidr(candidate: &str, container: &str) -> bool {
+    let (Some((c_ip_str, c_pref_str)), Some((_, p_pref_str))) =
+        (candidate.split_once('/'), container.split_once('/'))
+    else {
+        return false;
+    };
+    let (Ok(c_ip), Ok(c_pref), Ok(p_pref)) = (
+        c_ip_str.parse::<IpAddr>(),
+        c_pref_str.parse::<u32>(),
+        p_pref_str.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    c_pref >= p_pref && ip_matches_cidr(c_ip, container)
+}
+
+fn extract_chain_block<'a>(ruleset: &'a str, chain_name: &str) -> Option<&'a str> {
+    let marker = format!("chain {chain_name} {{");
+    let start = ruleset.find(&marker)?;
+    let rest = &ruleset[start + marker.len()..];
+    let mut depth = 1i32;
+    let mut end = rest.len();
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(&rest[..end])
+}
+
+/// Pure read-only self-lockout analyzer comparing a collected `HostNetworkSnapshot` against a
+/// candidate `LanBoundarySpec` and its rendered `nftables` ruleset.
+pub fn inspect_lan_self_lockout(
+    snapshot: &HostNetworkSnapshot,
+    spec: &LanBoundarySpec,
+) -> LanInspectReportV1 {
+    let rendered_nft = render_home_gateway_nftables(spec).ok();
+    inspect_lan_self_lockout_with_ruleset(snapshot, spec, rendered_nft.as_deref())
+}
+
+fn rule_has_token(rule: &str, token: &str) -> bool {
+    rule.split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ','))
+        .any(|tok| tok == token)
+}
+
+fn rule_is_accept_verdict(rule: &str) -> bool {
+    rule_has_token(rule, "accept")
+        && !rule_has_token(rule, "drop")
+        && !rule_has_token(rule, "reject")
+}
+
+fn rule_allows_dhcpv4(rule: &str) -> bool {
+    if !rule_is_accept_verdict(rule) {
+        return false;
+    }
+    if rule_has_token(rule, "bootpc") {
+        return true;
+    }
+    rule.contains("udp dport") && (rule_has_token(rule, "67") || rule_has_token(rule, "68"))
+}
+
+fn rule_allows_dhcpv6(rule: &str) -> bool {
+    if !rule_is_accept_verdict(rule) {
+        return false;
+    }
+    if rule_has_token(rule, "dhcpv6-client") {
+        return true;
+    }
+    rule.contains("udp dport") && (rule_has_token(rule, "546") || rule_has_token(rule, "547"))
+}
+
+/// Same as `inspect_lan_self_lockout`, allowing explicit ruleset inspection in tests or custom
+/// preflight checks without ever mutating host state.
+pub fn inspect_lan_self_lockout_with_ruleset(
+    snapshot: &HostNetworkSnapshot,
+    spec: &LanBoundarySpec,
+    rendered_nft: Option<&str>,
+) -> LanInspectReportV1 {
+    let mut findings: Vec<SelfLockoutFinding> = Vec::new();
+    let input_chain_raw = rendered_nft.and_then(|r| extract_chain_block(r, "input"));
+    // Split `chain input` body into individual rule statements (stripping `#` comments, splitting
+    // on `\n` and `;`, trimming whitespace, and skipping empty lines/bare braces).
+    let input_rules: Option<Vec<String>> = input_chain_raw.map(|block| {
+        block
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .flat_map(|l| l.split(';'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "{" && *s != "}")
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+
+    let ipv6_default_devs: Vec<&str> = snapshot
+        .routes
+        .iter()
+        .filter(|r| {
+            r.family == IpFamily::Ipv6
+                && matches!(r.dst.as_str(), "default" | "::/0")
+                && !r.dev.is_empty()
+        })
+        .map(|r| r.dev.as_str())
+        .collect();
+
+    let ipv6_active = !ipv6_default_devs.is_empty()
+        || snapshot.neighbors.iter().any(|n| {
+            n.family == IpFamily::Ipv6
+                && (n.is_link_local || n.ip.to_ascii_lowercase().starts_with("fe80:"))
+        })
+        || snapshot
+            .interfaces
+            .iter()
+            .any(|i| i.ifname != "lo" && i.ifname != "lo0" && !i.ipv6_cidrs.is_empty());
+
+    let dhcp_v4_ifaces: Vec<&str> = snapshot
+        .interfaces
+        .iter()
+        .filter(|i| i.is_dynamic_dhcp && !i.ipv4_cidrs.is_empty())
+        .map(|i| i.ifname.as_str())
+        .collect();
+    let dhcp_v6_ifaces: Vec<&str> = snapshot
+        .interfaces
+        .iter()
+        .filter(|i| i.is_dynamic_dhcp && !i.ipv6_cidrs.is_empty())
+        .map(|i| i.ifname.as_str())
+        .collect();
+    let dhcp_route_v4 = snapshot
+        .routes
+        .iter()
+        .any(|r| r.is_dhcp && r.family == IpFamily::Ipv4);
+    let dhcp_route_v6 = snapshot
+        .routes
+        .iter()
+        .any(|r| r.is_dhcp && r.family == IpFamily::Ipv6);
+    let dhcp_active = !dhcp_v4_ifaces.is_empty()
+        || !dhcp_v6_ifaces.is_empty()
+        || dhcp_route_v4
+        || dhcp_route_v6
+        || snapshot.interfaces.iter().any(|i| i.is_dynamic_dhcp);
+
+    let ssh_session_detected = snapshot.ssh_client_ip.is_some()
+        || snapshot.ssh_client_cidr.is_some()
+        || snapshot.ssh_mgmt_ifname.is_some();
+
+    // 1. Check `ssh_mgmt_lockout`: active SSH management interface/subnet vs spec & input chain.
+    let mgmt_spec = spec
+        .zones
+        .iter()
+        .find(|z| z.zone == SecurityZone::Management);
+
+    let mut ssh_lockout_reason: Option<String> = None;
+    if let Some(ssh_if) = snapshot.ssh_mgmt_ifname.as_deref() {
+        match spec.zones.iter().find(|z| z.ifname == ssh_if) {
+            None => {
+                ssh_lockout_reason = Some(format!(
+                    "active SSH interface `{ssh_if}` is missing from spec.zones (default-deny input drops TCP/22)"
+                ));
+            }
+            Some(z) if z.zone.is_untrusted() => {
+                ssh_lockout_reason = Some(format!(
+                    "active SSH interface `{ssh_if}` is mapped to untrusted zone `{}` where protected_mgmt_ports drops TCP/22",
+                    z.zone.as_str()
+                ));
+            }
+            Some(z) if z.zone != SecurityZone::Management => {
+                ssh_lockout_reason = Some(format!(
+                    "active SSH interface `{ssh_if}` is mapped to non-management zone `{}` without gateway input TCP/22 accept",
+                    z.zone.as_str()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if ssh_lockout_reason.is_none()
+        && let Some(cidr) = snapshot.ssh_client_cidr.as_deref()
+    {
+        let matched_zone = spec
+            .zones
+            .iter()
+            .find(|z| cidr_within_cidr(cidr, &z.ipv4_cidr) || cidr_within_cidr(cidr, &z.ipv6_cidr));
+        match matched_zone {
+            None => {
+                ssh_lockout_reason = Some(format!(
+                    "SSH client subnet `{cidr}` does not match any zone in spec.zones (gateway input drops TCP/22)"
+                ));
+            }
+            Some(z) if z.zone.is_untrusted() => {
+                ssh_lockout_reason = Some(format!(
+                    "SSH client subnet `{cidr}` falls in untrusted zone `{}` blocked by protected_mgmt_ports",
+                    z.zone.as_str()
+                ));
+            }
+            Some(z) if z.zone != SecurityZone::Management => {
+                ssh_lockout_reason = Some(format!(
+                    "SSH client subnet `{cidr}` falls in non-management zone `{}` without input TCP/22 allow",
+                    z.zone.as_str()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if ssh_lockout_reason.is_none()
+        && let Some(ip_str) = snapshot.ssh_client_ip.as_deref()
+        && let Ok(ip) = ip_str.parse::<IpAddr>()
+    {
+        let matched_zone = spec
+            .zones
+            .iter()
+            .find(|z| ip_matches_cidr(ip, &z.ipv4_cidr) || ip_matches_cidr(ip, &z.ipv6_cidr));
+        match matched_zone {
+            None => {
+                ssh_lockout_reason = Some(
+                    "active SSH_CONNECTION client address is outside all configured spec.zones (management TCP/22 lockout)"
+                        .to_owned(),
+                );
+            }
+            Some(z) if z.zone != SecurityZone::Management => {
+                ssh_lockout_reason = Some(format!(
+                    "active SSH_CONNECTION client falls in zone `{}` instead of `management`",
+                    z.zone.as_str()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if ssh_lockout_reason.is_none() {
+        match (mgmt_spec, input_rules.as_deref()) {
+            (Some(ms), Some(rules)) => {
+                let expected_rule = format!("iifname \"{}\" tcp dport 22 accept", ms.ifname);
+                let has_ssh_accept = rules
+                    .iter()
+                    .any(|r| r.contains(&expected_rule) && rule_is_accept_verdict(r));
+                if !has_ssh_accept {
+                    ssh_lockout_reason = Some(format!(
+                        "rendered nftables input chain lacks `{expected_rule}` for management zone"
+                    ));
+                } else if !ssh_session_detected
+                    && !snapshot.interfaces.is_empty()
+                    && !snapshot.interfaces.iter().any(|i| i.ifname == ms.ifname)
+                {
+                    ssh_lockout_reason = Some(format!(
+                        "management zone interface `{}` is absent from live host interfaces",
+                        ms.ifname
+                    ));
+                }
+            }
+            _ => {
+                ssh_lockout_reason = Some(
+                    "management zone or rendered nftables input chain missing; cannot guarantee SSH reachability"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    if let Some(reason) = ssh_lockout_reason {
+        findings.push(SelfLockoutFinding {
+            code: "ssh_mgmt_lockout".to_owned(),
+            severity: "critical".to_owned(),
+            detail: reason,
+            remediation: "Map the active management NIC/CIDR to SecurityZone::Management in LanBoundarySpec and verify with deadman auto-restore before apply".to_owned(),
+        });
+    }
+
+    // 2. Check `ipv6_ndp_ra_lockout`: IPv6 active on host, verify ICMPv6 NDP + RA accept rules above `ct state invalid drop`.
+    if ipv6_active {
+        let mut ndp_lockout_reason: Option<String> = None;
+        match input_rules.as_deref() {
+            None => {
+                ndp_lockout_reason = Some(
+                    "rendered nftables input chain missing while host has active IPv6 routes/neighbors"
+                        .to_owned(),
+                );
+            }
+            Some(rules) => {
+                let invalid_idx = rules
+                    .iter()
+                    .position(|r| r.contains("ct state invalid") && rule_has_token(r, "drop"));
+                let required_tokens = [
+                    "nd-router-solicit",
+                    "nd-neighbor-solicit",
+                    "nd-neighbor-advert",
+                    "nd-router-advert",
+                ];
+                let all_before_invalid = match invalid_idx {
+                    Some(inv_idx) => required_tokens.iter().all(|tok| {
+                        rules[..inv_idx]
+                            .iter()
+                            .any(|r| rule_has_token(r, tok) && rule_is_accept_verdict(r))
+                    }),
+                    None => false,
+                };
+                if !all_before_invalid {
+                    ndp_lockout_reason = Some(
+                        "rendered nftables input chain does not permit ICMPv6 NDP (RS/NS/NA/RA) with accept strictly before `ct state invalid drop`"
+                            .to_owned(),
+                    );
+                } else if !ipv6_default_devs.is_empty() {
+                    let pre_invalid = &rules[..invalid_idx.unwrap_or(0)];
+                    let dmz_if = zone_iface(spec, SecurityZone::PublicDmz);
+                    let ra_unscoped = pre_invalid.iter().any(|r| {
+                        rule_has_token(r, "nd-router-advert")
+                            && rule_is_accept_verdict(r)
+                            && !r.contains("iifname")
+                    });
+                    if !ra_unscoped {
+                        let missing_devs: Vec<&str> = ipv6_default_devs
+                            .iter()
+                            .copied()
+                            .filter(|&dev| {
+                                let dev_ra_accept = pre_invalid.iter().any(|r| {
+                                    r.contains(&format!("iifname \"{dev}\""))
+                                        && rule_has_token(r, "nd-router-advert")
+                                        && rule_is_accept_verdict(r)
+                                });
+                                !dev_ra_accept
+                            })
+                            .collect();
+                        if !missing_devs.is_empty() {
+                            ndp_lockout_reason = Some(format!(
+                                "IPv6 default route interface(s) [{}] lack a per-interface `nd-router-advert` accept rule before `ct state invalid drop` (configured DMZ interface `{dmz_if}`); RA renewal would be dropped",
+                                missing_devs.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reason) = ndp_lockout_reason {
+            findings.push(SelfLockoutFinding {
+                code: "ipv6_ndp_ra_lockout".to_owned(),
+                severity: "critical".to_owned(),
+                detail: reason,
+                remediation: "Ensure ICMPv6 NDP (hoplimit 255 RS/NS/NA) and upstream interface RA accept rules appear before `ct state invalid drop`".to_owned(),
+            });
+        }
+    }
+
+    // 3. Check `dhcp_lease_lockout`: dynamic/DHCP interface present and input chain blocks DHCPv4 (67/68) or DHCPv6 (546/547).
+    if dhcp_active {
+        let mut dhcp_reasons: Vec<String> = Vec::new();
+        let rules = input_rules.as_deref().unwrap_or(&[]);
+        let allows_dhcpv4 = rules.iter().any(|r| rule_allows_dhcpv4(r));
+        let allows_dhcpv6 = rules.iter().any(|r| rule_allows_dhcpv6(r));
+
+        let needs_v4 = !dhcp_v4_ifaces.is_empty()
+            || dhcp_route_v4
+            || (dhcp_v6_ifaces.is_empty() && !dhcp_route_v6);
+        let needs_v6 = !dhcp_v6_ifaces.is_empty() || dhcp_route_v6;
+
+        if needs_v4 && !allows_dhcpv4 {
+            dhcp_reasons.push(
+                "dynamic DHCPv4 interface/route detected but input chain policy drop does not allow UDP 67/68 lease renewal"
+                    .to_owned(),
+            );
+        }
+        if needs_v6 && !allows_dhcpv6 {
+            dhcp_reasons.push(
+                "dynamic DHCPv6 interface/route detected but input chain policy drop does not allow UDP 546/547 lease renewal"
+                    .to_owned(),
+            );
+        }
+        if !dhcp_reasons.is_empty() {
+            findings.push(SelfLockoutFinding {
+                code: "dhcp_lease_lockout".to_owned(),
+                severity: "high".to_owned(),
+                detail: dhcp_reasons.join("; "),
+                remediation: "Use static addressing on gateway NICs or explicitly permit DHCPv4 (UDP 67/68) and DHCPv6 (UDP 546/547) on dynamic WAN/LAN interfaces".to_owned(),
+            });
+        }
+    }
+
+    let lockout_risk_detected = !findings.is_empty();
+    LanInspectReportV1 {
+        schema_version: LAN_INSPECT_SCHEMA_V1.to_owned(),
+        host_os: snapshot.host_os.clone(),
+        readonly_enforced: true,
+        mutated_host_state: false,
+        touches_physical_router_or_ufw: false,
+        interface_count: snapshot.interfaces.len(),
+        route_count: snapshot.routes.len(),
+        neighbor_count: snapshot.neighbors.len(),
+        ipv6_active,
+        dhcp_active,
+        ssh_session_detected,
+        lockout_risk_detected,
+        findings,
+    }
+}
+
+fn detect_ssh_client_ip_from_env() -> Option<String> {
+    let raw = std::env::var("SSH_CONNECTION").ok()?;
+    let client_ip = raw.split_whitespace().next()?;
+    client_ip.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+/// Strictly read-only live host network collector.
+/// - Linux: executes `ip -j addr`, `ip -j route`, `ip -j -6 route`, `ip -j neigh` (read-only).
+/// - macOS: executes `ifconfig` and `netstat -rn` (read-only).
+///
+/// NEVER mutates NICs, routes, nftables, pf, or ufw.
+pub fn collect_live_host_network_readonly() -> Result<HostNetworkSnapshot, String> {
+    let ssh_client_ip = detect_ssh_client_ip_from_env();
+    #[cfg(target_os = "linux")]
+    {
+        collect_linux_network_readonly(ssh_client_ip)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        collect_macos_network_readonly(ssh_client_ip)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(HostNetworkSnapshot {
+            host_os: std::env::consts::OS.to_owned(),
+            ssh_client_ip,
+            ssh_client_cidr: None,
+            ssh_mgmt_ifname: None,
+            interfaces: Vec::new(),
+            routes: Vec::new(),
+            neighbors: Vec::new(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_readonly_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_network_readonly(
+    ssh_client_ip: Option<String>,
+) -> Result<HostNetworkSnapshot, String> {
+    let mut interfaces = Vec::new();
+    if let Some(raw) = run_readonly_cmd("ip", &["-j", "addr"])
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
+    {
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(ifname) = obj.get("ifname").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_up = obj
+                .get("operstate")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("UP"))
+                .unwrap_or_else(|| {
+                    obj.get("flags")
+                        .and_then(Value::as_array)
+                        .is_some_and(|f| f.iter().any(|x| x.as_str() == Some("UP")))
+                });
+            let mut ipv4_cidrs = Vec::new();
+            let mut ipv6_cidrs = Vec::new();
+            let mut is_dynamic_dhcp = false;
+            if let Some(addrs) = obj.get("addr_info").and_then(Value::as_array) {
+                for a in addrs {
+                    let Some(aobj) = a.as_object() else {
+                        continue;
+                    };
+                    let fam = aobj.get("family").and_then(Value::as_str).unwrap_or("");
+                    let local = aobj.get("local").and_then(Value::as_str).unwrap_or("");
+                    let pref = aobj.get("prefixlen").and_then(Value::as_u64).unwrap_or(0);
+                    if aobj.get("dynamic").and_then(Value::as_bool) == Some(true) {
+                        is_dynamic_dhcp = true;
+                    }
+                    if fam == "inet" && !local.is_empty() && pref > 0 {
+                        ipv4_cidrs.push(format!("{local}/{pref}"));
+                    } else if fam == "inet6" && !local.is_empty() && pref > 0 {
+                        ipv6_cidrs.push(format!("{local}/{pref}"));
+                    }
+                }
+            }
+            interfaces.push(HostInterfaceInfo {
+                ifname: ifname.to_owned(),
+                ipv4_cidrs,
+                ipv6_cidrs,
+                is_up,
+                is_dynamic_dhcp,
+            });
+        }
+    }
+
+    let mut routes = Vec::new();
+    for (family, args) in [
+        (IpFamily::Ipv4, &["-j", "route"][..]),
+        (IpFamily::Ipv6, &["-j", "-6", "route"][..]),
+    ] {
+        if let Some(raw) = run_readonly_cmd("ip", args)
+            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
+        {
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let dst = obj
+                    .get("dst")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_owned();
+                let dev = obj
+                    .get("dev")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let via = obj
+                    .get("gateway")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let is_dhcp = obj
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("dhcp"));
+                routes.push(HostRouteInfo {
+                    family,
+                    dst,
+                    dev,
+                    via,
+                    is_dhcp,
+                });
+            }
+        }
+    }
+
+    let mut neighbors = Vec::new();
+    if let Some(raw) = run_readonly_cmd("ip", &["-j", "neigh"])
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
+    {
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(dst) = obj.get("dst").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(ip) = dst.parse::<IpAddr>() else {
+                continue;
+            };
+            let family = match ip {
+                IpAddr::V4(_) => IpFamily::Ipv4,
+                IpAddr::V6(_) => IpFamily::Ipv6,
+            };
+            let dev = obj
+                .get("dev")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let is_link_local =
+                matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80);
+            neighbors.push(HostNeighborInfo {
+                family,
+                ip: dst.to_owned(),
+                dev,
+                is_link_local,
+            });
+        }
+    }
+
+    Ok(HostNetworkSnapshot {
+        host_os: "linux".to_owned(),
+        ssh_client_ip,
+        ssh_client_cidr: None,
+        ssh_mgmt_ifname: None,
+        interfaces,
+        routes,
+        neighbors,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_network_readonly(
+    ssh_client_ip: Option<String>,
+) -> Result<HostNetworkSnapshot, String> {
+    let mut interfaces: Vec<HostInterfaceInfo> = Vec::new();
+    if let Ok(out) = Command::new("ifconfig").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut current: Option<HostInterfaceInfo> = None;
+        for line in text.lines() {
+            if !line.starts_with('\t') && !line.starts_with(' ') && line.contains(':') {
+                if let Some(prev) = current.take() {
+                    interfaces.push(prev);
+                }
+                let ifname = line.split(':').next().unwrap_or("").trim().to_owned();
+                let is_up = line.contains("<UP") || line.contains(",UP");
+                current = Some(HostInterfaceInfo {
+                    ifname,
+                    ipv4_cidrs: Vec::new(),
+                    ipv6_cidrs: Vec::new(),
+                    is_up,
+                    is_dynamic_dhcp: false,
+                });
+            } else if let Some(ref mut cur) = current {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("inet ") {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if let Some(ip_s) = parts.first()
+                        && ip_s.parse::<Ipv4Addr>().is_ok()
+                    {
+                        let prefix = parts
+                            .iter()
+                            .position(|&p| p == "netmask")
+                            .and_then(|idx| parts.get(idx + 1))
+                            .and_then(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok())
+                            .map(u32::count_ones)
+                            .unwrap_or(24);
+                        cur.ipv4_cidrs.push(format!("{ip_s}/{prefix}"));
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if let Some(raw_ip) = parts.first() {
+                        let ip_clean = raw_ip.split('%').next().unwrap_or(raw_ip);
+                        if ip_clean.parse::<Ipv6Addr>().is_ok() {
+                            let prefix = parts
+                                .iter()
+                                .position(|&p| p == "prefixlen")
+                                .and_then(|idx| parts.get(idx + 1))
+                                .and_then(|p| p.parse::<u32>().ok())
+                                .unwrap_or(64);
+                            cur.ipv6_cidrs.push(format!("{ip_clean}/{prefix}"));
+                            if trimmed.contains("autoconf") {
+                                cur.is_dynamic_dhcp = true;
+                            }
+                        }
+                    }
+                } else if trimmed.contains("status: active") {
+                    cur.is_up = true;
+                }
+            }
+        }
+        if let Some(last) = current {
+            interfaces.push(last);
+        }
+    }
+
+    let mut routes: Vec<HostRouteInfo> = Vec::new();
+    if let Ok(out) = Command::new("netstat").args(["-rn"]).output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut family = IpFamily::Ipv4;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Internet6:") {
+                family = IpFamily::Ipv6;
+                continue;
+            }
+            if trimmed.starts_with("Internet:") {
+                family = IpFamily::Ipv4;
+                continue;
+            }
+            if trimmed.is_empty()
+                || trimmed.starts_with("Routing")
+                || trimmed.starts_with("Destination")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let dst = cols[0].to_owned();
+                let gw = cols[1];
+                let dev = cols[3].to_owned();
+                let via = if gw.starts_with("link#") {
+                    None
+                } else {
+                    Some(gw.to_owned())
+                };
+                routes.push(HostRouteInfo {
+                    family,
+                    dst,
+                    dev,
+                    via,
+                    is_dhcp: false,
+                });
+            }
+        }
+    }
+
+    Ok(HostNetworkSnapshot {
+        host_os: "macos".to_owned(),
+        ssh_client_ip,
+        ssh_client_cidr: None,
+        ssh_mgmt_ifname: None,
+        interfaces,
+        routes,
+        neighbors: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1442,5 +2463,296 @@ mod tests {
             ..Default::default()
         };
         assert!(render_home_gateway_nftables(&dup_port).is_err());
+    }
+
+    #[test]
+    fn lv76_readonly_self_lockout_inspector_detects_ssh_ndp_and_dhcp_risks_and_passes_safe_host() {
+        let spec = LanBoundarySpec::default();
+
+        // 1. Safe static host matching Management & DMZ zones -> 0 findings.
+        let safe_snap = HostNetworkSnapshot {
+            host_os: "linux".to_owned(),
+            ssh_client_ip: Some("10.52.60.15".to_owned()),
+            ssh_client_cidr: Some("10.52.60.0/24".to_owned()),
+            ssh_mgmt_ifname: Some("veth_mgmt".to_owned()),
+            interfaces: vec![
+                HostInterfaceInfo {
+                    ifname: "veth_mgmt".to_owned(),
+                    ipv4_cidrs: vec!["10.52.60.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:60::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: false,
+                },
+                HostInterfaceInfo {
+                    ifname: "veth_dmz".to_owned(),
+                    ipv4_cidrs: vec!["10.52.10.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:10::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: false,
+                },
+            ],
+            routes: vec![HostRouteInfo {
+                family: IpFamily::Ipv6,
+                dst: "default".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                via: Some("fe80::1".to_owned()),
+                is_dhcp: false,
+            }],
+            neighbors: vec![HostNeighborInfo {
+                family: IpFamily::Ipv6,
+                ip: "fe80::1".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                is_link_local: true,
+            }],
+        };
+        let safe_rep = inspect_lan_self_lockout(&safe_snap, &spec);
+        assert!(
+            !safe_rep.lockout_risk_detected,
+            "findings: {:?}",
+            safe_rep.findings
+        );
+        assert!(safe_rep.readonly_enforced);
+        assert!(!safe_rep.mutated_host_state);
+        assert!(!safe_rep.touches_physical_router_or_ufw);
+        assert!(safe_rep.ipv6_active);
+        assert!(!safe_rep.dhcp_active);
+        assert!(safe_rep.ssh_session_detected);
+
+        // JSON roundtrip for fixture loading.
+        let roundtrip = HostNetworkSnapshot::from_json_value(&safe_snap.to_json_value()).unwrap();
+        assert_eq!(roundtrip, safe_snap);
+
+        // 2. Untrusted SSH interface + non-DMZ IPv6 default route + dynamic DHCP -> all 3 findings triggered!
+        let risky_snap = HostNetworkSnapshot {
+            host_os: "linux".to_owned(),
+            ssh_client_ip: Some("10.52.20.42".to_owned()),
+            ssh_client_cidr: Some("10.52.20.0/24".to_owned()),
+            ssh_mgmt_ifname: Some("veth_iot".to_owned()),
+            interfaces: vec![HostInterfaceInfo {
+                ifname: "eth0".to_owned(),
+                ipv4_cidrs: vec!["192.168.1.50/24".to_owned()],
+                ipv6_cidrs: vec!["fe80::10/64".to_owned()],
+                is_up: true,
+                is_dynamic_dhcp: true,
+            }],
+            routes: vec![HostRouteInfo {
+                family: IpFamily::Ipv6,
+                dst: "default".to_owned(),
+                dev: "eth0".to_owned(),
+                via: Some("fe80::1".to_owned()),
+                is_dhcp: true,
+            }],
+            neighbors: vec![HostNeighborInfo {
+                family: IpFamily::Ipv6,
+                ip: "fe80::1".to_owned(),
+                dev: "eth0".to_owned(),
+                is_link_local: true,
+            }],
+        };
+        let risky_rep = inspect_lan_self_lockout(&risky_snap, &spec);
+        assert!(risky_rep.lockout_risk_detected);
+        let codes: Vec<&str> = risky_rep.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&"ssh_mgmt_lockout"));
+        assert!(codes.contains(&"ipv6_ndp_ra_lockout"));
+        assert!(codes.contains(&"dhcp_lease_lockout"));
+
+        // 3. Broken ruleset putting `ct state invalid drop` before NDP triggers `ipv6_ndp_ra_lockout`.
+        let broken_nft = "table inet veil_home_boundary {\n    chain input {\n        type filter hook input priority 0; policy drop;\n        ct state invalid drop\n        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n        iifname \"veth_mgmt\" tcp dport 22 accept\n        counter drop\n    }\n}\n";
+        let ndp_bad = inspect_lan_self_lockout_with_ruleset(&safe_snap, &spec, Some(broken_nft));
+        assert!(ndp_bad.lockout_risk_detected);
+        assert!(
+            ndp_bad
+                .findings
+                .iter()
+                .any(|f| f.code == "ipv6_ndp_ra_lockout")
+        );
+
+        // 4. Live read-only collection executes safely without error.
+        let live = collect_live_host_network_readonly().expect("live readonly collect");
+        assert!(!live.host_os.is_empty());
+    }
+
+    #[test]
+    fn r1_10_per_rule_evaluation_rejects_dhcp_drop_with_unrelated_accept_and_ndp_drop_before_invalid()
+     {
+        let spec = LanBoundarySpec::default();
+
+        // Dynamic DHCPv4 + IPv6 host matching Management/DMZ interfaces.
+        let dhcp_and_v6_snap = HostNetworkSnapshot {
+            host_os: "linux".to_owned(),
+            ssh_client_ip: Some("10.52.60.15".to_owned()),
+            ssh_client_cidr: Some("10.52.60.0/24".to_owned()),
+            ssh_mgmt_ifname: Some("veth_mgmt".to_owned()),
+            interfaces: vec![
+                HostInterfaceInfo {
+                    ifname: "veth_mgmt".to_owned(),
+                    ipv4_cidrs: vec!["10.52.60.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:60::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: false,
+                },
+                HostInterfaceInfo {
+                    ifname: "veth_dmz".to_owned(),
+                    ipv4_cidrs: vec!["10.52.10.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:10::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: true,
+                },
+            ],
+            routes: vec![HostRouteInfo {
+                family: IpFamily::Ipv6,
+                dst: "default".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                via: Some("fe80::1".to_owned()),
+                is_dhcp: true,
+            }],
+            neighbors: vec![HostNeighborInfo {
+                family: IpFamily::Ipv6,
+                ip: "fe80::1".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                is_link_local: true,
+            }],
+        };
+
+        // 1. Ruleset with `udp dport 68 drop` and `udp dport 546 reject` alongside `iifname "lo" accept`
+        //    MUST trigger `dhcp_lease_lockout` (no cross-line false pass).
+        let dhcp_drop_nft = r#"table inet veil_home_boundary {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+        iifname "veth_dmz" ip6 hoplimit 255 icmpv6 type nd-router-advert accept
+        ct state invalid drop
+        iifname "veth_mgmt" tcp dport 22 accept
+        udp dport 68 drop
+        udp dport 546 reject
+        counter drop
+    }
+}"#;
+        let dhcp_rep =
+            inspect_lan_self_lockout_with_ruleset(&dhcp_and_v6_snap, &spec, Some(dhcp_drop_nft));
+        assert!(dhcp_rep.lockout_risk_detected);
+        let dhcp_finding = dhcp_rep
+            .findings
+            .iter()
+            .find(|f| f.code == "dhcp_lease_lockout")
+            .expect("udp dport 68 drop + unrelated accept must trigger dhcp_lease_lockout");
+        assert!(dhcp_finding.detail.contains("DHCPv4"));
+        assert!(dhcp_finding.detail.contains("DHCPv6"));
+
+        // 2. Ruleset with explicit per-rule DHCPv4 & DHCPv6 accept statements clears `dhcp_lease_lockout`.
+        let dhcp_allow_nft = r#"table inet veil_home_boundary {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+        iifname "veth_dmz" ip6 hoplimit 255 icmpv6 type nd-router-advert accept
+        ct state invalid drop
+        iifname "veth_mgmt" tcp dport 22 accept
+        iifname "veth_dmz" udp dport { 67, 68 } accept
+        iifname "veth_dmz" udp dport { 546, 547 } accept
+        counter drop
+    }
+}"#;
+        let clean_rep =
+            inspect_lan_self_lockout_with_ruleset(&dhcp_and_v6_snap, &spec, Some(dhcp_allow_nft));
+        assert!(
+            !clean_rep.lockout_risk_detected,
+            "explicit DHCPv4/v6 + NDP accepts should pass: {:?}",
+            clean_rep.findings
+        );
+
+        // 3. Ruleset with `icmpv6 type nd-neighbor-solicit drop` BEFORE `ct state invalid drop`
+        //    MUST trigger `ipv6_ndp_ra_lockout`!
+        let ndp_drop_nft = r#"table inet veil_home_boundary {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        icmpv6 type nd-neighbor-solicit drop
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-advert } accept
+        iifname "veth_dmz" ip6 hoplimit 255 icmpv6 type nd-router-advert accept
+        ct state invalid drop
+        iifname "veth_mgmt" tcp dport 22 accept
+        iifname "veth_dmz" udp dport { 67, 68 } accept
+        iifname "veth_dmz" udp dport { 546, 547 } accept
+        counter drop
+    }
+}"#;
+        let ndp_rep =
+            inspect_lan_self_lockout_with_ruleset(&dhcp_and_v6_snap, &spec, Some(ndp_drop_nft));
+        assert!(ndp_rep.lockout_risk_detected);
+        assert!(
+            ndp_rep
+                .findings
+                .iter()
+                .any(|f| f.code == "ipv6_ndp_ra_lockout"),
+            "nd-neighbor-solicit drop before ct state invalid drop must trigger ipv6_ndp_ra_lockout"
+        );
+    }
+
+    #[test]
+    fn r2b_02_ipv6_default_route_on_dmz_without_dmz_ra_accept_flags_lockout() {
+        let spec = LanBoundarySpec::default();
+        let snap = HostNetworkSnapshot {
+            host_os: "linux".to_owned(),
+            ssh_client_ip: Some("10.52.60.15".to_owned()),
+            ssh_client_cidr: Some("10.52.60.0/24".to_owned()),
+            ssh_mgmt_ifname: Some("veth_mgmt".to_owned()),
+            interfaces: vec![
+                HostInterfaceInfo {
+                    ifname: "veth_mgmt".to_owned(),
+                    ipv4_cidrs: vec!["10.52.60.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:60::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: false,
+                },
+                HostInterfaceInfo {
+                    ifname: "veth_dmz".to_owned(),
+                    ipv4_cidrs: vec!["10.52.10.1/24".to_owned()],
+                    ipv6_cidrs: vec!["fd52:0:0:10::1/64".to_owned()],
+                    is_up: true,
+                    is_dynamic_dhcp: false,
+                },
+            ],
+            routes: vec![HostRouteInfo {
+                family: IpFamily::Ipv6,
+                dst: "default".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                via: Some("fe80::1".to_owned()),
+                is_dhcp: false,
+            }],
+            neighbors: vec![HostNeighborInfo {
+                family: IpFamily::Ipv6,
+                ip: "fe80::1".to_owned(),
+                dev: "veth_dmz".to_owned(),
+                is_link_local: true,
+            }],
+        };
+
+        // Ruleset accepts nd-router-advert ONLY on `veth_iot`, NOT on `veth_dmz`.
+        let wrong_if_ra_nft = r#"table inet veil_home_boundary {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+        iifname "veth_iot" ip6 hoplimit 255 icmpv6 type nd-router-advert accept
+        ct state invalid drop
+        iifname "veth_mgmt" tcp dport 22 accept
+        counter drop
+    }
+}"#;
+
+        let rep = inspect_lan_self_lockout_with_ruleset(&snap, &spec, Some(wrong_if_ra_nft));
+        assert!(rep.lockout_risk_detected);
+        let finding = rep
+            .findings
+            .iter()
+            .find(|f| f.code == "ipv6_ndp_ra_lockout")
+            .expect("missing veth_dmz RA accept must trigger ipv6_ndp_ra_lockout even when default route is on dmz_if");
+        assert!(
+            finding.detail.contains("veth_dmz"),
+            "unexpected finding detail: {}",
+            finding.detail
+        );
     }
 }

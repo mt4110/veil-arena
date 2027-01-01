@@ -134,7 +134,7 @@ USAGE:
                                    [--workload-profile standard|realistic]
   veil-arena-resilience microvm-bench [--vm NAME] [--warden-tarball PATH]
                                       [--warden-tarball-sha256 HEX64] [--no-stop] [--out PATH]
-  veil-arena-resilience lan-boundary (render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp --addr IP:PORT [--timeout-ms MS]) [--json]
+  veil-arena-resilience lan-boundary (render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp --addr IP:PORT [--timeout-ms MS] | inspect --readonly [--ssh-client-cidr CIDR] [--fixture-json PATH]) [--json]
   veil-arena-resilience systemd render --service SVC [--unit-name NAME] [--exec-start PATH] [--arg ARG]...
                                        [--user USER --group GROUP | --dynamic-user] [--state-dir PATH]
                                        [--config-path PATH] [--read-write-path PATH]... [--type notify|simple]
@@ -163,6 +163,19 @@ USAGE:
                                          --new-key-id KEY --new-secret-hex-file PATH
                                          --lost-secret-hex-file PATH [--audit-ledger PATH]
                                          [--out PATH] [--now-unix TS] [--json]
+  veil-arena-resilience dr create-recovery-kit --kit-id ID --authority-key-id KEY
+                                               --authority-secret-hex-file PATH
+                                               --share-a-out PATH --share-b-out PATH
+                                               --manifest-out PATH [--passphrase-env ENV]
+                                               [--now-unix TS] [--json]
+  veil-arena-resilience dr verify-recovery-kit --manifest PATH --authority-public-hex-file PATH
+                                               --share-a PATH --share-b PATH [--passphrase-env ENV]
+                                               [--target-state-dir DIR] [--now-unix TS] [--json]
+  veil-arena-resilience defense-scorecard build --evidence-dir DIR --out PATH
+                                                [--markdown-out PATH] [--secret-hex-file PATH]
+                                                [--min-coverage-pct 98.0] [--now-unix TS] [--json]
+  veil-arena-resilience defense-scorecard verify --input PATH (--public-hex-file PATH | --allow-unsigned)
+                                                 [--min-coverage-pct 98.0] [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -196,9 +209,49 @@ fn write_new(path: &Path, content: &str, mode: u32) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn read_json(path: &Path) -> Result<Value, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+const MAX_READ_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular JSON file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return Err(format!(
+            "refusing non-regular or oversized JSON file {} (limit {max_bytes} B)",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "JSON file {} exceeds {max_bytes} B limit",
+            path.display()
+        ));
+    }
+    let text =
+        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    read_json_bounded(path, MAX_READ_JSON_BYTES)
 }
 
 fn cmd_keygen(args: &[String]) -> i32 {
@@ -2670,19 +2723,42 @@ fn cmd_proof_portal(args: &[String]) -> i32 {
 fn cmd_lan_boundary(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "lan-boundary subcommand required: render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp"
+            "lan-boundary subcommand required: render-nft | validate-nft | verify-matrix | deadman-plan | probe-tcp | inspect"
         );
         return 2;
     };
     let mut json_out = false;
     let mut addr: Option<std::net::SocketAddr> = None;
     let mut timeout_ms: u64 = 500;
+    let mut readonly_flag = false;
+    let mut ssh_client_cidr: Option<String> = None;
+    let mut fixture_json: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {
                 json_out = true;
                 i += 1;
+            }
+            "--readonly" => {
+                readonly_flag = true;
+                i += 1;
+            }
+            "--ssh-client-cidr" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for --ssh-client-cidr");
+                    return 2;
+                };
+                ssh_client_cidr = Some(val.clone());
+                i += 2;
+            }
+            "--fixture-json" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for --fixture-json");
+                    return 2;
+                };
+                fixture_json = Some(PathBuf::from(val));
+                i += 2;
             }
             "--addr" => {
                 let Some(val) = args.get(i + 1) else {
@@ -2720,6 +2796,81 @@ fn cmd_lan_boundary(args: &[String]) -> i32 {
     }
     let spec = resilience::lan_boundary::LanBoundarySpec::default();
     match sub {
+        "inspect" => {
+            if !readonly_flag {
+                eprintln!(
+                    "lan-boundary inspect requires --readonly (fail-closed read-only guarantee)"
+                );
+                return 2;
+            }
+            let mut snapshot = if let Some(fpath) = fixture_json {
+                let meta = match fs::symlink_metadata(&fpath) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("lan-boundary inspect stat fixture error: {e}");
+                        return 3;
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 2 * 1024 * 1024
+                {
+                    eprintln!("refusing symlink, non-regular, or oversized fixture JSON");
+                    return 3;
+                }
+                let val = match read_json(&fpath) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("lan-boundary inspect fixture error: {e}");
+                        return 3;
+                    }
+                };
+                match resilience::lan_boundary::HostNetworkSnapshot::from_json_value(&val) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lan-boundary inspect fixture schema error: {e}");
+                        return 3;
+                    }
+                }
+            } else {
+                match resilience::lan_boundary::collect_live_host_network_readonly() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("lan-boundary inspect live collect error: {e}");
+                        return 3;
+                    }
+                }
+            };
+            if let Some(cidr) = ssh_client_cidr {
+                let valid_cidr = cidr.split_once('/').is_some_and(|(ip_s, pref_s)| {
+                    match (ip_s.parse::<std::net::IpAddr>(), pref_s.parse::<u8>()) {
+                        (Ok(std::net::IpAddr::V4(_)), Ok(p)) => (1..=32).contains(&p),
+                        (Ok(std::net::IpAddr::V6(_)), Ok(p)) => (1..=128).contains(&p),
+                        _ => false,
+                    }
+                });
+                if !valid_cidr {
+                    eprintln!("invalid --ssh-client-cidr: {cidr}");
+                    return 2;
+                }
+                snapshot.ssh_client_cidr = Some(cidr);
+            }
+            let report = resilience::lan_boundary::inspect_lan_self_lockout(&snapshot, &spec);
+            let serialized = serde_json::to_string_pretty(&report.to_json_value()).unwrap();
+            if json_out {
+                println!("{serialized}");
+            } else {
+                println!(
+                    "LAN_INSPECT readonly={} mutated={} lockout_risk={} findings={} ifaces={} routes={} neighbors={}",
+                    report.readonly_enforced,
+                    report.mutated_host_state,
+                    report.lockout_risk_detected,
+                    report.findings.len(),
+                    report.interface_count,
+                    report.route_count,
+                    report.neighbor_count
+                );
+            }
+            if report.lockout_risk_detected { 1 } else { 0 }
+        }
         "probe-tcp" => {
             let Some(target) = addr else {
                 eprintln!("--addr IP:PORT is required for probe-tcp");
@@ -3789,13 +3940,41 @@ fn cmd_ab_deploy(args: &[String]) -> i32 {
     }
 }
 
+fn read_passphrase_from_env(env_name: &str) -> Result<String, String> {
+    if env_name.is_empty()
+        || env_name.len() > 64
+        || !env_name.bytes().enumerate().all(|(idx, b)| {
+            if idx == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+    {
+        return Err(format!(
+            "invalid --passphrase-env variable name `{env_name}`"
+        ));
+    }
+    let val = std::env::var(env_name)
+        .map_err(|_| format!("environment variable `{env_name}` is not set"))?;
+    if val.is_empty() {
+        return Err(format!(
+            "environment variable `{env_name}` must not be empty"
+        ));
+    }
+    Ok(val)
+}
+
 fn cmd_dr(args: &[String]) -> i32 {
     use resilience::dr_ops::{
-        DrBundleCreateRequest, create_dr_bundle, execute_dr_drill, write_dr_atomic_0600,
+        DrBundleCreateRequest, create_dr_bundle, create_offline_recovery_kit, execute_dr_drill,
+        verify_offline_recovery_kit, write_dr_atomic_0600,
     };
 
     let Some(sub) = args.first().map(String::as_str) else {
-        eprintln!("dr subcommand required: create-bundle | execute-drill");
+        eprintln!(
+            "dr subcommand required: create-bundle | execute-drill | create-recovery-kit | verify-recovery-kit"
+        );
         return 2;
     };
 
@@ -4137,8 +4316,521 @@ fn cmd_dr(args: &[String]) -> i32 {
                 }
             }
         }
+        "create-recovery-kit" => {
+            let mut kit_id: Option<String> = None;
+            let mut authority_key_id: Option<String> = None;
+            let mut authority_secret_file: Option<PathBuf> = None;
+            let mut share_a_out: Option<PathBuf> = None;
+            let mut share_b_out: Option<PathBuf> = None;
+            let mut manifest_out: Option<PathBuf> = None;
+            let mut passphrase_env: Option<String> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--kit-id"
+                    | "--authority-key-id"
+                    | "--authority-secret-hex-file"
+                    | "--share-a-out"
+                    | "--share-b-out"
+                    | "--manifest-out"
+                    | "--passphrase-env"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--kit-id" => kit_id = Some(val.clone()),
+                            "--authority-key-id" => authority_key_id = Some(val.clone()),
+                            "--authority-secret-hex-file" => {
+                                authority_secret_file = Some(PathBuf::from(val));
+                            }
+                            "--share-a-out" => share_a_out = Some(PathBuf::from(val)),
+                            "--share-b-out" => share_b_out = Some(PathBuf::from(val)),
+                            "--manifest-out" => manifest_out = Some(PathBuf::from(val)),
+                            "--passphrase-env" => passphrase_env = Some(val.clone()),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr create-recovery-kit option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let (
+                Some(kit_id),
+                Some(authority_key_id),
+                Some(auth_sk_path),
+                Some(share_a_out),
+                Some(share_b_out),
+                Some(manifest_out),
+            ) = (
+                kit_id,
+                authority_key_id,
+                authority_secret_file,
+                share_a_out,
+                share_b_out,
+                manifest_out,
+            )
+            else {
+                eprintln!("missing required arguments for `dr create-recovery-kit`");
+                return 2;
+            };
+
+            let auth_sk = match load_secret_key_0600_safe(&auth_sk_path) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("dr create-recovery-kit key error: {e}");
+                    return 3;
+                }
+            };
+            let mut passphrase_opt = match passphrase_env {
+                Some(env_name) => match read_passphrase_from_env(&env_name) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("dr create-recovery-kit passphrase error: {e}");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+
+            let res = create_offline_recovery_kit(
+                &kit_id,
+                &authority_key_id,
+                &auth_sk,
+                &share_a_out,
+                &share_b_out,
+                &manifest_out,
+                passphrase_opt.as_deref(),
+                now_unix.unwrap_or_else(default_now),
+            );
+            if let Some(p) = passphrase_opt.take() {
+                let mut bytes = p.into_bytes();
+                bytes.fill(0);
+                std::hint::black_box(&mut bytes);
+            }
+
+            match res {
+                Ok(manifest) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&manifest.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DR_RECOVERY_KIT_CREATED kit_id={} recovery_pk={} passphrase_required={} kdf_iterations={}",
+                            manifest.kit_id,
+                            manifest.recovery_public_key_hex,
+                            manifest.passphrase_required,
+                            manifest.kdf_iterations
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("dr create-recovery-kit error: {e}");
+                    3
+                }
+            }
+        }
+        "verify-recovery-kit" => {
+            let mut manifest_path: Option<PathBuf> = None;
+            let mut auth_pub_file: Option<PathBuf> = None;
+            let mut share_a: Option<PathBuf> = None;
+            let mut share_b: Option<PathBuf> = None;
+            let mut passphrase_env: Option<String> = None;
+            let mut target_state_dir: Option<PathBuf> = None;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--manifest"
+                    | "--authority-public-hex-file"
+                    | "--share-a"
+                    | "--share-b"
+                    | "--passphrase-env"
+                    | "--target-state-dir"
+                    | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--manifest" => manifest_path = Some(PathBuf::from(val)),
+                            "--authority-public-hex-file" => {
+                                auth_pub_file = Some(PathBuf::from(val));
+                            }
+                            "--share-a" => share_a = Some(PathBuf::from(val)),
+                            "--share-b" => share_b = Some(PathBuf::from(val)),
+                            "--passphrase-env" => passphrase_env = Some(val.clone()),
+                            "--target-state-dir" => target_state_dir = Some(PathBuf::from(val)),
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown dr verify-recovery-kit option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let (Some(manifest_path), Some(auth_pub_file), Some(share_a), Some(share_b)) =
+                (manifest_path, auth_pub_file, share_a, share_b)
+            else {
+                eprintln!("missing required arguments for `dr verify-recovery-kit`");
+                return 2;
+            };
+
+            let auth_vk = match load_public_key_regular(&auth_pub_file) {
+                Ok(vk) => vk,
+                Err(e) => {
+                    eprintln!("dr verify-recovery-kit authority key error: {e}");
+                    return 3;
+                }
+            };
+            let mut passphrase_opt = match passphrase_env {
+                Some(env_name) => match read_passphrase_from_env(&env_name) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("dr verify-recovery-kit passphrase error: {e}");
+                        return 1;
+                    }
+                },
+                None => None,
+            };
+
+            let res = verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &share_b,
+                passphrase_opt.as_deref(),
+                target_state_dir.as_deref(),
+                now_unix.unwrap_or_else(default_now),
+            );
+            if let Some(p) = passphrase_opt.take() {
+                let mut bytes = p.into_bytes();
+                bytes.fill(0);
+                std::hint::black_box(&mut bytes);
+            }
+
+            match res {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DR_RECOVERY_KIT_VERIFIED kit_id={} ok={} challenge={} marker={} leaked_bytes={}",
+                            report.kit_id,
+                            report.verified_ok,
+                            report.live_challenge_verified,
+                            report.trust_marker_written,
+                            report.secret_leaked_bytes
+                        );
+                    }
+                    if report.verified_ok { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("dr verify-recovery-kit failed: {e}");
+                    1
+                }
+            }
+        }
         other => {
             eprintln!("unknown dr subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn cmd_defense_scorecard(args: &[String]) -> i32 {
+    use resilience::defense_scorecard::{
+        HomeDefenseScorecardV1, build_defense_scorecard, verify_defense_scorecard,
+        write_defense_scorecard_files,
+    };
+
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("defense-scorecard subcommand required: build | verify");
+        return 2;
+    };
+
+    let default_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    match sub {
+        "build" => {
+            let mut evidence_dir: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut markdown_out: Option<PathBuf> = None;
+            let mut secret_hex_file: Option<PathBuf> = None;
+            let mut min_coverage_pct: f64 = 98.0;
+            let mut now_unix: Option<u64> = None;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    flag @ ("--evidence-dir" | "--out" | "--markdown-out" | "--secret-hex-file"
+                    | "--min-coverage-pct" | "--now-unix") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--evidence-dir" => evidence_dir = Some(PathBuf::from(val)),
+                            "--out" => out = Some(PathBuf::from(val)),
+                            "--markdown-out" => markdown_out = Some(PathBuf::from(val)),
+                            "--secret-hex-file" => secret_hex_file = Some(PathBuf::from(val)),
+                            "--min-coverage-pct" => match val.parse::<f64>() {
+                                Ok(v) if v.is_finite() && (0.0..=100.0).contains(&v) => {
+                                    min_coverage_pct = v;
+                                }
+                                _ => {
+                                    eprintln!("invalid --min-coverage-pct: {val}");
+                                    return 2;
+                                }
+                            },
+                            "--now-unix" => match val.parse::<u64>() {
+                                Ok(n) => now_unix = Some(n),
+                                Err(_) => {
+                                    eprintln!("invalid --now-unix: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown defense-scorecard build option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let (Some(evidence_dir), Some(out_path)) = (evidence_dir, out) else {
+                eprintln!("defense-scorecard build requires --evidence-dir DIR and --out PATH");
+                return 2;
+            };
+            let sk = match secret_hex_file {
+                Some(p) => match load_secret_key_0600_safe(&p) {
+                    Ok(k) => Some(k),
+                    Err(e) => {
+                        eprintln!("defense-scorecard build key error: {e}");
+                        return 3;
+                    }
+                },
+                None => None,
+            };
+
+            match build_defense_scorecard(
+                &evidence_dir,
+                sk.as_ref(),
+                now_unix.unwrap_or_else(default_now),
+            ) {
+                Ok(sc) => {
+                    if let Err(e) =
+                        write_defense_scorecard_files(&sc, &out_path, markdown_out.as_deref())
+                    {
+                        eprintln!("defense-scorecard build write error: {e}");
+                        return 3;
+                    }
+                    let meets_threshold = sc.coverage_pct + 1e-9 >= min_coverage_pct;
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&sc.to_json_value()).unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DEFENSE_SCORECARD covered={}/{} ({:.2}%) min={:.2}% tier1={} tier2={} tier3={} oos={} meets_threshold={}",
+                            sc.covered_threats,
+                            sc.total_threats,
+                            sc.coverage_pct,
+                            min_coverage_pct,
+                            sc.tier1_count,
+                            sc.tier2_count,
+                            sc.tier3_count,
+                            sc.out_of_scope_count,
+                            meets_threshold
+                        );
+                    }
+                    if meets_threshold { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("defense-scorecard build error: {e}");
+                    3
+                }
+            }
+        }
+        "verify" => {
+            let mut input: Option<PathBuf> = None;
+            let mut pub_hex_file: Option<PathBuf> = None;
+            let mut allow_unsigned = false;
+            let mut min_coverage_pct: f64 = 98.0;
+            let mut json_out = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--allow-unsigned" => {
+                        allow_unsigned = true;
+                        i += 1;
+                    }
+                    flag @ ("--input" | "--public-hex-file" | "--min-coverage-pct") => {
+                        let Some(val) = args.get(i + 1) else {
+                            eprintln!("missing value for {flag}");
+                            return 2;
+                        };
+                        match flag {
+                            "--input" => input = Some(PathBuf::from(val)),
+                            "--public-hex-file" => pub_hex_file = Some(PathBuf::from(val)),
+                            "--min-coverage-pct" => match val.parse::<f64>() {
+                                Ok(v) if v.is_finite() && (0.0..=100.0).contains(&v) => {
+                                    min_coverage_pct = v;
+                                }
+                                _ => {
+                                    eprintln!("invalid --min-coverage-pct: {val}");
+                                    return 2;
+                                }
+                            },
+                            _ => unreachable!(),
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown defense-scorecard verify option: {other}");
+                        return 2;
+                    }
+                }
+            }
+
+            let Some(in_path) = input else {
+                eprintln!("defense-scorecard verify requires --input PATH");
+                return 2;
+            };
+            if pub_hex_file.is_none() && !allow_unsigned {
+                eprintln!(
+                    "defense-scorecard verify requires --public-hex-file PATH (or explicit --allow-unsigned)"
+                );
+                return 2;
+            }
+            let vk = match pub_hex_file {
+                Some(p) => match load_public_key_regular(&p) {
+                    Ok(k) => Some(k),
+                    Err(e) => {
+                        eprintln!("defense-scorecard verify public key error: {e}");
+                        return 3;
+                    }
+                },
+                None => None,
+            };
+            let val = match read_json_bounded(&in_path, 2 * 1024 * 1024) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("defense-scorecard verify JSON error: {e}");
+                    return 3;
+                }
+            };
+            let parsed = HomeDefenseScorecardV1::from_json_value(&val)
+                .and_then(|sc| verify_defense_scorecard(&sc, vk.as_ref()).map(|()| sc));
+            match parsed {
+                Ok(sc) => {
+                    let meets_threshold = sc.coverage_pct + 1e-9 >= min_coverage_pct;
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "valid": meets_threshold,
+                                "schema_version": sc.schema_version,
+                                "covered_threats": sc.covered_threats,
+                                "total_threats": sc.total_threats,
+                                "coverage_pct": sc.coverage_pct,
+                                "min_coverage_pct": min_coverage_pct,
+                                "meets_threshold": meets_threshold,
+                                "content_sha256": sc.content_sha256,
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!(
+                            "DEFENSE_SCORECARD_VERIFY valid={} covered={}/{} ({:.2}%) min={:.2}%",
+                            meets_threshold,
+                            sc.covered_threats,
+                            sc.total_threats,
+                            sc.coverage_pct,
+                            min_coverage_pct
+                        );
+                    }
+                    if meets_threshold { 0 } else { 1 }
+                }
+                Err(e) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "valid": false,
+                                "error": e,
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!("DEFENSE_SCORECARD_INVALID: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown defense-scorecard subcommand: {other}");
             2
         }
     }
@@ -4188,6 +4880,7 @@ fn main() {
         Some("upgrade-check") => cmd_upgrade_check(&args[1..]),
         Some("ab-deploy") => cmd_ab_deploy(&args[1..]),
         Some("dr") => cmd_dr(&args[1..]),
+        Some("defense-scorecard") => cmd_defense_scorecard(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
@@ -4617,6 +5310,250 @@ mod cli_lv66_ab_deploy_and_dr_tests {
         );
         assert_eq!(rep_ledger_val["audit_entries_lost"], json!(0));
         let _ = l_e1;
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_lv73_lv74_lv76_end_to_end_flows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("veil-arena-lv73-76-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let (auth_sk, auth_vk) = generate_keypair().unwrap();
+        let auth_sk_file = base.join("auth.sk");
+        let auth_pk_file = base.join("auth.pk");
+        fs::write(
+            &auth_sk_file,
+            format!("{}\n", hex_encode(&auth_sk.to_bytes())),
+        )
+        .unwrap();
+        fs::set_permissions(&auth_sk_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &auth_pk_file,
+            format!("{}\n", hex_encode(auth_vk.as_bytes())),
+        )
+        .unwrap();
+
+        // 1. Lv 73 CLI: create-recovery-kit & verify-recovery-kit (without env mutation race)
+        let share_a = base.join("share_a.hex");
+        let share_b = base.join("share_b.hex");
+        let manifest = base.join("manifest.json");
+        let recovered_dir = base.join("recovered-state");
+        assert_eq!(
+            cmd_dr(&[
+                "create-recovery-kit".into(),
+                "--kit-id".into(),
+                "kit-cli-lv73".into(),
+                "--authority-key-id".into(),
+                "hub-auth-1".into(),
+                "--authority-secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--share-a-out".into(),
+                share_a.display().to_string(),
+                "--share-b-out".into(),
+                share_b.display().to_string(),
+                "--manifest-out".into(),
+                manifest.display().to_string(),
+                "--now-unix".into(),
+                "1800001000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // Single-factor (share_a twice) must fail closed (exit 1).
+        assert_eq!(
+            cmd_dr(&[
+                "verify-recovery-kit".into(),
+                "--manifest".into(),
+                manifest.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--share-a".into(),
+                share_a.display().to_string(),
+                "--share-b".into(),
+                share_a.display().to_string(),
+                "--now-unix".into(),
+                "1800001010".into(),
+            ]),
+            1
+        );
+        // Valid 2-of-2 + target-state-dir succeeds and writes trust marker.
+        assert_eq!(
+            cmd_dr(&[
+                "verify-recovery-kit".into(),
+                "--manifest".into(),
+                manifest.display().to_string(),
+                "--authority-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--share-a".into(),
+                share_a.display().to_string(),
+                "--share-b".into(),
+                share_b.display().to_string(),
+                "--target-state-dir".into(),
+                recovered_dir.display().to_string(),
+                "--now-unix".into(),
+                "1800001010".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert!(
+            recovered_dir
+                .join("dr-offline-recovery-trust-marker.json")
+                .exists()
+        );
+
+        // 2. Lv 74 CLI: defense-scorecard build & verify
+        let ev_dir = base.join("evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+        let mut tmap = serde_json::Map::new();
+        for (idx, item) in resilience::defense_scorecard::THREAT_CATALOG_V1
+            .iter()
+            .enumerate()
+        {
+            if item.is_out_of_scope_residual {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            tmap.insert(
+                item.id.to_owned(),
+                json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": "primary.json",
+                    "secret_leaked_bytes": 0,
+                }),
+            );
+        }
+        fs::write(
+            ev_dir.join("evidence.json"),
+            serde_json::to_string_pretty(&json!({
+                "generated_at_unix": 1_800_001_000u64,
+                "threats": tmap,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sc_out = base.join("scorecard.json");
+        let md_out = base.join("scorecard.md");
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "build".into(),
+                "--evidence-dir".into(),
+                ev_dir.display().to_string(),
+                "--out".into(),
+                sc_out.display().to_string(),
+                "--markdown-out".into(),
+                md_out.display().to_string(),
+                "--secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--min-coverage-pct".into(),
+                "98.0".into(),
+                "--now-unix".into(),
+                "1800001000".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert!(md_out.exists());
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "verify".into(),
+                "--input".into(),
+                sc_out.display().to_string(),
+                "--public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--min-coverage-pct".into(),
+                "98.0".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // R1-09: omitting both --public-hex-file and --allow-unsigned must fail closed (exit 2).
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "verify".into(),
+                "--input".into(),
+                sc_out.display().to_string(),
+                "--json".into(),
+            ]),
+            2
+        );
+        // Explicit --allow-unsigned succeeds on valid scorecard.
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "verify".into(),
+                "--input".into(),
+                sc_out.display().to_string(),
+                "--allow-unsigned".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // R1-12: read_json must reject symlinks and oversized files.
+        let link_json = base.join("scorecard-link.json");
+        std::os::unix::fs::symlink(&sc_out, &link_json).unwrap();
+        assert!(read_json(&link_json).is_err());
+        assert!(read_json_bounded(&sc_out, 16).is_err());
+
+        // 3. Lv 76 CLI: lan-boundary inspect (--readonly mandatory; fixture safe vs risky)
+        assert_eq!(
+            cmd_lan_boundary(&["inspect".into(), "--json".into()]),
+            2,
+            "omitting --readonly must fail closed with exit 2"
+        );
+        let safe_fixture = base.join("safe-net.json");
+        fs::write(
+            &safe_fixture,
+            serde_json::to_string_pretty(&json!({
+                "host_os": "linux",
+                "ssh_client_cidr": "10.52.60.0/24",
+                "ssh_mgmt_ifname": "veth_mgmt",
+                "interfaces": [
+                    {"ifname": "veth_mgmt", "ipv4_cidrs": ["10.52.60.1/24"], "ipv6_cidrs": ["fd52:0:0:60::1/64"], "is_up": true, "is_dynamic_dhcp": false},
+                    {"ifname": "veth_dmz", "ipv4_cidrs": ["10.52.10.1/24"], "ipv6_cidrs": ["fd52:0:0:10::1/64"], "is_up": true, "is_dynamic_dhcp": false}
+                ],
+                "routes": [
+                    {"family": "ipv6", "dst": "default", "dev": "veth_dmz", "via": "fe80::1", "is_dhcp": false}
+                ],
+                "neighbors": [
+                    {"family": "ipv6", "ip": "fe80::1", "dev": "veth_dmz", "is_link_local": true}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_lan_boundary(&[
+                "inspect".into(),
+                "--readonly".into(),
+                "--fixture-json".into(),
+                safe_fixture.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        // Overriding SSH client CIDR to untrusted IoT subnet triggers lockout detection (exit 1).
+        assert_eq!(
+            cmd_lan_boundary(&[
+                "inspect".into(),
+                "--readonly".into(),
+                "--fixture-json".into(),
+                safe_fixture.display().to_string(),
+                "--ssh-client-cidr".into(),
+                "10.52.20.0/24".into(),
+                "--json".into(),
+            ]),
+            1
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

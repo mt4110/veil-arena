@@ -8,6 +8,9 @@ mod breakglass_ops;
 #[path = "../resilience/deadman_ops.rs"]
 mod deadman_ops;
 #[allow(dead_code)]
+#[path = "../resilience/defense_scorecard.rs"]
+mod defense_scorecard;
+#[allow(dead_code)]
 #[path = "../resilience/dr_ops.rs"]
 mod dr_ops;
 #[path = "../resilience/home_bridge.rs"]
@@ -26,25 +29,32 @@ use deadman_ops::{
     build_zero_secret_alert, evaluate_deadman_heartbeat, issue_deadman_heartbeat,
     post_webhook_alert,
 };
+use defense_scorecard::{HomeDefenseScorecardV1, verify_defense_scorecard};
 use dr_ops::DrDrillReportV1;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use home_bridge::{
-    BridgeAbDeploySummary, BridgeBreakGlassSummary, BridgeDrSummary, BridgeSlaSummary,
-    HomeBridgeExportOptions, HomeBridgeSnapshotV1, HomeBridgeTelemetryV1_1,
-    export_home_bridge_snapshot, export_home_bridge_snapshot_v1_1, validate_home_bridge_snapshot,
+    BridgeAbDeploySummary, BridgeBreakGlassSummary, BridgeDefenseScorecardSummary, BridgeDrSummary,
+    BridgeSlaSummary, HomeBridgeExportOptions, HomeBridgeSnapshotV1, HomeBridgeTelemetryV1_1,
+    contains_local_path_leak, export_home_bridge_snapshot, export_home_bridge_snapshot_v1_1,
+    validate_home_bridge_snapshot,
 };
+use sha2::{Digest, Sha256};
 use status_ops::{
     LayerHealth, MAX_STATE_FILE_BYTES, TempExceptionGrant, TempExceptionIssueRequest,
-    append_exception_record, inspect_stack_status, issue_temp_exception, now_unix_secs,
-    verify_temp_exception,
+    append_exception_record, combine_health, contains_secret_like_token, encode_hex_lower,
+    inspect_stack_status, issue_temp_exception, now_unix_secs, verify_temp_exception,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -63,9 +73,17 @@ Usage:
                         [--schema-v1-1] [--breakglass-ledger PATH] [--breakglass-public-hex-file PATH]
                         [--breakglass-min-seq N] [--breakglass-expected-tip-sha256 HEX64]
                         [--ab-state PATH] [--dr-report PATH] [--sla-json PATH]
+                        [--defense-scorecard PATH] [--defense-scorecard-public-hex-file PATH]
+                        [--allow-unsigned-scorecard] [--recent-locks N] [--recent-unlocks N]
                         [--secret-hex-file PATH] [--out PATH] [--now-unix TS]
   veil-status bridge validate --input PATH (--public-hex-file PATH | --allow-unsigned)
                         [--max-age-secs SECS] [--now-unix TS] [--json]
+  veil-status home-check --node PATH [--node PATH ...] (--public-hex-file PATH | --allow-unsigned)
+                        [--max-age-secs SECS] [--now-unix TS] [--json]
+  veil-status notify --input PATH (--public-hex-file PATH | --allow-unsigned)
+                        --channel loopback-webhook|macos-dry-run|macos-live
+                        [--webhook-addr 127.0.0.1:PORT] [--webhook-path PATH]
+                        [--alert-secret-hex-file PATH] [--max-age-secs SECS] [--now-unix TS] [--json]
   veil-status deadman beat --subject ID --host-id ID --pid PID --seq N --max-interval-secs SECS
                         --state-sha256 HEX64 --secret-hex-file PATH --out PATH [--now-unix TS]
   veil-status deadman check --subject ID --heartbeat PATH (--public-hex-file PATH | --allow-unsigned)
@@ -334,6 +352,11 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                     let mut ab_state_file: Option<PathBuf> = None;
                     let mut dr_report_file: Option<PathBuf> = None;
                     let mut sla_json_file: Option<PathBuf> = None;
+                    let mut defense_scorecard_file: Option<PathBuf> = None;
+                    let mut defense_scorecard_pub_file: Option<PathBuf> = None;
+                    let mut allow_unsigned_scorecard = false;
+                    let mut recent_locks: Option<u64> = None;
+                    let mut recent_unlocks: Option<u64> = None;
                     let mut out: Option<PathBuf> = None;
                     let mut now_unix: Option<u64> = None;
                     let mut i = 2;
@@ -399,6 +422,35 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                 sla_json_file =
                                     Some(PathBuf::from(next_arg(&args, &mut i, "--sla-json")?));
                             }
+                            "--defense-scorecard" => {
+                                defense_scorecard_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--defense-scorecard",
+                                )?));
+                            }
+                            "--defense-scorecard-public-hex-file" => {
+                                defense_scorecard_pub_file = Some(PathBuf::from(next_arg(
+                                    &args,
+                                    &mut i,
+                                    "--defense-scorecard-public-hex-file",
+                                )?));
+                            }
+                            "--allow-unsigned-scorecard" => allow_unsigned_scorecard = true,
+                            "--recent-locks" => {
+                                recent_locks = Some(
+                                    next_arg(&args, &mut i, "--recent-locks")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --recent-locks".to_owned())?,
+                                );
+                            }
+                            "--recent-unlocks" => {
+                                recent_unlocks = Some(
+                                    next_arg(&args, &mut i, "--recent-unlocks")?
+                                        .parse::<u64>()
+                                        .map_err(|_| "invalid --recent-unlocks".to_owned())?,
+                                );
+                            }
                             "--out" => out = Some(PathBuf::from(next_arg(&args, &mut i, "--out")?)),
                             "--now-unix" => {
                                 now_unix = Some(
@@ -418,10 +470,26 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                             || breakglass_expected_tip.is_some()
                             || ab_state_file.is_some()
                             || dr_report_file.is_some()
-                            || sla_json_file.is_some())
+                            || sla_json_file.is_some()
+                            || defense_scorecard_file.is_some()
+                            || defense_scorecard_pub_file.is_some()
+                            || allow_unsigned_scorecard
+                            || recent_locks.is_some()
+                            || recent_unlocks.is_some())
                     {
                         return Err(
-                            "v1.1 telemetry flags (--breakglass-ledger, --breakglass-min-seq, --breakglass-expected-tip-sha256, --ab-state, --dr-report, --sla-json) require --schema-v1-1"
+                            "v1.1 telemetry flags (--breakglass-ledger, --breakglass-min-seq, --breakglass-expected-tip-sha256, --ab-state, --dr-report, --sla-json, --defense-scorecard, --defense-scorecard-public-hex-file, --allow-unsigned-scorecard, --recent-locks, --recent-unlocks) require --schema-v1-1"
+                                .to_owned(),
+                        );
+                    }
+                    if defense_scorecard_file.is_none()
+                        && (recent_locks.is_some()
+                            || recent_unlocks.is_some()
+                            || defense_scorecard_pub_file.is_some()
+                            || allow_unsigned_scorecard)
+                    {
+                        return Err(
+                            "--defense-scorecard-public-hex-file, --allow-unsigned-scorecard, --recent-locks, and --recent-unlocks require --defense-scorecard"
                                 .to_owned(),
                         );
                     }
@@ -543,6 +611,50 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                             }
                             None => None,
                         };
+                        let defense_scorecard = match defense_scorecard_file {
+                            Some(p) => {
+                                let raw = read_regular_string_strict(&p, MAX_STATE_FILE_BYTES)?;
+                                let val: serde_json::Value = serde_json::from_str(&raw)
+                                    .map_err(|e| format!("parse --defense-scorecard JSON: {e}"))?;
+                                let sc = HomeDefenseScorecardV1::from_json_value(&val)?;
+                                let sc_vk = match &defense_scorecard_pub_file {
+                                    Some(pp) => {
+                                        let pk_raw =
+                                            read_regular_string_strict(pp, MAX_KEY_FILE_BYTES)?;
+                                        Some(
+                                            VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                                                .map_err(|_| {
+                                                    "invalid Ed25519 public key".to_owned()
+                                                })?,
+                                        )
+                                    }
+                                    None if allow_unsigned_scorecard => None,
+                                    None => match sk.as_ref() {
+                                        Some(key) => Some(key.verifying_key()),
+                                        None => {
+                                            return Err(
+                                                "--defense-scorecard requires --defense-scorecard-public-hex-file (or --secret-hex-file matching signer) or explicit --allow-unsigned-scorecard"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                    },
+                                };
+                                verify_defense_scorecard(&sc, sc_vk.as_ref())?;
+                                Some(BridgeDefenseScorecardSummary {
+                                    coverage_pct_x100: sc.coverage_pct_x100,
+                                    covered_threats: sc.covered_threats,
+                                    total_threats: sc.total_threats,
+                                    tier1_count: sc.tier1_count,
+                                    tier2_count: sc.tier2_count,
+                                    tier3_count: sc.tier3_count,
+                                    out_of_scope_count: sc.out_of_scope_count,
+                                    recent_locks: recent_locks.unwrap_or(0),
+                                    recent_unlocks: recent_unlocks.unwrap_or(0),
+                                    scorecard_sha256: sc.content_sha256,
+                                })
+                            }
+                            None => None,
+                        };
                         export_home_bridge_snapshot_v1_1(
                             &summary,
                             export_opts,
@@ -552,6 +664,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                 dr,
                                 sla,
                                 recovery_guide: None,
+                                defense_scorecard,
                             },
                             sk.as_ref(),
                         )?
@@ -1537,7 +1650,752 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 ),
             }
         }
+        "home-check" => run_home_check(&args[1..]),
+        "notify" => run_notify(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`. Run --help.")),
+    }
+}
+
+const MAX_COCKPIT_NODES: usize = 64;
+const HOME_COCKPIT_SCHEMA_V1: &str = "veil-home-cockpit.v1";
+const HOME_NOTIFICATION_SCHEMA_V1: &str = "veil-home-notification.v1";
+const HOME_NOTIFICATION_DOMAIN_V1: &[u8] = b"VEIL_HOME_NOTIFICATION_V1\0";
+
+fn contains_pii_pattern(text: &str) -> bool {
+    // Email pattern check: non-empty local@domain.tld
+    for tok in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')
+    }) {
+        if let Some((local, domain)) = tok.split_once('@')
+            && !local.is_empty()
+            && domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return true;
+        }
+    }
+    // Phone number pattern check: contiguous phone-like span with >= 10 digits and phone separators
+    let mut digits = 0usize;
+    let mut has_sep = false;
+    let mut has_plus = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if matches!(ch, '-' | ' ' | '(' | ')') && digits > 0 {
+            has_sep = true;
+        } else if ch == '+' && digits == 0 {
+            has_plus = true;
+        } else {
+            if digits >= 10 && (has_sep || has_plus) {
+                return true;
+            }
+            digits = 0;
+            has_sep = false;
+            has_plus = false;
+        }
+    }
+    digits >= 10 && (has_sep || has_plus)
+}
+
+fn validate_clean_notification_text(field: &str, text: &str, max_len: usize) -> Result<(), String> {
+    if text.is_empty() || text.len() > max_len {
+        return Err(format!("{field} must be 1..={max_len} bytes"));
+    }
+    if text.chars().any(|c| c.is_control() || !c.is_ascii()) {
+        return Err(format!(
+            "{field} must be printable ASCII without control chars"
+        ));
+    }
+    if text
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'$' | b';' | b'|' | b'&' | b'\\' | b'"' | b'\''))
+    {
+        return Err(format!("{field} forbids shell/AppleScript metacharacters"));
+    }
+    if contains_secret_like_token(text) {
+        return Err(format!("refusing {field} containing secret-like token"));
+    }
+    if contains_local_path_leak(text) {
+        return Err(format!("refusing {field} containing local host path"));
+    }
+    if contains_pii_pattern(text) {
+        return Err(format!("refusing {field} containing PII (email/phone)"));
+    }
+    Ok(())
+}
+
+fn run_home_check(args: &[String]) -> Result<i32, String> {
+    let mut node_paths: Vec<PathBuf> = Vec::new();
+    let mut pub_hex_file: Option<PathBuf> = None;
+    let mut allow_unsigned = false;
+    let mut max_age_secs: u64 = 300;
+    let mut now_unix: Option<u64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--node" => node_paths.push(PathBuf::from(next_arg(args, &mut i, "--node")?)),
+            "--public-hex-file" => {
+                pub_hex_file = Some(PathBuf::from(next_arg(args, &mut i, "--public-hex-file")?));
+            }
+            "--allow-unsigned" => allow_unsigned = true,
+            "--max-age-secs" => {
+                max_age_secs = next_arg(args, &mut i, "--max-age-secs")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --max-age-secs".to_owned())?;
+            }
+            "--now-unix" => {
+                now_unix = Some(
+                    next_arg(args, &mut i, "--now-unix")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                );
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown home-check flag: {other}")),
+        }
+        i += 1;
+    }
+
+    if node_paths.is_empty() {
+        return Err("home-check requires at least one --node PATH".to_owned());
+    }
+    if node_paths.len() > MAX_COCKPIT_NODES {
+        return Err(format!(
+            "home-check supports at most {MAX_COCKPIT_NODES} nodes"
+        ));
+    }
+    let vk = match pub_hex_file {
+        Some(pp) => {
+            let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
+            Some(
+                VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                    .map_err(|_| "invalid Ed25519 public key".to_owned())?,
+            )
+        }
+        None if allow_unsigned => None,
+        None => {
+            return Err(
+                "home-check requires --public-hex-file PATH (or explicit --allow-unsigned)"
+                    .to_owned(),
+            );
+        }
+    };
+
+    let now = now_unix.unwrap_or_else(now_unix_secs);
+    let mut snapshots: Vec<HomeBridgeSnapshotV1> = Vec::with_capacity(node_paths.len());
+    let mut seen_hosts: BTreeSet<String> = BTreeSet::new();
+
+    for path in &node_paths {
+        let raw = match read_regular_string_strict(path, MAX_STATE_FILE_BYTES) {
+            Ok(s) => s,
+            Err(_) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema_version": HOME_COCKPIT_SCHEMA_V1,
+                            "read_only": true,
+                            "valid": false,
+                            "error": "node_snapshot_read_rejected",
+                        })
+                    );
+                } else {
+                    eprintln!("HOME_CHECK_INVALID: node_snapshot_read_rejected");
+                }
+                return Ok(3);
+            }
+        };
+        let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|_| "node_snapshot_json_invalid".to_owned())
+            .and_then(|v| HomeBridgeSnapshotV1::from_json_value(&v))
+            .and_then(|snap| {
+                validate_home_bridge_snapshot(&snap, vk.as_ref(), now, Some(max_age_secs))
+                    .map(|()| snap)
+            });
+        let snap = match parsed {
+            Ok(s) => s,
+            Err(_) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema_version": HOME_COCKPIT_SCHEMA_V1,
+                            "read_only": true,
+                            "valid": false,
+                            "error": "node_snapshot_validation_failed",
+                        })
+                    );
+                } else {
+                    eprintln!("HOME_CHECK_INVALID: node_snapshot_validation_failed");
+                }
+                return Ok(3);
+            }
+        };
+        if !seen_hosts.insert(snap.host_id.clone()) {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": HOME_COCKPIT_SCHEMA_V1,
+                        "read_only": true,
+                        "valid": false,
+                        "error": "duplicate_host_id_in_fleet",
+                    })
+                );
+            } else {
+                eprintln!("HOME_CHECK_INVALID: duplicate_host_id_in_fleet");
+            }
+            return Ok(3);
+        }
+        snapshots.push(snap);
+    }
+
+    let mut overall_health = LayerHealth::Healthy;
+    let mut healthy_nodes = 0usize;
+    let mut warning_nodes = 0usize;
+    let mut degraded_nodes = 0usize;
+    let mut missing_nodes = 0usize;
+    let mut breakglass_active_total = 0usize;
+    let mut any_invalid_breakglass_chain = false;
+
+    let mut sc_nodes_reporting = 0usize;
+    let mut sc_min_coverage_pct_x100: Option<u64> = None;
+    let mut sc_total_locks = 0u64;
+    let mut sc_total_unlocks = 0u64;
+    let mut sc_tier1_sum = 0u64;
+    let mut sc_tier2_sum = 0u64;
+    let mut sc_tier3_sum = 0u64;
+    let mut sc_oos_sum = 0u64;
+
+    // Deduplicated 1-Action recovery commands keyed by (layer, reason_code, one_action_cmd) -> hosts
+    let mut dedup_actions: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut nodes_json: Vec<serde_json::Value> = Vec::with_capacity(snapshots.len());
+
+    for snap in &snapshots {
+        overall_health = combine_health(overall_health, snap.overall_health);
+        match snap.overall_health {
+            LayerHealth::Healthy => healthy_nodes += 1,
+            LayerHealth::Warn => warning_nodes += 1,
+            LayerHealth::Degraded => degraded_nodes += 1,
+            LayerHealth::Missing => missing_nodes += 1,
+        }
+        let bg_active = snap
+            .breakglass
+            .as_ref()
+            .map(|b| {
+                if !b.chain_valid {
+                    any_invalid_breakglass_chain = true;
+                }
+                b.active_count
+            })
+            .unwrap_or(0);
+        breakglass_active_total = breakglass_active_total.saturating_add(bg_active);
+
+        if let Some(sc) = &snap.defense_scorecard {
+            sc_nodes_reporting += 1;
+            sc_min_coverage_pct_x100 = Some(match sc_min_coverage_pct_x100 {
+                Some(prev) => prev.min(sc.coverage_pct_x100),
+                None => sc.coverage_pct_x100,
+            });
+            sc_total_locks = sc_total_locks.saturating_add(sc.recent_locks);
+            sc_total_unlocks = sc_total_unlocks.saturating_add(sc.recent_unlocks);
+            sc_tier1_sum = sc_tier1_sum.saturating_add(u64::from(sc.tier1_count));
+            sc_tier2_sum = sc_tier2_sum.saturating_add(u64::from(sc.tier2_count));
+            sc_tier3_sum = sc_tier3_sum.saturating_add(u64::from(sc.tier3_count));
+            sc_oos_sum = sc_oos_sum.saturating_add(u64::from(sc.out_of_scope_count));
+        }
+
+        for item in &snap.recovery_guide {
+            dedup_actions
+                .entry((
+                    item.layer.clone(),
+                    item.reason_code.clone(),
+                    item.one_action_cmd.clone(),
+                ))
+                .or_default()
+                .insert(snap.host_id.clone());
+        }
+
+        let layers_map: serde_json::Map<String, serde_json::Value> = snap
+            .layers
+            .iter()
+            .map(|l| (l.layer.clone(), serde_json::json!(l.health.as_str())))
+            .collect();
+        nodes_json.push(serde_json::json!({
+            "host_id": snap.host_id,
+            "host_os": snap.host_os,
+            "host_arch": snap.host_arch,
+            "release_version": snap.release_version,
+            "overall_health": snap.overall_health.as_str(),
+            "layers": layers_map,
+            "l2_recent_alerts": snap.l2_recent_alerts,
+            "breakglass_active": bg_active,
+            "defense_scorecard": snap.defense_scorecard.as_ref().map(BridgeDefenseScorecardSummary::to_json_value),
+        }));
+    }
+
+    let recovery_actions: Vec<serde_json::Value> = dedup_actions
+        .into_iter()
+        .map(|((layer, reason_code, one_action_cmd), hosts)| {
+            let host_list: Vec<String> = hosts.into_iter().collect();
+            serde_json::json!({
+                "layer": layer,
+                "reason_code": reason_code,
+                "one_action_cmd": one_action_cmd,
+                "hosts": host_list,
+            })
+        })
+        .collect();
+
+    let scorecard_summary = if sc_nodes_reporting > 0 {
+        let min_x100 = sc_min_coverage_pct_x100.unwrap_or(0);
+        serde_json::json!({
+            "nodes_reporting": sc_nodes_reporting,
+            "min_coverage_pct_x100": min_x100,
+            "min_coverage_pct": (min_x100 as f64) / 100.0,
+            "tier1_sum": sc_tier1_sum,
+            "tier2_sum": sc_tier2_sum,
+            "tier3_sum": sc_tier3_sum,
+            "out_of_scope_sum": sc_oos_sum,
+            "recent_locks_total": sc_total_locks,
+            "recent_unlocks_total": sc_total_unlocks,
+        })
+    } else {
+        serde_json::Value::Null
+    };
+
+    let output = serde_json::json!({
+        "schema_version": HOME_COCKPIT_SCHEMA_V1,
+        "read_only": true,
+        "valid": true,
+        "checked_at_unix": now,
+        "node_count": snapshots.len(),
+        "overall_health": overall_health.as_str(),
+        "healthy_nodes": healthy_nodes,
+        "warning_nodes": warning_nodes,
+        "degraded_nodes": degraded_nodes,
+        "missing_nodes": missing_nodes,
+        "breakglass_active_total": breakglass_active_total,
+        "defense_scorecard": scorecard_summary,
+        "nodes": nodes_json,
+        "recovery_actions": recovery_actions,
+    });
+    let serialized = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
+    if contains_secret_like_token(&serialized) || contains_local_path_leak(&serialized) {
+        return Err("refusing cockpit output containing secret or local host path".to_owned());
+    }
+
+    if json_out {
+        println!("{serialized}");
+    } else {
+        println!(
+            "VEIL_HOME_COCKPIT nodes={} overall={} healthy={} warn={} degraded={} missing={} breakglass_active={} actions={}",
+            snapshots.len(),
+            overall_health.as_str(),
+            healthy_nodes,
+            warning_nodes,
+            degraded_nodes,
+            missing_nodes,
+            breakglass_active_total,
+            recovery_actions.len()
+        );
+    }
+
+    Ok(
+        if overall_health == LayerHealth::Healthy && !any_invalid_breakglass_chain {
+            0
+        } else {
+            1
+        },
+    )
+}
+
+fn push_len_prefixed_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn post_home_notification_loopback(
+    target: SocketAddr,
+    path: &str,
+    payload_json: &str,
+    sig_hex: Option<&str>,
+    timeout_ms: u64,
+) -> Result<u16, String> {
+    if !target.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback notification webhook target {target}"
+        ));
+    }
+    if !path.starts_with('/') || path.len() > 128 || path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err("invalid webhook HTTP path".to_owned());
+    }
+    if payload_json.len() > 4096 {
+        return Err("refusing oversized notification payload (> 4096 B)".to_owned());
+    }
+    if contains_secret_like_token(payload_json)
+        || contains_local_path_leak(payload_json)
+        || contains_pii_pattern(payload_json)
+    {
+        return Err(
+            "refusing notification webhook dispatch containing secret, host path, or PII"
+                .to_owned(),
+        );
+    }
+    let timeout = Duration::from_millis(timeout_ms.clamp(100, 5000));
+    let mut stream = TcpStream::connect_timeout(&target, timeout)
+        .map_err(|e| format!("webhook connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let sig_header = match sig_hex {
+        Some(sig) => {
+            if sig.len() != 128
+                || !sig
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("invalid signature_hex header".to_owned());
+            }
+            format!("X-Veil-Signature-Hex: {sig}\r\n")
+        }
+        None => String::new(),
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{sig_header}\r\n{payload_json}",
+        payload_json.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("webhook write: {e}"))?;
+    let mut resp_buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    while resp_buf.len() < 512 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(512 - resp_buf.len());
+                resp_buf.extend_from_slice(&chunk[..take]);
+                if resp_buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("webhook read: {e}")),
+        }
+    }
+    let status_line = std::str::from_utf8(&resp_buf)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    if !(status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) {
+        return Err(format!("malformed webhook HTTP status line: {status_line}"));
+    }
+    let code_str = status_line.split_whitespace().nth(1).unwrap_or("");
+    let code: u16 = code_str
+        .parse()
+        .map_err(|_| format!("invalid webhook HTTP status code: {status_line}"))?;
+    Ok(code)
+}
+
+fn run_notify(args: &[String]) -> Result<i32, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut pub_hex_file: Option<PathBuf> = None;
+    let mut allow_unsigned = false;
+    let mut channel: Option<String> = None;
+    let mut webhook_addr: Option<SocketAddr> = None;
+    let mut webhook_path = "/veil/notify".to_owned();
+    let mut alert_secret_file: Option<PathBuf> = None;
+    let mut max_age_secs: Option<u64> = Some(300);
+    let mut now_unix: Option<u64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => input = Some(PathBuf::from(next_arg(args, &mut i, "--input")?)),
+            "--public-hex-file" => {
+                pub_hex_file = Some(PathBuf::from(next_arg(args, &mut i, "--public-hex-file")?));
+            }
+            "--allow-unsigned" => allow_unsigned = true,
+            "--channel" => channel = Some(next_arg(args, &mut i, "--channel")?),
+            "--webhook-addr" => {
+                let raw = next_arg(args, &mut i, "--webhook-addr")?;
+                webhook_addr = Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --webhook-addr `{raw}`"))?,
+                );
+            }
+            "--webhook-path" => webhook_path = next_arg(args, &mut i, "--webhook-path")?,
+            "--alert-secret-hex-file" => {
+                alert_secret_file = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--alert-secret-hex-file",
+                )?));
+            }
+            "--max-age-secs" => {
+                max_age_secs = Some(
+                    next_arg(args, &mut i, "--max-age-secs")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --max-age-secs".to_owned())?,
+                );
+            }
+            "--now-unix" => {
+                now_unix = Some(
+                    next_arg(args, &mut i, "--now-unix")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                );
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown notify flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let in_path = input.ok_or_else(|| "--input is required".to_owned())?;
+    let channel = channel.ok_or_else(|| {
+        "--channel is required (loopback-webhook|macos-dry-run|macos-live)".to_owned()
+    })?;
+    if !matches!(
+        channel.as_str(),
+        "loopback-webhook" | "macos-dry-run" | "macos-live"
+    ) {
+        return Err(format!(
+            "invalid --channel `{channel}` (expected loopback-webhook|macos-dry-run|macos-live)"
+        ));
+    }
+
+    let raw = read_regular_string_strict(&in_path, MAX_STATE_FILE_BYTES)?;
+    let vk = match pub_hex_file {
+        Some(pp) => {
+            let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
+            Some(
+                VerifyingKey::from_bytes(&decode_hex32(&pk_raw)?)
+                    .map_err(|_| "invalid Ed25519 public key".to_owned())?,
+            )
+        }
+        None if allow_unsigned => None,
+        None => {
+            return Err(
+                "notify requires --public-hex-file PATH (or explicit --allow-unsigned)".to_owned(),
+            );
+        }
+    };
+    let now = now_unix.unwrap_or_else(now_unix_secs);
+    let snap = serde_json::from_str::<serde_json::Value>(&raw)
+        .map_err(|e| format!("parse bridge JSON: {e}"))
+        .and_then(|v| HomeBridgeSnapshotV1::from_json_value(&v))
+        .and_then(|s| {
+            validate_home_bridge_snapshot(&s, vk.as_ref(), now, max_age_secs).map(|()| s)
+        })?;
+
+    let severity = match snap.overall_health {
+        LayerHealth::Degraded | LayerHealth::Missing => "critical",
+        LayerHealth::Warn => "warning",
+        LayerHealth::Healthy => "info",
+    };
+    let affected_layers: Vec<&str> = snap
+        .layers
+        .iter()
+        .filter(|l| l.health != LayerHealth::Healthy)
+        .map(|l| l.layer.as_str())
+        .collect();
+    let title = format!(
+        "Veil Home [{}]: {}",
+        snap.host_id,
+        snap.overall_health.as_str()
+    );
+    let mut body_parts: Vec<String> = Vec::new();
+    if affected_layers.is_empty() {
+        body_parts.push("All L1-L7 layers healthy".to_owned());
+    } else {
+        body_parts.push(format!("Attention layers: {}", affected_layers.join(",")));
+    }
+    if snap.l2_recent_alerts > 0 {
+        body_parts.push(format!("L2 alerts={}", snap.l2_recent_alerts));
+    }
+    if let Some(bg) = &snap.breakglass
+        && bg.active_count > 0
+    {
+        body_parts.push(format!("Break-Glass active={}", bg.active_count));
+    }
+    if let Some(sc) = &snap.defense_scorecard {
+        body_parts.push(format!(
+            "Scorecard={}/{} ({:.2}%)",
+            sc.covered_threats,
+            sc.total_threats,
+            (sc.coverage_pct_x100 as f64) / 100.0
+        ));
+    }
+    let body = body_parts.join(", ");
+
+    // Fail-closed hygiene check on both title & body: zero secrets, zero host paths, zero PII.
+    validate_clean_notification_text("notification title", &title, 128)?;
+    validate_clean_notification_text("notification body", &body, 512)?;
+
+    let nid_hash = Sha256::digest(
+        format!(
+            "{}:{}:{}:{}",
+            snap.host_id,
+            snap.overall_health.as_str(),
+            now,
+            snap.payload_sha256
+        )
+        .as_bytes(),
+    );
+    let notification_id = format!("vhn-{}", &encode_hex_lower(&nid_hash)[..16]);
+
+    let sig_hex = match alert_secret_file {
+        Some(sk_path) => {
+            let sk = load_secret_signing_key(&sk_path)?;
+            let mut msg = Vec::with_capacity(256);
+            msg.extend_from_slice(HOME_NOTIFICATION_DOMAIN_V1);
+            push_len_prefixed_bytes(&mut msg, HOME_NOTIFICATION_SCHEMA_V1.as_bytes());
+            push_len_prefixed_bytes(&mut msg, notification_id.as_bytes());
+            push_len_prefixed_bytes(&mut msg, snap.host_id.as_bytes());
+            push_len_prefixed_bytes(&mut msg, snap.overall_health.as_str().as_bytes());
+            push_len_prefixed_bytes(&mut msg, severity.as_bytes());
+            msg.extend_from_slice(&now.to_be_bytes());
+            push_len_prefixed_bytes(&mut msg, title.as_bytes());
+            push_len_prefixed_bytes(&mut msg, body.as_bytes());
+            push_len_prefixed_bytes(&mut msg, snap.payload_sha256.as_bytes());
+            Some(encode_hex_lower(&sk.sign(&msg).to_bytes()))
+        }
+        None => None,
+    };
+
+    let notification_payload = serde_json::json!({
+        "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+        "notification_id": notification_id,
+        "host_id": snap.host_id,
+        "overall_health": snap.overall_health.as_str(),
+        "severity": severity,
+        "emitted_at_unix": now,
+        "title": title,
+        "body": body,
+        "snapshot_payload_sha256": snap.payload_sha256,
+        "signature_hex": sig_hex,
+    });
+    let payload_str = serde_json::to_string(&notification_payload).map_err(|e| e.to_string())?;
+    if contains_secret_like_token(&payload_str)
+        || contains_local_path_leak(&payload_str)
+        || contains_pii_pattern(&payload_str)
+    {
+        return Err(
+            "refusing notification payload containing secret, host path, or PII".to_owned(),
+        );
+    }
+
+    match channel.as_str() {
+        "loopback-webhook" => {
+            let addr = webhook_addr.ok_or_else(|| {
+                "--webhook-addr 127.0.0.1:PORT is required for --channel loopback-webhook"
+                    .to_owned()
+            })?;
+            let status = post_home_notification_loopback(
+                addr,
+                &webhook_path,
+                &payload_str,
+                sig_hex.as_deref(),
+                2000,
+            )?;
+            let out = serde_json::json!({
+                "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+                "channel": "loopback-webhook",
+                "dispatched": (200..300).contains(&status),
+                "http_status": status,
+                "secret_leaked_bytes": 0,
+                "notification": notification_payload,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("NOTIFY_WEBHOOK status={status} title={title}");
+            }
+            Ok(if (200..300).contains(&status) { 0 } else { 1 })
+        }
+        "macos-dry-run" => {
+            let osascript_args = vec![
+                "-e".to_owned(),
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run".to_owned(),
+                "--".to_owned(),
+                title.clone(),
+                body.clone(),
+            ];
+            let out = serde_json::json!({
+                "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+                "channel": "macos-dry-run",
+                "executed": false,
+                "osascript_program": "/usr/bin/osascript",
+                "osascript_args": osascript_args,
+                "secret_leaked_bytes": 0,
+                "notification": notification_payload,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("NOTIFY_MACOS_DRY_RUN title={title} body={body}");
+            }
+            Ok(0)
+        }
+        "macos-live" => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("macos-live notification channel requires macOS".to_owned())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let osascript_args = vec![
+                    "-e".to_owned(),
+                    "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run".to_owned(),
+                    "--".to_owned(),
+                    title.clone(),
+                    body.clone(),
+                ];
+                let status = Command::new("/usr/bin/osascript")
+                    .args(&osascript_args)
+                    .status()
+                    .map_err(|e| format!("spawn /usr/bin/osascript: {e}"))?;
+                let ok = status.success();
+                let out = serde_json::json!({
+                    "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+                    "channel": "macos-live",
+                    "executed": true,
+                    "dispatched": ok,
+                    "secret_leaked_bytes": 0,
+                    "notification": notification_payload,
+                });
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("NOTIFY_MACOS_LIVE dispatched={ok} title={title}");
+                }
+                Ok(if ok { 0 } else { 1 })
+            }
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -2361,6 +3219,554 @@ mod tests {
             .unwrap(),
             0
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lv75_bridge_scorecard_home_check_cockpit_and_notify_channels() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let base =
+            std::env::temp_dir().join(format!("veil-status-lv75-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sk_bytes = [75u8; 32];
+        let sk = SigningKey::from_bytes(&sk_bytes);
+        let pk_bytes = sk.verifying_key().to_bytes();
+        let sk_file = base.join("sk.hex");
+        let pk_file = base.join("pk.hex");
+        write_atomic_0600(&sk_file, format!("{}\n", hex_encode(&sk_bytes)).as_bytes()).unwrap();
+        fs::write(&pk_file, format!("{}\n", hex_encode(&pk_bytes))).unwrap();
+
+        // Build valid 55-threat defense scorecard fixture (54/55 = 98.18%).
+        let ev_dir = base.join("evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+        let mut tmap = serde_json::Map::new();
+        for (idx, entry) in defense_scorecard::THREAT_CATALOG_V1.iter().enumerate() {
+            if entry.is_out_of_scope_residual {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            tmap.insert(
+                entry.id.to_owned(),
+                serde_json::json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": "primary.json",
+                    "secret_leaked_bytes": 0,
+                }),
+            );
+        }
+        fs::write(
+            ev_dir.join("evidence.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "generated_at_unix": 1_800_000_000u64,
+                "threats": tmap,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sc =
+            defense_scorecard::build_defense_scorecard(&ev_dir, Some(&sk), 1_800_000_000).unwrap();
+        let sc_file = base.join("scorecard.json");
+        fs::write(
+            &sc_file,
+            serde_json::to_string_pretty(&sc.to_json_value()).unwrap(),
+        )
+        .unwrap();
+
+        // Prepare healthy state_dir for 2 nodes.
+        let st_dir = base.join("state");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::set_permissions(&st_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(st_dir.join(".metadata_never_index"), b"").unwrap();
+        fs::write(
+            st_dir.join("trust-bundle.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bundle_epoch": 3,
+                "active_keys": [{"key_id": "mb-k2", "not_after_unix": 1805000000u64}],
+                "revocations": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l2-alerts-status.json"),
+            b"{\"received_count\":0,\"rejected_count\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l3-pf-status.json"),
+            b"{\"mode\":\"audit_only\",\"healthy\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("ready.json"),
+            b"{\"status\":\"ready\",\"listen\":\"127.0.0.1:18080\",\"adoption_source\":\"launchd_socket\"}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l5-runtime-status.json"),
+            b"{\"seatbelt_enforced\":true,\"sql_guard_enforced\":true,\"blocked_events\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("hygiene-status.json"),
+            b"{\"macos_hygiene_eligible\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("bft-quorum-status.json"),
+            b"{\"nodes_online\":4,\"quorum_required\":3,\"wal_tip_consistent\":true}",
+        )
+        .unwrap();
+
+        let node1_snap = base.join("node1.json");
+        let node2_snap = base.join("node2.json");
+        for (host, out_p, locks) in [
+            ("mac-mini-hub", &node1_snap, "3"),
+            ("linux-lab-01", &node2_snap, "1"),
+        ] {
+            assert_eq!(
+                run(vec![
+                    "bridge".into(),
+                    "export".into(),
+                    "--schema-v1-1".into(),
+                    "--state-dir".into(),
+                    st_dir.display().to_string(),
+                    "--host-id".into(),
+                    host.into(),
+                    "--release-version".into(),
+                    "0.26.0".into(),
+                    "--binary-sha256".into(),
+                    "a".repeat(64),
+                    "--defense-scorecard".into(),
+                    sc_file.display().to_string(),
+                    "--recent-locks".into(),
+                    locks.into(),
+                    "--recent-unlocks".into(),
+                    "1".into(),
+                    "--secret-hex-file".into(),
+                    sk_file.display().to_string(),
+                    "--out".into(),
+                    out_p.display().to_string(),
+                    "--now-unix".into(),
+                    "1800000010".into(),
+                ])
+                .unwrap(),
+                0
+            );
+        }
+
+        // 1. Read-only fleet cockpit `home-check` across multiple nodes succeeds cleanly.
+        assert_eq!(
+            run(vec![
+                "home-check".into(),
+                "--node".into(),
+                node1_snap.display().to_string(),
+                "--node".into(),
+                node2_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--max-age-secs".into(),
+                "300".into(),
+                "--now-unix".into(),
+                "1800000030".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        // Duplicate host_id in fleet fails closed (exit 3).
+        assert_eq!(
+            run(vec![
+                "home-check".into(),
+                "--node".into(),
+                node1_snap.display().to_string(),
+                "--node".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
+            ])
+            .unwrap(),
+            3
+        );
+
+        // 2. `notify --channel macos-dry-run` builds sanitized osascript argv without executing.
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "macos-dry-run".into(),
+                "--now-unix".into(),
+                "1800000030".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        // R1-15: `notify` enforces default max_age_secs=300 and rejects stale snapshots (>300s old).
+        assert!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "macos-dry-run".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .is_err(),
+            "stale snapshot (>300s) must be rejected by notify default max_age_secs=300"
+        );
+        // Explicit --max-age-secs 600 overrides default and accepts 390s-old snapshot.
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "macos-dry-run".into(),
+                "--max-age-secs".into(),
+                "600".into(),
+                "--now-unix".into(),
+                "1800000400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        // 3. `notify --channel loopback-webhook` dispatches signed zero-secret JSON over loopback.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr.to_string(),
+                "--webhook-path".into(),
+                "/veil/notify".into(),
+                "--alert-secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000030".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let received = handle.join().unwrap();
+        assert!(received.contains("X-Veil-Signature-Hex:"));
+        assert!(received.contains(HOME_NOTIFICATION_SCHEMA_V1));
+        assert!(!contains_secret_like_token(&received));
+        assert!(!contains_local_path_leak(&received));
+
+        // Non-loopback webhook fails closed!
+        assert!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                node1_snap.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                "192.0.2.5:8080".into(),
+                "--now-unix".into(),
+                "1800000030".into(),
+            ])
+            .is_err()
+        );
+
+        // PII guard unit assertions (email & phone patterns rejected).
+        assert!(contains_pii_pattern("contact alice@example.com now"));
+        assert!(contains_pii_pattern("call +1-555-123-4567"));
+        assert!(contains_pii_pattern("phone 090-1234-5678"));
+        assert!(!contains_pii_pattern(
+            "Veil Home [mac-mini-hub]: healthy, Scorecard=54/55 (98.18%)"
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2a_03_bridge_export_verifies_defense_scorecard_signature_fail_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "veil-status-r2a-03-scorecard-sig-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let bridge_sk_bytes = [81u8; 32];
+        let bridge_sk = SigningKey::from_bytes(&bridge_sk_bytes);
+        let bridge_sk_file = base.join("bridge.sk.hex");
+        write_atomic_0600(
+            &bridge_sk_file,
+            format!("{}\n", hex_encode(&bridge_sk_bytes)).as_bytes(),
+        )
+        .unwrap();
+
+        let sc_sk_bytes = [82u8; 32];
+        let sc_sk = SigningKey::from_bytes(&sc_sk_bytes);
+        let sc_pk_file = base.join("scorecard.pk.hex");
+        fs::write(
+            &sc_pk_file,
+            format!("{}\n", hex_encode(&sc_sk.verifying_key().to_bytes())),
+        )
+        .unwrap();
+
+        let ev_dir = base.join("evidence");
+        fs::create_dir_all(&ev_dir).unwrap();
+        let mut tmap = serde_json::Map::new();
+        for (idx, entry) in defense_scorecard::THREAT_CATALOG_V1.iter().enumerate() {
+            if entry.is_out_of_scope_residual {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            tmap.insert(
+                entry.id.to_owned(),
+                serde_json::json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": "primary.json",
+                    "secret_leaked_bytes": 0,
+                }),
+            );
+        }
+        fs::write(
+            ev_dir.join("evidence.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "generated_at_unix": 1_800_000_000u64,
+                "threats": tmap,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let unsigned_sc =
+            defense_scorecard::build_defense_scorecard(&ev_dir, None, 1_800_000_000).unwrap();
+        let unsigned_sc_file = base.join("scorecard-unsigned.json");
+        fs::write(
+            &unsigned_sc_file,
+            serde_json::to_string_pretty(&unsigned_sc.to_json_value()).unwrap(),
+        )
+        .unwrap();
+
+        let bridge_signed_sc =
+            defense_scorecard::build_defense_scorecard(&ev_dir, Some(&bridge_sk), 1_800_000_000)
+                .unwrap();
+        let bridge_signed_sc_file = base.join("scorecard-bridge-signed.json");
+        fs::write(
+            &bridge_signed_sc_file,
+            serde_json::to_string_pretty(&bridge_signed_sc.to_json_value()).unwrap(),
+        )
+        .unwrap();
+
+        let separate_signed_sc =
+            defense_scorecard::build_defense_scorecard(&ev_dir, Some(&sc_sk), 1_800_000_000)
+                .unwrap();
+        let separate_signed_sc_file = base.join("scorecard-separate-signed.json");
+        fs::write(
+            &separate_signed_sc_file,
+            serde_json::to_string_pretty(&separate_signed_sc.to_json_value()).unwrap(),
+        )
+        .unwrap();
+
+        let mut forged_val = bridge_signed_sc.to_json_value();
+        forged_val["signature_hex"] = serde_json::json!("0".repeat(128));
+        let forged_sc_file = base.join("scorecard-forged.json");
+        fs::write(
+            &forged_sc_file,
+            serde_json::to_string_pretty(&forged_val).unwrap(),
+        )
+        .unwrap();
+
+        let st_dir = base.join("state");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::set_permissions(&st_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(st_dir.join(".metadata_never_index"), b"").unwrap();
+        fs::write(
+            st_dir.join("trust-bundle.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bundle_epoch": 3,
+                "active_keys": [{"key_id": "mb-k2", "not_after_unix": 1805000000u64}],
+                "revocations": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l2-alerts-status.json"),
+            b"{\"received_count\":0,\"rejected_count\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l3-pf-status.json"),
+            b"{\"mode\":\"audit_only\",\"healthy\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("ready.json"),
+            b"{\"status\":\"ready\",\"listen\":\"127.0.0.1:18080\"}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l5-runtime-status.json"),
+            b"{\"seatbelt_enforced\":true,\"sql_guard_enforced\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("hygiene-status.json"),
+            b"{\"macos_hygiene_eligible\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("bft-quorum-status.json"),
+            b"{\"nodes_online\":4,\"quorum_required\":3,\"wal_tip_consistent\":true}",
+        )
+        .unwrap();
+
+        let base_args = |sc_path: &Path, out_path: &Path| -> Vec<String> {
+            vec![
+                "bridge".into(),
+                "export".into(),
+                "--schema-v1-1".into(),
+                "--state-dir".into(),
+                st_dir.display().to_string(),
+                "--host-id".into(),
+                "mac-mini-hub".into(),
+                "--release-version".into(),
+                "0.26.0".into(),
+                "--binary-sha256".into(),
+                "a".repeat(64),
+                "--defense-scorecard".into(),
+                sc_path.display().to_string(),
+                "--out".into(),
+                out_path.display().to_string(),
+                "--now-unix".into(),
+                "1800000010".into(),
+            ]
+        };
+
+        // 1. Unsigned scorecard with --secret-hex-file fails closed.
+        let out_unsigned_fail = base.join("out-unsigned-fail.json");
+        let mut args = base_args(&unsigned_sc_file, &out_unsigned_fail);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+        ]);
+        assert!(
+            run(args).is_err(),
+            "unsigned scorecard must fail closed under --secret-hex-file"
+        );
+        assert!(!out_unsigned_fail.exists());
+
+        // 2. Unsigned scorecard without any key or --allow-unsigned-scorecard fails closed.
+        let out_no_key_fail = base.join("out-no-key-fail.json");
+        assert!(
+            run(base_args(&unsigned_sc_file, &out_no_key_fail)).is_err(),
+            "scorecard without verifying key or --allow-unsigned-scorecard must fail closed"
+        );
+        assert!(!out_no_key_fail.exists());
+
+        // 3. Forged-signature scorecard with --secret-hex-file fails closed.
+        let out_forged_fail = base.join("out-forged-fail.json");
+        let mut args = base_args(&forged_sc_file, &out_forged_fail);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+        ]);
+        assert!(
+            run(args).is_err(),
+            "forged-signature scorecard must fail closed under --secret-hex-file"
+        );
+        assert!(!out_forged_fail.exists());
+
+        // 4. Scorecard signed by separate key fails under --secret-hex-file alone...
+        let out_wrong_key = base.join("out-wrong-key.json");
+        let mut args = base_args(&separate_signed_sc_file, &out_wrong_key);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+        ]);
+        assert!(
+            run(args).is_err(),
+            "scorecard signed by different key must fail closed without matching --defense-scorecard-public-hex-file"
+        );
+        assert!(!out_wrong_key.exists());
+
+        // ...and succeeds when --defense-scorecard-public-hex-file matches the scorecard signer.
+        let out_separate_ok = base.join("out-separate-ok.json");
+        let mut args = base_args(&separate_signed_sc_file, &out_separate_ok);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+            "--defense-scorecard-public-hex-file".into(),
+            sc_pk_file.display().to_string(),
+        ]);
+        assert_eq!(run(args).unwrap(), 0);
+        assert!(out_separate_ok.exists());
+
+        // 5. Scorecard signed by the same key as --secret-hex-file succeeds.
+        let out_same_key_ok = base.join("out-same-key-ok.json");
+        let mut args = base_args(&bridge_signed_sc_file, &out_same_key_ok);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+        ]);
+        assert_eq!(run(args).unwrap(), 0);
+        assert!(out_same_key_ok.exists());
+
+        // 6. Unsigned scorecard succeeds with explicit --allow-unsigned-scorecard.
+        let out_unsigned_ok = base.join("out-unsigned-ok.json");
+        let mut args = base_args(&unsigned_sc_file, &out_unsigned_ok);
+        args.extend([
+            "--secret-hex-file".into(),
+            bridge_sk_file.display().to_string(),
+            "--allow-unsigned-scorecard".into(),
+        ]);
+        assert_eq!(run(args).unwrap(), 0);
+        assert!(out_unsigned_ok.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

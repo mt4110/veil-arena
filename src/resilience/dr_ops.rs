@@ -1604,6 +1604,801 @@ pub fn execute_dr_drill(
     Ok(report)
 }
 
+// ============================================================================
+// Lv 73 — Offline Recovery Kit (Paper/Hex 2-of-2 XOR + Optional Passphrase KDF
+//         + Authority Ed25519 Signature)
+// ============================================================================
+
+pub const DR_OFFLINE_RECOVERY_KIT_SCHEMA_V1: &str = "veil-dr-offline-recovery-kit.v1";
+pub const DR_OFFLINE_RECOVERY_KIT_DOMAIN_V1: &[u8] = b"VEIL_DR_OFFLINE_RECOVERY_KIT_V1\0";
+pub const DR_OFFLINE_KDF_DOMAIN_V1: &[u8] = b"VEIL_DR_OFFLINE_KDF_V1\0";
+pub const DR_OFFLINE_KDF_ITERATIONS_V1: u32 = 100_000;
+pub const MAX_DR_OFFLINE_KDF_ITERATIONS: u32 = 5_000_000;
+pub const DR_OFFLINE_RECOVERY_CHALLENGE_DOMAIN_V1: &[u8] =
+    b"VEIL_DR_OFFLINE_RECOVERY_CHALLENGE_V1\0";
+pub const DR_OFFLINE_RECOVERY_TRUST_MARKER_SCHEMA_V1: &str =
+    "veil-dr-offline-recovery-trust-marker.v1";
+pub const DR_OFFLINE_RECOVERY_TRUST_MARKER_DOMAIN_V1: &[u8] =
+    b"VEIL_DR_OFFLINE_RECOVERY_TRUST_MARKER_V1\0";
+pub const DR_OFFLINE_RECOVERY_REPORT_SCHEMA_V1: &str = "veil-dr-offline-recovery-verify-report.v1";
+
+const MAX_SHARE_FILE_BYTES: u64 = 1024;
+const MAX_PASSPHRASE_BYTES: usize = 512;
+
+fn zeroize_slice(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY-free: replace backing bytes via Vec<u8> conversion.
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_slice(&mut bytes);
+}
+
+fn random_bytes_urandom<const N: usize>() -> Result<[u8; N], String> {
+    let mut file = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    let mut buf = [0u8; N];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(buf)
+}
+
+/// 100,000-iteration domain-separated SHA-256 KDF:
+/// `H_0 = SHA256("VEIL_DR_OFFLINE_KDF_V1\0" || salt(16B) || passphrase)`
+/// `H_i = SHA256("VEIL_DR_OFFLINE_KDF_V1\0" || salt(16B) || H_{i-1} || i.to_be_bytes())` for `i = 1..iterations`.
+pub fn stretch_offline_recovery_passphrase(
+    salt: &[u8; 16],
+    passphrase: &[u8],
+    iterations: u32,
+) -> Result<[u8; 32], String> {
+    if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(format!(
+            "passphrase length must be in 1..={MAX_PASSPHRASE_BYTES} bytes"
+        ));
+    }
+    if !(DR_OFFLINE_KDF_ITERATIONS_V1..=MAX_DR_OFFLINE_KDF_ITERATIONS).contains(&iterations) {
+        return Err(format!(
+            "kdf_iterations must be in {DR_OFFLINE_KDF_ITERATIONS_V1}..={MAX_DR_OFFLINE_KDF_ITERATIONS} (got {iterations})"
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(DR_OFFLINE_KDF_DOMAIN_V1);
+    hasher.update(salt);
+    hasher.update(passphrase);
+    let mut state: [u8; 32] = hasher.finalize().into();
+
+    for iter in 1..iterations {
+        let mut h = Sha256::new();
+        h.update(DR_OFFLINE_KDF_DOMAIN_V1);
+        h.update(salt);
+        h.update(state);
+        h.update(iter.to_be_bytes());
+        state = h.finalize().into();
+    }
+    Ok(state)
+}
+
+fn derive_recovery_seed(
+    share_a: &[u8; 32],
+    share_b: &[u8; 32],
+    passphrase_and_kdf: Option<(&[u8], &[u8; 16], u32)>,
+) -> Result<[u8; 32], String> {
+    let mut raw_secret = [0u8; 32];
+    for i in 0..32 {
+        raw_secret[i] = share_a[i] ^ share_b[i];
+    }
+    let mut seed = raw_secret;
+    if let Some((passphrase, salt, iterations)) = passphrase_and_kdf {
+        let mut kdf_mask = stretch_offline_recovery_passphrase(salt, passphrase, iterations)?;
+        for i in 0..32 {
+            seed[i] ^= kdf_mask[i];
+        }
+        zeroize_slice(&mut kdf_mask);
+    }
+    zeroize_slice(&mut raw_secret);
+    Ok(seed)
+}
+
+fn read_share_file_0600_strict(path: &Path) -> Result<[u8; 32], String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refusing share path containing `..`: {}",
+            path.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular share file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open share {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat share {}: {e}", path.display()))?;
+    if !fmeta.is_file() || fmeta.len() > MAX_SHARE_FILE_BYTES {
+        return Err(format!(
+            "share file {} invalid or exceeds {MAX_SHARE_FILE_BYTES} B limit",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if (fmeta.permissions().mode() & 0o777) != 0o600 {
+        return Err(format!(
+            "share file {} must have 0600 permissions (got {:04o})",
+            path.display(),
+            fmeta.permissions().mode() & 0o777
+        ));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(MAX_SHARE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read share {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_SHARE_FILE_BYTES {
+        zeroize_slice(&mut buf);
+        return Err(format!(
+            "share file {} exceeds {MAX_SHARE_FILE_BYTES} B limit",
+            path.display()
+        ));
+    }
+    let decoded = std::str::from_utf8(&buf)
+        .map_err(|e| format!("invalid UTF-8 in share file: {e}"))
+        .and_then(|s| decode_hex_fixed::<32>(s.trim()));
+    zeroize_slice(&mut buf);
+    decoded
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrOfflineRecoveryManifestV1 {
+    pub schema_version: String,
+    pub kit_id: String,
+    pub recovery_public_key_hex: String,
+    pub share_a_sha256: String,
+    pub share_b_sha256: String,
+    pub passphrase_required: bool,
+    pub kdf_salt_hex: String,
+    pub kdf_iterations: u32,
+    pub authority_key_id: String,
+    pub created_at_unix: u64,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrOfflineRecoveryVerifyReportV1 {
+    pub schema_version: String,
+    pub kit_id: String,
+    pub authority_key_id: String,
+    pub recovery_public_key_hex: String,
+    pub passphrase_required: bool,
+    pub kdf_iterations: u32,
+    pub verified_at_unix: u64,
+    pub authority_signature_valid: bool,
+    pub shares_hash_valid: bool,
+    pub key_reconstruction_valid: bool,
+    pub live_challenge_verified: bool,
+    pub trust_marker_written: bool,
+    pub secret_leaked_bytes: usize,
+    pub verified_ok: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrOfflineRecoveryTrustMarkerV1 {
+    pub schema_version: String,
+    pub kit_id: String,
+    pub authority_key_id: String,
+    pub recovery_public_key_hex: String,
+    pub verified_at_unix: u64,
+    pub challenge_signature_hex: String,
+    pub marker_signature_hex: String,
+}
+
+pub fn canonical_offline_recovery_manifest_bytes(m: &DrOfflineRecoveryManifestV1) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(DR_OFFLINE_RECOVERY_KIT_DOMAIN_V1);
+    push_len_prefixed(&mut out, m.schema_version.as_bytes());
+    push_len_prefixed(&mut out, m.kit_id.as_bytes());
+    push_len_prefixed(&mut out, m.recovery_public_key_hex.as_bytes());
+    push_len_prefixed(&mut out, m.share_a_sha256.as_bytes());
+    push_len_prefixed(&mut out, m.share_b_sha256.as_bytes());
+    out.push(u8::from(m.passphrase_required));
+    push_len_prefixed(&mut out, m.kdf_salt_hex.as_bytes());
+    out.extend_from_slice(&m.kdf_iterations.to_be_bytes());
+    push_len_prefixed(&mut out, m.authority_key_id.as_bytes());
+    out.extend_from_slice(&m.created_at_unix.to_be_bytes());
+    out
+}
+
+pub fn canonical_offline_recovery_trust_marker_bytes(
+    marker: &DrOfflineRecoveryTrustMarkerV1,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(384);
+    out.extend_from_slice(DR_OFFLINE_RECOVERY_TRUST_MARKER_DOMAIN_V1);
+    push_len_prefixed(&mut out, marker.schema_version.as_bytes());
+    push_len_prefixed(&mut out, marker.kit_id.as_bytes());
+    push_len_prefixed(&mut out, marker.authority_key_id.as_bytes());
+    push_len_prefixed(&mut out, marker.recovery_public_key_hex.as_bytes());
+    out.extend_from_slice(&marker.verified_at_unix.to_be_bytes());
+    push_len_prefixed(&mut out, marker.challenge_signature_hex.as_bytes());
+    out
+}
+
+pub fn validate_offline_recovery_manifest_fields(
+    m: &DrOfflineRecoveryManifestV1,
+) -> Result<VerifyingKey, String> {
+    if m.schema_version != DR_OFFLINE_RECOVERY_KIT_SCHEMA_V1 {
+        return Err(format!(
+            "unsupported offline recovery kit schema_version `{}`",
+            m.schema_version
+        ));
+    }
+    validate_dr_id("kit_id", &m.kit_id)?;
+    validate_dr_id("authority_key_id", &m.authority_key_id)?;
+    if m.created_at_unix == 0 {
+        return Err("created_at_unix must be > 0".to_owned());
+    }
+    if !is_lower_hex_exact(&m.recovery_public_key_hex, 64) {
+        return Err("recovery_public_key_hex must be 64 lowercase hex chars".to_owned());
+    }
+    if !is_lower_hex_exact(&m.share_a_sha256, 64) || !is_lower_hex_exact(&m.share_b_sha256, 64) {
+        return Err("share_a_sha256 and share_b_sha256 must be 64 lowercase hex chars".to_owned());
+    }
+    if m.share_a_sha256 == m.share_b_sha256 {
+        return Err("share_a_sha256 and share_b_sha256 must be distinct".to_owned());
+    }
+    if m.passphrase_required {
+        if !is_lower_hex_exact(&m.kdf_salt_hex, 32) {
+            return Err("kdf_salt_hex must be 32 lowercase hex chars (16 bytes)".to_owned());
+        }
+        if !(DR_OFFLINE_KDF_ITERATIONS_V1..=MAX_DR_OFFLINE_KDF_ITERATIONS)
+            .contains(&m.kdf_iterations)
+        {
+            return Err(format!(
+                "kdf_iterations must be in {DR_OFFLINE_KDF_ITERATIONS_V1}..={MAX_DR_OFFLINE_KDF_ITERATIONS} when passphrase_required=true (got {})",
+                m.kdf_iterations
+            ));
+        }
+    } else if !m.kdf_salt_hex.is_empty() || m.kdf_iterations != 0 {
+        return Err(
+            "kdf_salt_hex must be empty and kdf_iterations == 0 when passphrase_required=false"
+                .to_owned(),
+        );
+    }
+    let pk_bytes = decode_hex_fixed::<32>(&m.recovery_public_key_hex)?;
+    VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| "recovery_public_key_hex is not a valid Ed25519 public key".to_owned())
+}
+
+pub fn verify_offline_recovery_manifest_signature(
+    m: &DrOfflineRecoveryManifestV1,
+    authority_public_key: &VerifyingKey,
+) -> Result<VerifyingKey, String> {
+    let recovery_vk = validate_offline_recovery_manifest_fields(m)?;
+    if !is_lower_hex_exact(&m.signature_hex, 128) {
+        return Err("signature_hex must be 128 lowercase hex chars".to_owned());
+    }
+    let sig_bytes = decode_hex_fixed::<64>(&m.signature_hex)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let canonical = canonical_offline_recovery_manifest_bytes(m);
+    authority_public_key
+        .verify_strict(&canonical, &sig)
+        .map_err(|_| "offline recovery kit Authority Ed25519 signature invalid".to_owned())?;
+    Ok(recovery_vk)
+}
+
+impl DrOfflineRecoveryManifestV1 {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "schema_version": self.schema_version,
+            "kit_id": self.kit_id,
+            "recovery_public_key_hex": self.recovery_public_key_hex,
+            "share_a_sha256": self.share_a_sha256,
+            "share_b_sha256": self.share_b_sha256,
+            "passphrase_required": self.passphrase_required,
+            "kdf_salt_hex": self.kdf_salt_hex,
+            "kdf_iterations": self.kdf_iterations,
+            "authority_key_id": self.authority_key_id,
+            "created_at_unix": self.created_at_unix,
+            "signature_hex": self.signature_hex,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "offline recovery manifest root must be a JSON object".to_owned())?;
+        const ALLOWED: &[&str] = &[
+            "schema_version",
+            "kit_id",
+            "recovery_public_key_hex",
+            "share_a_sha256",
+            "share_b_sha256",
+            "passphrase_required",
+            "kdf_salt_hex",
+            "kdf_iterations",
+            "authority_key_id",
+            "created_at_unix",
+            "signature_hex",
+        ];
+        for k in obj.keys() {
+            if !ALLOWED.contains(&k.as_str()) {
+                return Err(format!("unexpected offline recovery manifest field `{k}`"));
+            }
+        }
+        let get_str = |k: &str| -> Result<String, String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("missing or non-string field `{k}`"))
+        };
+        let get_u64 = |k: &str| -> Result<u64, String> {
+            obj.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 field `{k}`"))
+        };
+        let passphrase_required = obj
+            .get("passphrase_required")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "missing or non-bool field `passphrase_required`".to_owned())?;
+        let kdf_iterations = u32::try_from(get_u64("kdf_iterations")?)
+            .map_err(|_| "kdf_iterations out of u32 range".to_owned())?;
+        Ok(Self {
+            schema_version: get_str("schema_version")?,
+            kit_id: get_str("kit_id")?,
+            recovery_public_key_hex: get_str("recovery_public_key_hex")?,
+            share_a_sha256: get_str("share_a_sha256")?,
+            share_b_sha256: get_str("share_b_sha256")?,
+            passphrase_required,
+            kdf_salt_hex: get_str("kdf_salt_hex")?,
+            kdf_iterations,
+            authority_key_id: get_str("authority_key_id")?,
+            created_at_unix: get_u64("created_at_unix")?,
+            signature_hex: get_str("signature_hex")?,
+        })
+    }
+}
+
+impl DrOfflineRecoveryTrustMarkerV1 {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "schema_version": self.schema_version,
+            "kit_id": self.kit_id,
+            "authority_key_id": self.authority_key_id,
+            "recovery_public_key_hex": self.recovery_public_key_hex,
+            "verified_at_unix": self.verified_at_unix,
+            "challenge_signature_hex": self.challenge_signature_hex,
+            "marker_signature_hex": self.marker_signature_hex,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "trust marker root must be JSON object".to_owned())?;
+        const ALLOWED: &[&str] = &[
+            "schema_version",
+            "kit_id",
+            "authority_key_id",
+            "recovery_public_key_hex",
+            "verified_at_unix",
+            "challenge_signature_hex",
+            "marker_signature_hex",
+        ];
+        for k in obj.keys() {
+            if !ALLOWED.contains(&k.as_str()) {
+                return Err(format!("unexpected trust marker JSON field `{k}`"));
+            }
+        }
+        let get_str = |k: &str| -> Result<String, String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("missing string `{k}`"))
+        };
+        let verified_at_unix = obj
+            .get("verified_at_unix")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing u64 `verified_at_unix`".to_owned())?;
+        Ok(Self {
+            schema_version: get_str("schema_version")?,
+            kit_id: get_str("kit_id")?,
+            authority_key_id: get_str("authority_key_id")?,
+            recovery_public_key_hex: get_str("recovery_public_key_hex")?,
+            verified_at_unix,
+            challenge_signature_hex: get_str("challenge_signature_hex")?,
+            marker_signature_hex: get_str("marker_signature_hex")?,
+        })
+    }
+}
+
+impl DrOfflineRecoveryVerifyReportV1 {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "schema_version": self.schema_version,
+            "kit_id": self.kit_id,
+            "authority_key_id": self.authority_key_id,
+            "recovery_public_key_hex": self.recovery_public_key_hex,
+            "passphrase_required": self.passphrase_required,
+            "kdf_iterations": self.kdf_iterations,
+            "verified_at_unix": self.verified_at_unix,
+            "authority_signature_valid": self.authority_signature_valid,
+            "shares_hash_valid": self.shares_hash_valid,
+            "key_reconstruction_valid": self.key_reconstruction_valid,
+            "live_challenge_verified": self.live_challenge_verified,
+            "trust_marker_written": self.trust_marker_written,
+            "secret_leaked_bytes": self.secret_leaked_bytes,
+            "verified_ok": self.verified_ok,
+        })
+    }
+}
+
+fn check_zero_secret_and_path_leak(
+    text: &str,
+    forbidden_hexes: &[&str],
+    passphrase_opt: Option<&str>,
+) -> usize {
+    let mut leaked = 0usize;
+    if contains_secret_like_token(text) || contains_local_path_leak(text) {
+        leaked += text.len();
+    }
+    for hex in forbidden_hexes {
+        if !hex.is_empty() && text.contains(hex) {
+            leaked += hex.len();
+        }
+    }
+    if let Some(p) = passphrase_opt
+        && p.len() >= 4
+        && text.contains(p)
+    {
+        leaked += p.len();
+    }
+    leaked
+}
+
+/// Create a 2-of-2 XOR offline recovery kit with optional 100,000-iteration SHA-256 passphrase KDF
+/// and Authority Ed25519 signature. Share files and manifest are written atomically (`0600` +
+/// `O_NOFOLLOW`), and all secret bytes are zeroized in memory before returning.
+#[allow(clippy::too_many_arguments)]
+pub fn create_offline_recovery_kit(
+    kit_id: &str,
+    authority_key_id: &str,
+    authority_signing_key: &SigningKey,
+    share_a_out: &Path,
+    share_b_out: &Path,
+    manifest_out: &Path,
+    passphrase: Option<&str>,
+    created_at_unix: u64,
+) -> Result<DrOfflineRecoveryManifestV1, String> {
+    validate_dr_id("kit_id", kit_id)?;
+    validate_dr_id("authority_key_id", authority_key_id)?;
+    if created_at_unix == 0 {
+        return Err("created_at_unix must be > 0".to_owned());
+    }
+    if share_a_out == share_b_out || share_a_out == manifest_out || share_b_out == manifest_out {
+        return Err(
+            "share_a_out, share_b_out, and manifest_out must be distinct file paths".to_owned(),
+        );
+    }
+
+    let mut share_a = random_bytes_urandom::<32>()?;
+    let mut share_b = random_bytes_urandom::<32>()?;
+    if share_a == share_b {
+        share_b[0] ^= 0xff;
+    }
+
+    let (passphrase_required, kdf_salt_opt, kdf_salt_hex, kdf_iterations) = match passphrase {
+        Some(p) => {
+            if p.is_empty() || p.len() > MAX_PASSPHRASE_BYTES {
+                zeroize_slice(&mut share_a);
+                zeroize_slice(&mut share_b);
+                return Err(format!(
+                    "passphrase length must be in 1..={MAX_PASSPHRASE_BYTES} bytes"
+                ));
+            }
+            let salt = random_bytes_urandom::<16>()?;
+            (
+                true,
+                Some(salt),
+                encode_hex_lower(&salt),
+                DR_OFFLINE_KDF_ITERATIONS_V1,
+            )
+        }
+        None => (false, None, String::new(), 0),
+    };
+
+    let share_a_sha256 = encode_hex_lower(&Sha256::digest(share_a));
+    let share_b_sha256 = encode_hex_lower(&Sha256::digest(share_b));
+
+    let kdf_input = match (passphrase, kdf_salt_opt.as_ref()) {
+        (Some(p), Some(s)) => Some((p.as_bytes(), s, kdf_iterations)),
+        _ => None,
+    };
+    let mut seed = match derive_recovery_seed(&share_a, &share_b, kdf_input) {
+        Ok(s) => s,
+        Err(e) => {
+            zeroize_slice(&mut share_a);
+            zeroize_slice(&mut share_b);
+            return Err(e);
+        }
+    };
+    let recovery_sk = SigningKey::from_bytes(&seed);
+    let recovery_vk = recovery_sk.verifying_key();
+    let recovery_public_key_hex = encode_hex_lower(recovery_vk.as_bytes());
+
+    let mut manifest = DrOfflineRecoveryManifestV1 {
+        schema_version: DR_OFFLINE_RECOVERY_KIT_SCHEMA_V1.to_owned(),
+        kit_id: kit_id.to_owned(),
+        recovery_public_key_hex,
+        share_a_sha256,
+        share_b_sha256,
+        passphrase_required,
+        kdf_salt_hex,
+        kdf_iterations,
+        authority_key_id: authority_key_id.to_owned(),
+        created_at_unix,
+        signature_hex: String::new(),
+    };
+    let canonical = canonical_offline_recovery_manifest_bytes(&manifest);
+    let sig = authority_signing_key.sign(&canonical);
+    manifest.signature_hex = encode_hex_lower(&sig.to_bytes());
+
+    let auth_vk = authority_signing_key.verifying_key();
+    verify_offline_recovery_manifest_signature(&manifest, &auth_vk)?;
+
+    let mut share_a_hex = encode_hex_lower(&share_a);
+    let mut share_b_hex = encode_hex_lower(&share_b);
+    let mut seed_hex = encode_hex_lower(&seed);
+    let mut raw_secret = [0u8; 32];
+    for i in 0..32 {
+        raw_secret[i] = share_a[i] ^ share_b[i];
+    }
+    let mut raw_secret_hex = encode_hex_lower(&raw_secret);
+
+    let serialized_manifest = serde_json::to_string_pretty(&manifest.to_json_value())
+        .map_err(|e| format!("serialize offline recovery manifest: {e}"))?;
+    let leaked = check_zero_secret_and_path_leak(
+        &serialized_manifest,
+        &[&share_a_hex, &share_b_hex, &raw_secret_hex, &seed_hex],
+        passphrase,
+    );
+
+    let mut share_a_content = format!("{share_a_hex}\n");
+    let mut share_b_content = format!("{share_b_hex}\n");
+
+    let write_res = if leaked > 0 {
+        Err("refusing offline recovery manifest containing secret or host path leak".to_owned())
+    } else {
+        write_dr_atomic_0600(share_a_out, share_a_content.as_bytes())
+            .and_then(|()| write_dr_atomic_0600(share_b_out, share_b_content.as_bytes()))
+            .and_then(|()| {
+                write_dr_atomic_0600(manifest_out, format!("{serialized_manifest}\n").as_bytes())
+            })
+    };
+
+    zeroize_slice(&mut share_a);
+    zeroize_slice(&mut share_b);
+    zeroize_slice(&mut raw_secret);
+    zeroize_slice(&mut seed);
+    zeroize_string(&mut share_a_hex);
+    zeroize_string(&mut share_b_hex);
+    zeroize_string(&mut raw_secret_hex);
+    zeroize_string(&mut seed_hex);
+    zeroize_string(&mut share_a_content);
+    zeroize_string(&mut share_b_content);
+
+    write_res?;
+    Ok(manifest)
+}
+
+/// Verify an offline recovery kit end-to-end:
+/// 1. Verify Authority Ed25519 signature over canonical manifest bytes.
+/// 2. Load `share_a` & `share_b` (`0600` + `O_NOFOLLOW`), verify distinctness & SHA-256 digests.
+/// 3. Reconstruct recovery Ed25519 `SigningKey` (+ optional 100k SHA-256 KDF passphrase), verify
+///    derived `VerifyingKey` matches `recovery_public_key_hex`.
+/// 4. Perform live challenge sign + strict verify with the recovered key.
+/// 5. Optionally write a signed recovery-ready trust marker to `target_state_dir` (checking
+///    protected host paths fail-closed).
+/// 6. Verify `secret_leaked_bytes == 0` in all outputs and zeroize all secrets in memory.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_offline_recovery_kit(
+    manifest_path: &Path,
+    authority_public_key: &VerifyingKey,
+    share_a_path: &Path,
+    share_b_path: &Path,
+    passphrase: Option<&str>,
+    target_state_dir: Option<&Path>,
+    now_unix: u64,
+) -> Result<DrOfflineRecoveryVerifyReportV1, String> {
+    if now_unix == 0 {
+        return Err("now_unix must be > 0".to_owned());
+    }
+    let manifest_raw = read_regular_utf8_strict(manifest_path, MAX_STATE_FILE_BYTES)?;
+    let manifest_val: Value = serde_json::from_str(&manifest_raw)
+        .map_err(|e| format!("parse offline recovery manifest JSON: {e}"))?;
+    let manifest = DrOfflineRecoveryManifestV1::from_json_value(&manifest_val)?;
+    let expected_vk = verify_offline_recovery_manifest_signature(&manifest, authority_public_key)?;
+
+    if manifest.passphrase_required {
+        match passphrase {
+            Some(p) if !p.is_empty() => {}
+            _ => {
+                return Err(
+                    "offline recovery kit requires a passphrase, but none was provided".to_owned(),
+                );
+            }
+        }
+    } else if let Some(p) = passphrase
+        && !p.is_empty()
+    {
+        return Err(
+            "offline recovery kit does not use a passphrase, refusing unexpected passphrase"
+                .to_owned(),
+        );
+    }
+
+    let mut share_a = read_share_file_0600_strict(share_a_path)?;
+    let mut share_b = match read_share_file_0600_strict(share_b_path) {
+        Ok(b) => b,
+        Err(e) => {
+            zeroize_slice(&mut share_a);
+            return Err(e);
+        }
+    };
+
+    let mut raw_secret = [0u8; 32];
+    let mut seed = [0u8; 32];
+    let mut share_a_hex = encode_hex_lower(&share_a);
+    let mut share_b_hex = encode_hex_lower(&share_b);
+    let mut raw_secret_hex = String::new();
+    let mut seed_hex = String::new();
+
+    let result = (|| -> Result<DrOfflineRecoveryVerifyReportV1, String> {
+        if share_a == share_b {
+            return Err(
+                "refusing identical share_a and share_b (2-of-2 requires distinct shares)"
+                    .to_owned(),
+            );
+        }
+        let actual_a_sha = encode_hex_lower(&Sha256::digest(share_a));
+        let actual_b_sha = encode_hex_lower(&Sha256::digest(share_b));
+        if actual_a_sha != manifest.share_a_sha256 {
+            return Err("share_a SHA-256 digest mismatch against signed manifest".to_owned());
+        }
+        if actual_b_sha != manifest.share_b_sha256 {
+            return Err("share_b SHA-256 digest mismatch against signed manifest".to_owned());
+        }
+
+        for i in 0..32 {
+            raw_secret[i] = share_a[i] ^ share_b[i];
+        }
+        raw_secret_hex = encode_hex_lower(&raw_secret);
+
+        let salt_opt = if manifest.passphrase_required {
+            Some(decode_hex_fixed::<16>(&manifest.kdf_salt_hex)?)
+        } else {
+            None
+        };
+        let kdf_in = match (passphrase, salt_opt.as_ref()) {
+            (Some(p), Some(s)) => Some((p.as_bytes(), s, manifest.kdf_iterations)),
+            _ => None,
+        };
+        seed = derive_recovery_seed(&share_a, &share_b, kdf_in)?;
+        seed_hex = encode_hex_lower(&seed);
+
+        let recovered_sk = SigningKey::from_bytes(&seed);
+        let derived_vk = recovered_sk.verifying_key();
+        if derived_vk.as_bytes() != expected_vk.as_bytes() {
+            return Err(
+                "reconstructed recovery key does not match signed manifest recovery_public_key_hex (wrong passphrase or share)"
+                    .to_owned(),
+            );
+        }
+
+        // Live challenge sign + strict verify with recovered key.
+        let mut challenge = Vec::with_capacity(192);
+        challenge.extend_from_slice(DR_OFFLINE_RECOVERY_CHALLENGE_DOMAIN_V1);
+        push_len_prefixed(&mut challenge, manifest.kit_id.as_bytes());
+        push_len_prefixed(&mut challenge, manifest.recovery_public_key_hex.as_bytes());
+        challenge.extend_from_slice(&now_unix.to_be_bytes());
+        let challenge_sig = recovered_sk.sign(&challenge);
+        derived_vk
+            .verify_strict(&challenge, &challenge_sig)
+            .map_err(|_| "live challenge verification with recovered key failed".to_owned())?;
+
+        let mut secret_leaked_bytes = 0usize;
+        let mut trust_marker_written = false;
+        let forbidden = [
+            share_a_hex.as_str(),
+            share_b_hex.as_str(),
+            raw_secret_hex.as_str(),
+            seed_hex.as_str(),
+        ];
+
+        if let Some(dir) = target_state_dir {
+            ensure_safe_dr_dir(dir)?;
+            let mut marker = DrOfflineRecoveryTrustMarkerV1 {
+                schema_version: DR_OFFLINE_RECOVERY_TRUST_MARKER_SCHEMA_V1.to_owned(),
+                kit_id: manifest.kit_id.clone(),
+                authority_key_id: manifest.authority_key_id.clone(),
+                recovery_public_key_hex: manifest.recovery_public_key_hex.clone(),
+                verified_at_unix: now_unix,
+                challenge_signature_hex: encode_hex_lower(&challenge_sig.to_bytes()),
+                marker_signature_hex: String::new(),
+            };
+            let marker_canon = canonical_offline_recovery_trust_marker_bytes(&marker);
+            let marker_sig = recovered_sk.sign(&marker_canon);
+            marker.marker_signature_hex = encode_hex_lower(&marker_sig.to_bytes());
+            let marker_json = serde_json::to_string_pretty(&marker.to_json_value())
+                .map_err(|e| format!("serialize trust marker: {e}"))?;
+            secret_leaked_bytes +=
+                check_zero_secret_and_path_leak(&marker_json, &forbidden, passphrase);
+            if secret_leaked_bytes > 0 {
+                return Err("refusing trust marker containing secret or host path leak".to_owned());
+            }
+            let marker_path = dir.join("dr-offline-recovery-trust-marker.json");
+            write_dr_atomic_0600(&marker_path, format!("{marker_json}\n").as_bytes())?;
+
+            // Reload and strictly verify persisted trust marker signature.
+            let reloaded_raw = read_regular_utf8_strict(&marker_path, MAX_STATE_FILE_BYTES)?;
+            let reloaded_val: Value = serde_json::from_str(&reloaded_raw)
+                .map_err(|e| format!("reload trust marker JSON: {e}"))?;
+            let reloaded = DrOfflineRecoveryTrustMarkerV1::from_json_value(&reloaded_val)?;
+            let sig_bytes = decode_hex_fixed::<64>(&reloaded.marker_signature_hex)?;
+            let reloaded_sig = Signature::from_bytes(&sig_bytes);
+            derived_vk
+                .verify_strict(
+                    &canonical_offline_recovery_trust_marker_bytes(&reloaded),
+                    &reloaded_sig,
+                )
+                .map_err(|_| "persisted trust marker signature verification failed".to_owned())?;
+            trust_marker_written = true;
+        }
+
+        let report = DrOfflineRecoveryVerifyReportV1 {
+            schema_version: DR_OFFLINE_RECOVERY_REPORT_SCHEMA_V1.to_owned(),
+            kit_id: manifest.kit_id.clone(),
+            authority_key_id: manifest.authority_key_id.clone(),
+            recovery_public_key_hex: manifest.recovery_public_key_hex.clone(),
+            passphrase_required: manifest.passphrase_required,
+            kdf_iterations: manifest.kdf_iterations,
+            verified_at_unix: now_unix,
+            authority_signature_valid: true,
+            shares_hash_valid: true,
+            key_reconstruction_valid: true,
+            live_challenge_verified: true,
+            trust_marker_written,
+            secret_leaked_bytes,
+            verified_ok: secret_leaked_bytes == 0,
+        };
+        let report_json = serde_json::to_string_pretty(&report.to_json_value())
+            .map_err(|e| format!("serialize offline recovery verify report: {e}"))?;
+        let report_leaks = check_zero_secret_and_path_leak(&report_json, &forbidden, passphrase);
+        if report_leaks > 0 {
+            return Err("refusing verify report containing secret or host path leak".to_owned());
+        }
+        Ok(report)
+    })();
+
+    zeroize_slice(&mut share_a);
+    zeroize_slice(&mut share_b);
+    zeroize_slice(&mut raw_secret);
+    zeroize_slice(&mut seed);
+    zeroize_string(&mut share_a_hex);
+    zeroize_string(&mut share_b_hex);
+    zeroize_string(&mut raw_secret_hex);
+    zeroize_string(&mut seed_hex);
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2088,5 +2883,313 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lv73_offline_recovery_kit_2_of_2_passphrase_single_factor_protection_and_trust_marker() {
+        let base =
+            std::env::temp_dir().join(format!("veil-dr-lv73-offline-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let now = 1_800_000_700u64;
+        let auth_sk = SigningKey::from_bytes(&[73u8; 32]);
+        let auth_vk = auth_sk.verifying_key();
+        let rogue_sk = SigningKey::from_bytes(&[74u8; 32]);
+        let rogue_vk = rogue_sk.verifying_key();
+
+        let share_a = base.join("share_a.hex");
+        let share_b = base.join("share_b.hex");
+        let manifest_path = base.join("recovery-manifest.json");
+        let passphrase = "correct-horse-battery-staple-lv73";
+
+        // 1. Create kit with 2-of-2 XOR + 100k SHA-256 KDF passphrase + Authority signature.
+        let manifest = create_offline_recovery_kit(
+            "kit-2026-lv73",
+            "hub-authority-1",
+            &auth_sk,
+            &share_a,
+            &share_b,
+            &manifest_path,
+            Some(passphrase),
+            now,
+        )
+        .expect("create offline recovery kit");
+
+        assert_eq!(manifest.schema_version, DR_OFFLINE_RECOVERY_KIT_SCHEMA_V1);
+        assert!(manifest.passphrase_required);
+        assert_eq!(manifest.kdf_iterations, DR_OFFLINE_KDF_ITERATIONS_V1);
+        assert_eq!(manifest.kdf_salt_hex.len(), 32);
+
+        // Verify 0600 permissions on share files and manifest.
+        #[cfg(unix)]
+        for p in [&share_a, &share_b, &manifest_path] {
+            assert_eq!(
+                fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Manifest JSON must contain ZERO share bytes, ZERO passphrase, ZERO host paths.
+        let raw_manifest = fs::read_to_string(&manifest_path).unwrap();
+        let raw_a = fs::read_to_string(&share_a).unwrap();
+        let raw_b = fs::read_to_string(&share_b).unwrap();
+        assert!(!raw_manifest.contains(raw_a.trim()));
+        assert!(!raw_manifest.contains(raw_b.trim()));
+        assert!(!raw_manifest.contains(passphrase));
+        assert!(!contains_secret_like_token(&raw_manifest));
+        assert!(!contains_local_path_leak(&raw_manifest));
+
+        // 2. Single-factor theft protection:
+        // (a) share_a alone (passed twice) -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &share_a,
+                Some(passphrase),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (b) share_b alone (passed twice) -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_b,
+                &share_b,
+                Some(passphrase),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (c) share_a + random bogus share_b -> FAIL
+        let bogus_share = base.join("bogus_share.hex");
+        write_dr_atomic_0600(&bogus_share, format!("{}\n", "cd".repeat(32)).as_bytes()).unwrap();
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &bogus_share,
+                Some(passphrase),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (d) wrong passphrase -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &share_b,
+                Some("wrong-passphrase-lv73"),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (e) missing passphrase -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &share_b,
+                None,
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (f) wrong Authority public key -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &rogue_vk,
+                &share_a,
+                &share_b,
+                Some(passphrase),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (g) tampered manifest -> FAIL
+        let tampered_manifest = base.join("tampered-manifest.json");
+        let tampered_raw = raw_manifest.replacen("kit-2026-lv73", "kit-2026-evil", 1);
+        write_dr_atomic_0600(&tampered_manifest, tampered_raw.as_bytes()).unwrap();
+        assert!(
+            verify_offline_recovery_kit(
+                &tampered_manifest,
+                &auth_vk,
+                &share_a,
+                &share_b,
+                Some(passphrase),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        // (h) protected host path target_state_dir -> FAIL
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest_path,
+                &auth_vk,
+                &share_a,
+                &share_b,
+                Some(passphrase),
+                Some(Path::new("/etc/veil-forbidden")),
+                now + 5,
+            )
+            .is_err()
+        );
+
+        // 3. Full verification + signed recovery-ready trust marker succeeds cleanly.
+        let target_dir = base.join("recovered-state");
+        let report = verify_offline_recovery_kit(
+            &manifest_path,
+            &auth_vk,
+            &share_a,
+            &share_b,
+            Some(passphrase),
+            Some(&target_dir),
+            now + 10,
+        )
+        .expect("verify offline recovery kit must succeed");
+        assert!(report.verified_ok);
+        assert!(report.authority_signature_valid);
+        assert!(report.shares_hash_valid);
+        assert!(report.key_reconstruction_valid);
+        assert!(report.live_challenge_verified);
+        assert!(report.trust_marker_written);
+        assert_eq!(report.secret_leaked_bytes, 0);
+        assert!(
+            target_dir
+                .join("dr-offline-recovery-trust-marker.json")
+                .exists()
+        );
+
+        // 4. Kit without passphrase also works cleanly and rejects unexpected passphrase.
+        let share_a2 = base.join("share_a2.hex");
+        let share_b2 = base.join("share_b2.hex");
+        let manifest2_path = base.join("recovery-manifest-nopass.json");
+        let m2 = create_offline_recovery_kit(
+            "kit-2026-nopass",
+            "hub-authority-1",
+            &auth_sk,
+            &share_a2,
+            &share_b2,
+            &manifest2_path,
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(!m2.passphrase_required);
+        assert_eq!(m2.kdf_iterations, 0);
+        assert!(m2.kdf_salt_hex.is_empty());
+        assert!(
+            verify_offline_recovery_kit(
+                &manifest2_path,
+                &auth_vk,
+                &share_a2,
+                &share_b2,
+                Some("unexpected"),
+                None,
+                now + 5,
+            )
+            .is_err()
+        );
+        let r2 = verify_offline_recovery_kit(
+            &manifest2_path,
+            &auth_vk,
+            &share_a2,
+            &share_b2,
+            None,
+            None,
+            now + 5,
+        )
+        .unwrap();
+        assert!(r2.verified_ok);
+        assert_eq!(r2.secret_leaked_bytes, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_11_rejects_excessive_kdf_iterations_and_unknown_trust_marker_fields() {
+        let salt = [0x42u8; 16];
+        let over_limit = MAX_DR_OFFLINE_KDF_ITERATIONS + 1;
+
+        // 1. stretch_offline_recovery_passphrase must reject kdf_iterations > MAX_DR_OFFLINE_KDF_ITERATIONS.
+        let stretch_err =
+            stretch_offline_recovery_passphrase(&salt, b"passphrase", over_limit).unwrap_err();
+        assert!(
+            stretch_err.contains("kdf_iterations"),
+            "unexpected stretch_err: {stretch_err}"
+        );
+        // Also below minimum must still fail.
+        assert!(
+            stretch_offline_recovery_passphrase(
+                &salt,
+                b"passphrase",
+                DR_OFFLINE_KDF_ITERATIONS_V1 - 1
+            )
+            .is_err()
+        );
+
+        // 2. validate_offline_recovery_manifest_fields must reject kdf_iterations > MAX_DR_OFFLINE_KDF_ITERATIONS.
+        let rec_sk = SigningKey::from_bytes(&[81u8; 32]);
+        let bad_manifest = DrOfflineRecoveryManifestV1 {
+            schema_version: DR_OFFLINE_RECOVERY_KIT_SCHEMA_V1.to_owned(),
+            kit_id: "kit-dos-test".to_owned(),
+            recovery_public_key_hex: encode_hex_lower(rec_sk.verifying_key().as_bytes()),
+            share_a_sha256: "a".repeat(64),
+            share_b_sha256: "b".repeat(64),
+            passphrase_required: true,
+            kdf_salt_hex: encode_hex_lower(&salt),
+            kdf_iterations: over_limit,
+            authority_key_id: "hub-auth-1".to_owned(),
+            created_at_unix: 1_800_000_800,
+            signature_hex: "0".repeat(128),
+        };
+        let manifest_err = validate_offline_recovery_manifest_fields(&bad_manifest).unwrap_err();
+        assert!(
+            manifest_err.contains("kdf_iterations"),
+            "unexpected manifest_err: {manifest_err}"
+        );
+
+        // Boundary value == MAX_DR_OFFLINE_KDF_ITERATIONS is accepted by field validation.
+        let mut ok_manifest = bad_manifest;
+        ok_manifest.kdf_iterations = MAX_DR_OFFLINE_KDF_ITERATIONS;
+        assert!(validate_offline_recovery_manifest_fields(&ok_manifest).is_ok());
+
+        // 3. DrOfflineRecoveryTrustMarkerV1::from_json_value must reject unknown JSON fields.
+        let marker = DrOfflineRecoveryTrustMarkerV1 {
+            schema_version: DR_OFFLINE_RECOVERY_TRUST_MARKER_SCHEMA_V1.to_owned(),
+            kit_id: "kit-marker-test".to_owned(),
+            authority_key_id: "hub-auth-1".to_owned(),
+            recovery_public_key_hex: encode_hex_lower(rec_sk.verifying_key().as_bytes()),
+            verified_at_unix: 1_800_000_800,
+            challenge_signature_hex: "c".repeat(128),
+            marker_signature_hex: "d".repeat(128),
+        };
+        let mut marker_json = marker.to_json_value();
+        assert!(DrOfflineRecoveryTrustMarkerV1::from_json_value(&marker_json).is_ok());
+        marker_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_field".to_owned(), json!("injected"));
+        let marker_err = DrOfflineRecoveryTrustMarkerV1::from_json_value(&marker_json).unwrap_err();
+        assert!(
+            marker_err.contains("unexpected trust marker JSON field"),
+            "unexpected marker_err: {marker_err}"
+        );
     }
 }
