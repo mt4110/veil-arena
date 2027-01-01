@@ -320,6 +320,8 @@ pub fn is_protected_host_deploy_path(path: &Path) -> bool {
         "/usr/sbin",
         "/bin",
         "/sbin",
+        "/etc",
+        "/private/etc",
         "/etc/systemd",
         "/lib/systemd",
         "/usr/lib/systemd",
