@@ -595,6 +595,133 @@ impl BridgeRecoveryGuideItem {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeDefenseScorecardSummary {
+    pub coverage_pct_x100: u64,
+    pub covered_threats: u32,
+    pub total_threats: u32,
+    pub tier1_count: u32,
+    pub tier2_count: u32,
+    pub tier3_count: u32,
+    pub out_of_scope_count: u32,
+    pub recent_locks: u64,
+    pub recent_unlocks: u64,
+    pub scorecard_sha256: String,
+}
+
+impl BridgeDefenseScorecardSummary {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "coverage_pct_x100": self.coverage_pct_x100,
+            "covered_threats": self.covered_threats,
+            "total_threats": self.total_threats,
+            "tier1_count": self.tier1_count,
+            "tier2_count": self.tier2_count,
+            "tier3_count": self.tier3_count,
+            "out_of_scope_count": self.out_of_scope_count,
+            "recent_locks": self.recent_locks,
+            "recent_unlocks": self.recent_unlocks,
+            "scorecard_sha256": self.scorecard_sha256,
+        })
+    }
+
+    pub fn from_json_value(v: &Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "defense_scorecard summary must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "coverage_pct_x100"
+                    | "covered_threats"
+                    | "total_threats"
+                    | "tier1_count"
+                    | "tier2_count"
+                    | "tier3_count"
+                    | "out_of_scope_count"
+                    | "recent_locks"
+                    | "recent_unlocks"
+                    | "scorecard_sha256"
+            ) {
+                return Err(format!("unexpected defense_scorecard summary field `{k}`"));
+            }
+        }
+        let get_u64 = |k: &str| -> Result<u64, String> {
+            obj.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("missing or non-u64 defense_scorecard.{k}"))
+        };
+        let get_u32 = |k: &str| -> Result<u32, String> {
+            u32::try_from(get_u64(k)?)
+                .map_err(|_| format!("defense_scorecard.{k} out of u32 range"))
+        };
+        let scorecard_sha256 = obj
+            .get("scorecard_sha256")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "missing or non-string defense_scorecard.scorecard_sha256".to_owned())?;
+        let summary = Self {
+            coverage_pct_x100: get_u64("coverage_pct_x100")?,
+            covered_threats: get_u32("covered_threats")?,
+            total_threats: get_u32("total_threats")?,
+            tier1_count: get_u32("tier1_count")?,
+            tier2_count: get_u32("tier2_count")?,
+            tier3_count: get_u32("tier3_count")?,
+            out_of_scope_count: get_u32("out_of_scope_count")?,
+            recent_locks: get_u64("recent_locks")?,
+            recent_unlocks: get_u64("recent_unlocks")?,
+            scorecard_sha256,
+        };
+        summary.validate()?;
+        Ok(summary)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.total_threats == 0 {
+            return Err("defense_scorecard.total_threats must be > 0".to_owned());
+        }
+        if self.coverage_pct_x100 > 10_000 {
+            return Err(format!(
+                "defense_scorecard.coverage_pct_x100 ({}) exceeds 10_000",
+                self.coverage_pct_x100
+            ));
+        }
+        if self.covered_threats > self.total_threats {
+            return Err("defense_scorecard.covered_threats exceeds total_threats".to_owned());
+        }
+        let tier_sum = self
+            .tier1_count
+            .saturating_add(self.tier2_count)
+            .saturating_add(self.tier3_count);
+        if tier_sum != self.covered_threats {
+            return Err(format!(
+                "defense_scorecard tier counts sum ({tier_sum}) != covered_threats ({})",
+                self.covered_threats
+            ));
+        }
+        if self.covered_threats.saturating_add(self.out_of_scope_count) > self.total_threats {
+            return Err(
+                "defense_scorecard covered_threats + out_of_scope_count exceeds total_threats"
+                    .to_owned(),
+            );
+        }
+        let expected_pct_x100 =
+            ((self.covered_threats as f64 / self.total_threats as f64) * 10_000.0).round() as u64;
+        if self.coverage_pct_x100 != expected_pct_x100 {
+            return Err(format!(
+                "defense_scorecard.coverage_pct_x100 ({}) mismatches covered/total ({expected_pct_x100})",
+                self.coverage_pct_x100
+            ));
+        }
+        if !is_lower_hex_exact(&self.scorecard_sha256, 64) {
+            return Err(
+                "defense_scorecard.scorecard_sha256 must be 64 lowercase hex characters".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeBridgeTelemetryV1_1 {
     pub breakglass: Option<BridgeBreakGlassSummary>,
@@ -602,6 +729,7 @@ pub struct HomeBridgeTelemetryV1_1 {
     pub dr: Option<BridgeDrSummary>,
     pub sla: Option<BridgeSlaSummary>,
     pub recovery_guide: Option<Vec<BridgeRecoveryGuideItem>>,
+    pub defense_scorecard: Option<BridgeDefenseScorecardSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +753,7 @@ pub struct HomeBridgeSnapshotV1 {
     pub dr: Option<BridgeDrSummary>,
     pub sla: Option<BridgeSlaSummary>,
     pub recovery_guide: Vec<BridgeRecoveryGuideItem>,
+    pub defense_scorecard: Option<BridgeDefenseScorecardSummary>,
     pub payload_sha256: String,
     pub signature_hex: Option<String>,
 }
@@ -939,6 +1068,22 @@ pub fn canonical_bridge_bytes(snapshot: &HomeBridgeSnapshotV1) -> Vec<u8> {
         push_len_prefixed(&mut out, item.reason_code.as_bytes());
         push_len_prefixed(&mut out, item.one_action_cmd.as_bytes());
     }
+    // Backward-compatible optional v1.1 extension: append canonical bytes ONLY when present so
+    // existing v1.1 snapshots without `defense_scorecard` retain 100% byte-identical signatures.
+    if let Some(sc) = &snapshot.defense_scorecard {
+        out.push(0x01);
+        push_len_prefixed(&mut out, b"defense_scorecard");
+        out.extend_from_slice(&sc.coverage_pct_x100.to_be_bytes());
+        out.extend_from_slice(&sc.covered_threats.to_be_bytes());
+        out.extend_from_slice(&sc.total_threats.to_be_bytes());
+        out.extend_from_slice(&sc.tier1_count.to_be_bytes());
+        out.extend_from_slice(&sc.tier2_count.to_be_bytes());
+        out.extend_from_slice(&sc.tier3_count.to_be_bytes());
+        out.extend_from_slice(&sc.out_of_scope_count.to_be_bytes());
+        out.extend_from_slice(&sc.recent_locks.to_be_bytes());
+        out.extend_from_slice(&sc.recent_unlocks.to_be_bytes());
+        push_len_prefixed(&mut out, sc.scorecard_sha256.as_bytes());
+    }
     out
 }
 
@@ -993,6 +1138,7 @@ pub fn export_home_bridge_snapshot(
         dr: None,
         sla: None,
         recovery_guide: Vec::new(),
+        defense_scorecard: None,
         payload_sha256: String::new(),
         signature_hex: None,
     };
@@ -1042,6 +1188,7 @@ pub fn export_home_bridge_snapshot_v1_1(
         dr: telemetry.dr,
         sla: telemetry.sla,
         recovery_guide,
+        defense_scorecard: telemetry.defense_scorecard,
         payload_sha256: String::new(),
         signature_hex: None,
     };
@@ -1075,7 +1222,8 @@ pub fn validate_home_bridge_snapshot(
             || snapshot.ab_deploy.is_some()
             || snapshot.dr.is_some()
             || snapshot.sla.is_some()
-            || !snapshot.recovery_guide.is_empty())
+            || !snapshot.recovery_guide.is_empty()
+            || snapshot.defense_scorecard.is_some())
     {
         return Err(
             "veil-home-bridge.v1 snapshot must not carry v1.1 extension telemetry fields"
@@ -1363,6 +1511,9 @@ pub fn validate_home_bridge_snapshot(
             }
             validate_recovery_one_action_cmd(&item.one_action_cmd)?;
         }
+        if let Some(sc) = &snapshot.defense_scorecard {
+            sc.validate()?;
+        }
     }
 
     if !is_lower_hex_exact(&snapshot.payload_sha256, 64) {
@@ -1423,29 +1574,64 @@ impl HomeBridgeSnapshotV1 {
                 .iter()
                 .map(BridgeRecoveryGuideItem::to_json_value)
                 .collect();
-            json!({
-                "schema_version": self.schema_version,
-                "generated_at_unix": self.generated_at_unix,
-                "host_id": self.host_id,
-                "host_os": self.host_os,
-                "host_arch": self.host_arch,
-                "release_version": self.release_version,
-                "binary_sha256": self.binary_sha256,
-                "overall_health": self.overall_health.as_str(),
-                "min_key_ttl_secs": self.min_key_ttl_secs,
-                "l2_recent_alerts": self.l2_recent_alerts,
-                "bft_quorum_ok": self.bft_quorum_ok,
-                "active_exceptions": self.active_exceptions,
-                "expired_exceptions": self.expired_exceptions,
-                "layers": layers,
-                "breakglass": self.breakglass.as_ref().map(BridgeBreakGlassSummary::to_json_value),
-                "ab_deploy": self.ab_deploy.as_ref().map(BridgeAbDeploySummary::to_json_value),
-                "dr": self.dr.as_ref().map(BridgeDrSummary::to_json_value),
-                "sla": self.sla.as_ref().map(BridgeSlaSummary::to_json_value),
-                "recovery_guide": guide,
-                "payload_sha256": self.payload_sha256,
-                "signature_hex": self.signature_hex,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("schema_version".to_owned(), json!(self.schema_version));
+            obj.insert(
+                "generated_at_unix".to_owned(),
+                json!(self.generated_at_unix),
+            );
+            obj.insert("host_id".to_owned(), json!(self.host_id));
+            obj.insert("host_os".to_owned(), json!(self.host_os));
+            obj.insert("host_arch".to_owned(), json!(self.host_arch));
+            obj.insert("release_version".to_owned(), json!(self.release_version));
+            obj.insert("binary_sha256".to_owned(), json!(self.binary_sha256));
+            obj.insert(
+                "overall_health".to_owned(),
+                json!(self.overall_health.as_str()),
+            );
+            obj.insert("min_key_ttl_secs".to_owned(), json!(self.min_key_ttl_secs));
+            obj.insert("l2_recent_alerts".to_owned(), json!(self.l2_recent_alerts));
+            obj.insert("bft_quorum_ok".to_owned(), json!(self.bft_quorum_ok));
+            obj.insert(
+                "active_exceptions".to_owned(),
+                json!(self.active_exceptions),
+            );
+            obj.insert(
+                "expired_exceptions".to_owned(),
+                json!(self.expired_exceptions),
+            );
+            obj.insert("layers".to_owned(), json!(layers));
+            obj.insert(
+                "breakglass".to_owned(),
+                json!(
+                    self.breakglass
+                        .as_ref()
+                        .map(BridgeBreakGlassSummary::to_json_value)
+                ),
+            );
+            obj.insert(
+                "ab_deploy".to_owned(),
+                json!(
+                    self.ab_deploy
+                        .as_ref()
+                        .map(BridgeAbDeploySummary::to_json_value)
+                ),
+            );
+            obj.insert(
+                "dr".to_owned(),
+                json!(self.dr.as_ref().map(BridgeDrSummary::to_json_value)),
+            );
+            obj.insert(
+                "sla".to_owned(),
+                json!(self.sla.as_ref().map(BridgeSlaSummary::to_json_value)),
+            );
+            obj.insert("recovery_guide".to_owned(), json!(guide));
+            if let Some(sc) = &self.defense_scorecard {
+                obj.insert("defense_scorecard".to_owned(), sc.to_json_value());
+            }
+            obj.insert("payload_sha256".to_owned(), json!(self.payload_sha256));
+            obj.insert("signature_hex".to_owned(), json!(self.signature_hex));
+            Value::Object(obj)
         } else {
             json!({
                 "schema_version": self.schema_version,
@@ -1505,8 +1691,14 @@ impl HomeBridgeSnapshotV1 {
             "payload_sha256",
             "signature_hex",
         ];
-        const ALLOWED_KEYS_V1_1_EXT: &[&str] =
-            &["breakglass", "ab_deploy", "dr", "sla", "recovery_guide"];
+        const ALLOWED_KEYS_V1_1_EXT: &[&str] = &[
+            "breakglass",
+            "ab_deploy",
+            "dr",
+            "sla",
+            "recovery_guide",
+            "defense_scorecard",
+        ];
         for key in obj.keys() {
             let ok_base = ALLOWED_KEYS_V1.contains(&key.as_str());
             let ok_ext = is_v1_1 && ALLOWED_KEYS_V1_1_EXT.contains(&key.as_str());
@@ -1576,7 +1768,7 @@ impl HomeBridgeSnapshotV1 {
             });
         }
 
-        let (breakglass, ab_deploy, dr, sla, recovery_guide) = if is_v1_1 {
+        let (breakglass, ab_deploy, dr, sla, recovery_guide, defense_scorecard) = if is_v1_1 {
             let bg = match obj.get("breakglass") {
                 Some(Value::Null) | None => None,
                 Some(val) => Some(BridgeBreakGlassSummary::from_json_value(val)?),
@@ -1611,9 +1803,13 @@ impl HomeBridgeSnapshotV1 {
                     items
                 }
             };
-            (bg, ab, dr_sum, sla_sum, guide)
+            let sc_sum = match obj.get("defense_scorecard") {
+                Some(Value::Null) | None => None,
+                Some(val) => Some(BridgeDefenseScorecardSummary::from_json_value(val)?),
+            };
+            (bg, ab, dr_sum, sla_sum, guide, sc_sum)
         } else {
-            (None, None, None, None, Vec::new())
+            (None, None, None, None, Vec::new(), None)
         };
 
         Ok(Self {
@@ -1636,6 +1832,7 @@ impl HomeBridgeSnapshotV1 {
             dr,
             sla,
             recovery_guide,
+            defense_scorecard,
             payload_sha256: get_str("payload_sha256")?,
             signature_hex,
         })
@@ -1883,6 +2080,7 @@ mod tests {
                 disk_usage_pct_x100: 3140,
             }),
             recovery_guide: None, // auto-synthesizes guide for non-healthy L4
+            defense_scorecard: None,
         };
 
         let snap = export_home_bridge_snapshot_v1_1(&summary, sample_opts(), telemetry, Some(&sk))
@@ -2011,5 +2209,65 @@ mod tests {
                 "disallowed CLI or metacharacter in `{rejected_cmd}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn lv75_defense_scorecard_extension_preserves_v1_1_backward_compat_and_detects_tamper() {
+        let now = 1_800_000_000u64;
+        let sk = SigningKey::from_bytes(&[75u8; 32]);
+        let vk = sk.verifying_key();
+        let summary = sample_summary(now);
+
+        // 1. Existing v1.1 without defense_scorecard omits the field in JSON and has no extension bytes.
+        let snap_no_sc = export_home_bridge_snapshot_v1_1(
+            &summary,
+            sample_opts(),
+            HomeBridgeTelemetryV1_1::default(),
+            Some(&sk),
+        )
+        .unwrap();
+        let json_no_sc = snap_no_sc.to_json_value();
+        assert!(json_no_sc.get("defense_scorecard").is_none());
+        assert!(validate_home_bridge_snapshot(&snap_no_sc, Some(&vk), now + 5, Some(300)).is_ok());
+
+        // 2. With defense_scorecard populated, JSON includes summary and signature covers all fields.
+        let sc = BridgeDefenseScorecardSummary {
+            coverage_pct_x100: 9818,
+            covered_threats: 54,
+            total_threats: 55,
+            tier1_count: 18,
+            tier2_count: 18,
+            tier3_count: 18,
+            out_of_scope_count: 1,
+            recent_locks: 4,
+            recent_unlocks: 1,
+            scorecard_sha256: "e".repeat(64),
+        };
+        let snap_with_sc = export_home_bridge_snapshot_v1_1(
+            &summary,
+            sample_opts(),
+            HomeBridgeTelemetryV1_1 {
+                defense_scorecard: Some(sc),
+                ..Default::default()
+            },
+            Some(&sk),
+        )
+        .unwrap();
+        assert_ne!(snap_with_sc.payload_sha256, snap_no_sc.payload_sha256);
+        let json_with_sc = snap_with_sc.to_json_value();
+        assert_eq!(json_with_sc["defense_scorecard"]["coverage_pct_x100"], 9818);
+        let parsed = HomeBridgeSnapshotV1::from_json_value(&json_with_sc).unwrap();
+        assert_eq!(parsed, snap_with_sc);
+        assert!(validate_home_bridge_snapshot(&parsed, Some(&vk), now + 5, Some(300)).is_ok());
+
+        // 3. Tampering any defense_scorecard field breaks payload_sha256 & signature.
+        let mut tampered = parsed;
+        tampered.defense_scorecard.as_mut().unwrap().recent_locks = 0;
+        assert!(validate_home_bridge_snapshot(&tampered, Some(&vk), now + 5, Some(300)).is_err());
+
+        // 4. Invalid scorecard bounds rejected fail-closed.
+        let mut bad_json = json_with_sc;
+        bad_json["defense_scorecard"]["tier1_count"] = json!(50);
+        assert!(HomeBridgeSnapshotV1::from_json_value(&bad_json).is_err());
     }
 }
