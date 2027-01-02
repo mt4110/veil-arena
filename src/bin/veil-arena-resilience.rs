@@ -172,10 +172,15 @@ USAGE:
                                                --share-a PATH --share-b PATH [--passphrase-env ENV]
                                                [--target-state-dir DIR] [--now-unix TS] [--json]
   veil-arena-resilience defense-scorecard build --evidence-dir DIR --out PATH
-                                                [--markdown-out PATH] [--secret-hex-file PATH]
+                                                [--schema-v2] [--markdown-out PATH] [--secret-hex-file PATH]
                                                 [--min-coverage-pct 98.0] [--now-unix TS] [--json]
   veil-arena-resilience defense-scorecard verify --input PATH (--public-hex-file PATH | --allow-unsigned)
                                                  [--min-coverage-pct 98.0] [--json]
+  veil-arena-resilience binary-drift check --bin-dir DIR [--sums-file PATH]...
+                                           [--sums-sig-file PATH --sums-public-hex-file PATH]
+                                           [--slsa-bundle PATH]... [--binary NAME]... [--out PATH]
+                                           [--now-unix TS] [--json]
+  veil-arena-resilience binary-drift sign-sums --sums-file PATH --secret-hex-file PATH --out PATH [--json]
 
 MODES:
   baseline-unprotected | oversight-only | tell-isolated | linux-warden | linux-keeper |
@@ -3251,7 +3256,7 @@ fn cmd_systemd(args: &[String]) -> i32 {
                 spec.exec_start_args = exec_args;
             }
             if dynamic_user {
-                spec.dynamic_user = true;
+                spec.apply_dynamic_user_defaults();
                 if user.is_none() {
                     spec.user = None;
                 }
@@ -3483,7 +3488,7 @@ fn cmd_systemd(args: &[String]) -> i32 {
                 let mut sp = SystemdUnitSpec::default_for_with_bin_dir(svc, &bin_dir);
                 sp.service_type = svc_type;
                 if dynamic_user {
-                    sp.dynamic_user = true;
+                    sp.apply_dynamic_user_defaults();
                     sp.user = None;
                     sp.group = None;
                 }
@@ -4581,8 +4586,8 @@ fn cmd_dr(args: &[String]) -> i32 {
 
 fn cmd_defense_scorecard(args: &[String]) -> i32 {
     use resilience::defense_scorecard::{
-        HomeDefenseScorecardV1, build_defense_scorecard, verify_defense_scorecard,
-        write_defense_scorecard_files,
+        HomeDefenseScorecardV1, build_defense_scorecard, build_defense_scorecard_v2,
+        verify_defense_scorecard, write_defense_scorecard_files,
     };
 
     let Some(sub) = args.first().map(String::as_str) else {
@@ -4605,6 +4610,7 @@ fn cmd_defense_scorecard(args: &[String]) -> i32 {
             let mut secret_hex_file: Option<PathBuf> = None;
             let mut min_coverage_pct: f64 = 98.0;
             let mut now_unix: Option<u64> = None;
+            let mut schema_v2 = false;
             let mut json_out = false;
 
             let mut i = 1;
@@ -4612,6 +4618,10 @@ fn cmd_defense_scorecard(args: &[String]) -> i32 {
                 match args[i].as_str() {
                     "--json" => {
                         json_out = true;
+                        i += 1;
+                    }
+                    "--schema-v2" => {
+                        schema_v2 = true;
                         i += 1;
                     }
                     flag @ ("--evidence-dir" | "--out" | "--markdown-out" | "--secret-hex-file"
@@ -4667,11 +4677,20 @@ fn cmd_defense_scorecard(args: &[String]) -> i32 {
                 None => None,
             };
 
-            match build_defense_scorecard(
-                &evidence_dir,
-                sk.as_ref(),
-                now_unix.unwrap_or_else(default_now),
-            ) {
+            let build_res = if schema_v2 {
+                build_defense_scorecard_v2(
+                    &evidence_dir,
+                    sk.as_ref(),
+                    now_unix.unwrap_or_else(default_now),
+                )
+            } else {
+                build_defense_scorecard(
+                    &evidence_dir,
+                    sk.as_ref(),
+                    now_unix.unwrap_or_else(default_now),
+                )
+            };
+            match build_res {
                 Ok(sc) => {
                     if let Err(e) =
                         write_defense_scorecard_files(&sc, &out_path, markdown_out.as_deref())
@@ -4836,6 +4855,207 @@ fn cmd_defense_scorecard(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_binary_drift(args: &[String]) -> i32 {
+    use resilience::binary_drift::{
+        BinaryDriftCheckRequest, check_binary_drift, sign_sums_manifest_file,
+        write_binary_drift_report_file,
+    };
+
+    if args.first().map(String::as_str) == Some("sign-sums") {
+        let rest = &args[1..];
+        let mut sums_file: Option<PathBuf> = None;
+        let mut secret_hex_file: Option<PathBuf> = None;
+        let mut out_path: Option<PathBuf> = None;
+        let mut json_out = false;
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                }
+                flag @ ("--sums-file" | "--secret-hex-file" | "--out") => {
+                    let Some(val) = rest.get(i + 1) else {
+                        eprintln!("missing value for {flag}");
+                        return 2;
+                    };
+                    match flag {
+                        "--sums-file" => sums_file = Some(PathBuf::from(val)),
+                        "--secret-hex-file" => secret_hex_file = Some(PathBuf::from(val)),
+                        "--out" => out_path = Some(PathBuf::from(val)),
+                        _ => unreachable!(),
+                    }
+                    i += 2;
+                }
+                other => {
+                    eprintln!("unknown binary-drift sign-sums option: {other}");
+                    return 2;
+                }
+            }
+        }
+        let (Some(sums), Some(sk_path), Some(out)) = (sums_file, secret_hex_file, out_path) else {
+            eprintln!(
+                "binary-drift sign-sums requires --sums-file PATH --secret-hex-file PATH --out PATH"
+            );
+            return 2;
+        };
+        let sk = match load_secret_key_0600_safe(&sk_path) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("binary-drift sign-sums key error: {e}");
+                return 3;
+            }
+        };
+        match sign_sums_manifest_file(&sums, &sk, &out) {
+            Ok(sig_hex) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "signed": true,
+                            "domain": "VEIL_BINARY_SUMS_V1",
+                            "signature_hex": sig_hex,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!("BINARY_SUMS_SIGNED signature_hex={sig_hex}");
+                }
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("binary-drift sign-sums error: {e}");
+                return 3;
+            }
+        }
+    }
+
+    let rest = match args.first().map(String::as_str) {
+        Some("check") => &args[1..],
+        Some(other) => {
+            eprintln!("unknown binary-drift subcommand `{other}` (expected: check|sign-sums)");
+            return 2;
+        }
+        None => {
+            eprintln!("binary-drift subcommand required: check|sign-sums");
+            return 2;
+        }
+    };
+
+    let mut bin_dir: Option<PathBuf> = None;
+    let mut sums_files: Vec<PathBuf> = Vec::new();
+    let mut sums_sig_file: Option<PathBuf> = None;
+    let mut sums_public_hex_file: Option<PathBuf> = None;
+    let mut slsa_bundles: Vec<PathBuf> = Vec::new();
+    let mut binaries: Vec<String> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut now_unix: Option<u64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            flag @ ("--bin-dir"
+            | "--sums-file"
+            | "--sums-sig-file"
+            | "--sums-public-hex-file"
+            | "--slsa-bundle"
+            | "--binary"
+            | "--out"
+            | "--now-unix") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("missing value for {flag}");
+                    return 2;
+                };
+                match flag {
+                    "--bin-dir" => bin_dir = Some(PathBuf::from(val)),
+                    "--sums-file" => sums_files.push(PathBuf::from(val)),
+                    "--sums-sig-file" => sums_sig_file = Some(PathBuf::from(val)),
+                    "--sums-public-hex-file" => sums_public_hex_file = Some(PathBuf::from(val)),
+                    "--slsa-bundle" => slsa_bundles.push(PathBuf::from(val)),
+                    "--binary" => binaries.push(val.clone()),
+                    "--out" => out_path = Some(PathBuf::from(val)),
+                    "--now-unix" => match val.parse::<u64>() {
+                        Ok(n) => now_unix = Some(n),
+                        Err(_) => {
+                            eprintln!("invalid --now-unix: {val}");
+                            return 2;
+                        }
+                    },
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown binary-drift check option: {other}");
+                return 2;
+            }
+        }
+    }
+
+    let Some(bin_dir) = bin_dir else {
+        eprintln!("binary-drift check requires --bin-dir DIR");
+        return 2;
+    };
+    if sums_files.is_empty() && slsa_bundles.is_empty() {
+        eprintln!(
+            "binary-drift check requires at least one --sums-file PATH or --slsa-bundle PATH"
+        );
+        return 2;
+    }
+
+    let now = now_unix.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let req = BinaryDriftCheckRequest {
+        bin_dir,
+        sums_files,
+        sums_sig_file,
+        sums_public_hex_file,
+        slsa_bundles,
+        binaries,
+        now_unix: now,
+    };
+
+    match check_binary_drift(&req) {
+        Ok(report) => {
+            if let Some(out) = &out_path
+                && let Err(e) = write_binary_drift_report_file(&report, out)
+            {
+                eprintln!("binary-drift write error: {e}");
+                return 3;
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report.to_json_value()).unwrap()
+                );
+            } else {
+                println!(
+                    "BINARY_DRIFT passed={} checked={} drift={} sums_sig_verified={} tier={}",
+                    report.passed,
+                    report.checked_count,
+                    report.drift_count,
+                    report.sums_signature_verified,
+                    report.evidence_tier
+                );
+            }
+            if report.passed { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("binary-drift error: {e}");
+            3
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -4881,6 +5101,7 @@ fn main() {
         Some("ab-deploy") => cmd_ab_deploy(&args[1..]),
         Some("dr") => cmd_dr(&args[1..]),
         Some("defense-scorecard") => cmd_defense_scorecard(&args[1..]),
+        Some("binary-drift") => cmd_binary_drift(&args[1..]),
         Some("lv20-suite") => cmd_lv20_suite(&args[1..]),
         Some("lv14-probe-child") => run_lv14_probe_child(&args[1..]),
         Some("proof-run") => cmd_proof_run(&args[1..]),
@@ -5550,6 +5771,196 @@ mod cli_lv66_ab_deploy_and_dr_tests {
                 safe_fixture.display().to_string(),
                 "--ssh-client-cidr".into(),
                 "10.52.20.0/24".into(),
+                "--json".into(),
+            ]),
+            1
+        );
+
+        // 4. Lv 81 CLI: systemd render/pack --dynamic-user standardizes /var/lib/private/<service> + StateDirectory
+        let dyn_unit = base.join("veil-warden.service");
+        assert_eq!(
+            cmd_systemd(&[
+                "render".into(),
+                "--service".into(),
+                "veil-warden".into(),
+                "--dynamic-user".into(),
+                "--out".into(),
+                dyn_unit.display().to_string(),
+            ]),
+            0
+        );
+        let dyn_text = fs::read_to_string(&dyn_unit).unwrap();
+        assert!(dyn_text.contains("DynamicUser=true\n"));
+        assert!(dyn_text.contains("StateDirectory=veil-warden\n"));
+        assert!(dyn_text.contains("WorkingDirectory=/var/lib/private/veil-warden\n"));
+        assert!(dyn_text.contains("--state-dir /var/lib/private/veil-warden"));
+        assert_eq!(
+            cmd_systemd(&[
+                "validate".into(),
+                "--service".into(),
+                "veil-warden".into(),
+                "--unit-file".into(),
+                dyn_unit.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let dyn_pack = base.join("systemd-dyn-pack");
+        assert_eq!(
+            cmd_systemd(&[
+                "pack".into(),
+                "--out-dir".into(),
+                dyn_pack.display().to_string(),
+                "--dynamic-user".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let packed_proxy = fs::read_to_string(dyn_pack.join("veil-proxy.service")).unwrap();
+        assert!(packed_proxy.contains("StateDirectory=veil-proxy\n"));
+        assert!(packed_proxy.contains("WorkingDirectory=/var/lib/private/veil-proxy\n"));
+
+        // 5. Lv 84 CLI: binary-drift check & defense-scorecard build --schema-v2 (62 threats, 98.39%)
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_bin = bin_dir.join("veil-proxy");
+        fs::write(&fake_bin, b"veil-proxy-v0.26.0-payload").unwrap();
+        let fake_sha = sha256_hex(b"veil-proxy-v0.26.0-payload");
+        let sums_file = base.join("BINARIES.SHA256SUMS");
+        fs::write(&sums_file, format!("{fake_sha}  veil-proxy\n")).unwrap();
+        let sums_sig_file = base.join("BINARIES.SHA256SUMS.sig");
+        assert_eq!(
+            cmd_binary_drift(&[
+                "sign-sums".into(),
+                "--sums-file".into(),
+                sums_file.display().to_string(),
+                "--secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--out".into(),
+                sums_sig_file.display().to_string(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let drift_out = base.join("binary-drift-report.json");
+        assert_eq!(
+            cmd_binary_drift(&[
+                "check".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--sums-file".into(),
+                sums_file.display().to_string(),
+                "--sums-sig-file".into(),
+                sums_sig_file.display().to_string(),
+                "--sums-public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--binary".into(),
+                "veil-proxy".into(),
+                "--out".into(),
+                drift_out.display().to_string(),
+                "--now-unix".into(),
+                "1800001050".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let drift_json: Value =
+            serde_json::from_str(&fs::read_to_string(&drift_out).unwrap()).unwrap();
+        assert_eq!(drift_json["sums_signature_verified"], true);
+        assert_eq!(drift_json["slsa_signatures_verified"], false);
+        assert_eq!(drift_json["evidence_tier"], "tier1_physical_hardware");
+
+        let ev_v2_dir = base.join("evidence-v2");
+        fs::create_dir_all(&ev_v2_dir).unwrap();
+        let mut tmap_v2 = serde_json::Map::new();
+        for (idx, item) in resilience::defense_scorecard::THREAT_CATALOG_V2
+            .iter()
+            .enumerate()
+        {
+            if item.is_out_of_scope_residual || item.id == "L6-08" {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            tmap_v2.insert(
+                item.id.to_owned(),
+                json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": "primary-v2.json",
+                    "secret_leaked_bytes": 0,
+                }),
+            );
+        }
+        fs::write(
+            ev_v2_dir.join("evidence.json"),
+            serde_json::to_string_pretty(&json!({
+                "generated_at_unix": 1_800_001_100u64,
+                "threats": tmap_v2,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::copy(&drift_out, ev_v2_dir.join("binary-drift-report.json")).unwrap();
+
+        let sc_v2_out = base.join("scorecard-v2.json");
+        let md_v2_out = base.join("scorecard-v2.md");
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "build".into(),
+                "--schema-v2".into(),
+                "--evidence-dir".into(),
+                ev_v2_dir.display().to_string(),
+                "--out".into(),
+                sc_v2_out.display().to_string(),
+                "--markdown-out".into(),
+                md_v2_out.display().to_string(),
+                "--secret-hex-file".into(),
+                auth_sk_file.display().to_string(),
+                "--min-coverage-pct".into(),
+                "98.3".into(),
+                "--now-unix".into(),
+                "1800001100".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            cmd_defense_scorecard(&[
+                "verify".into(),
+                "--input".into(),
+                sc_v2_out.display().to_string(),
+                "--public-hex-file".into(),
+                auth_pk_file.display().to_string(),
+                "--min-coverage-pct".into(),
+                "98.3".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let sc_v2_json: Value =
+            serde_json::from_str(&fs::read_to_string(&sc_v2_out).unwrap()).unwrap();
+        assert_eq!(sc_v2_json["schema_version"], "veil-defense-scorecard.v2");
+        assert_eq!(sc_v2_json["total_threats"], 62);
+        assert_eq!(sc_v2_json["covered_threats"], 61);
+        assert_eq!(sc_v2_json["coverage_pct_x100"], 9839);
+
+        // 1-byte tamper in binary causes binary-drift check to exit 1 (Fail-Closed).
+        fs::write(&fake_bin, b"veil-proxy-v0.26.0-payloaD").unwrap();
+        assert_eq!(
+            cmd_binary_drift(&[
+                "check".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--sums-file".into(),
+                sums_file.display().to_string(),
+                "--binary".into(),
+                "veil-proxy".into(),
+                "--now-unix".into(),
+                "1800001051".into(),
                 "--json".into(),
             ]),
             1

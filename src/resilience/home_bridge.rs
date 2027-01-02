@@ -6,6 +6,7 @@
 //! consistency mismatch, tampering, clock rollback, staleness, local path leaks, shell injection,
 //! or secret tokens.
 
+use super::breakglass_ops::MAX_BREAKGLASS_TTL_SECS;
 use super::status_ops::{
     LayerHealth, StackStatusSummary, combine_health, contains_secret_like_token, decode_hex_fixed,
     encode_hex_lower,
@@ -67,16 +68,24 @@ pub struct BridgeBreakGlassSummary {
     pub expired_count: usize,
     pub revoked_count: usize,
     pub chain_valid: bool,
+    pub min_remaining_ttl_secs: Option<u64>,
+    pub max_expires_at_unix: Option<u64>,
 }
 
 impl BridgeBreakGlassSummary {
     pub fn to_json_value(&self) -> Value {
-        json!({
-            "active_count": self.active_count,
-            "expired_count": self.expired_count,
-            "revoked_count": self.revoked_count,
-            "chain_valid": self.chain_valid,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("active_count".to_owned(), json!(self.active_count));
+        obj.insert("expired_count".to_owned(), json!(self.expired_count));
+        obj.insert("revoked_count".to_owned(), json!(self.revoked_count));
+        obj.insert("chain_valid".to_owned(), json!(self.chain_valid));
+        if let Some(min_ttl) = self.min_remaining_ttl_secs {
+            obj.insert("min_remaining_ttl_secs".to_owned(), json!(min_ttl));
+        }
+        if let Some(max_exp) = self.max_expires_at_unix {
+            obj.insert("max_expires_at_unix".to_owned(), json!(max_exp));
+        }
+        Value::Object(obj)
     }
 
     pub fn from_json_value(v: &Value) -> Result<Self, String> {
@@ -86,7 +95,12 @@ impl BridgeBreakGlassSummary {
         for k in obj.keys() {
             if !matches!(
                 k.as_str(),
-                "active_count" | "expired_count" | "revoked_count" | "chain_valid"
+                "active_count"
+                    | "expired_count"
+                    | "revoked_count"
+                    | "chain_valid"
+                    | "min_remaining_ttl_secs"
+                    | "max_expires_at_unix"
             ) {
                 return Err(format!("unexpected breakglass summary field `{k}`"));
             }
@@ -98,6 +112,15 @@ impl BridgeBreakGlassSummary {
                 .ok_or_else(|| format!("missing or non-u64 breakglass.{k}"))?;
             usize::try_from(n).map_err(|_| format!("breakglass.{k} overflow"))
         };
+        let get_opt_u64 = |k: &str| -> Result<Option<u64>, String> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(val) => val
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("breakglass.{k} must be u64 or null")),
+            }
+        };
         let chain_valid = obj
             .get("chain_valid")
             .and_then(Value::as_bool)
@@ -107,6 +130,8 @@ impl BridgeBreakGlassSummary {
             expired_count: get_usize("expired_count")?,
             revoked_count: get_usize("revoked_count")?,
             chain_valid,
+            min_remaining_ttl_secs: get_opt_u64("min_remaining_ttl_secs")?,
+            max_expires_at_unix: get_opt_u64("max_expires_at_unix")?,
         })
     }
 }
@@ -1084,6 +1109,28 @@ pub fn canonical_bridge_bytes(snapshot: &HomeBridgeSnapshotV1) -> Vec<u8> {
         out.extend_from_slice(&sc.recent_unlocks.to_be_bytes());
         push_len_prefixed(&mut out, sc.scorecard_sha256.as_bytes());
     }
+    // Backward-compatible optional v1.1 Break-Glass TTL extension: append tagged canonical bytes
+    // ONLY when at least one TTL field is `Some`, keeping existing snapshots 100% byte-identical.
+    if let Some(bg) = &snapshot.breakglass
+        && (bg.min_remaining_ttl_secs.is_some() || bg.max_expires_at_unix.is_some())
+    {
+        out.push(0x02);
+        push_len_prefixed(&mut out, b"breakglass_ttl");
+        match bg.min_remaining_ttl_secs {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        match bg.max_expires_at_unix {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+    }
     out
 }
 
@@ -1417,6 +1464,55 @@ pub fn validate_home_bridge_snapshot(
 
     // Validate v1.1 operational telemetry blocks (zero-secret, zero-path, domain invariants).
     if is_v1_1 {
+        if let Some(bg) = &snapshot.breakglass {
+            if bg.min_remaining_ttl_secs.is_some() != bg.max_expires_at_unix.is_some() {
+                return Err(
+                    "invalid breakglass summary: min_remaining_ttl_secs and max_expires_at_unix must be both present or both absent"
+                        .to_owned(),
+                );
+            }
+            if let (Some(ttl), Some(max_exp)) = (bg.min_remaining_ttl_secs, bg.max_expires_at_unix)
+            {
+                if bg.active_count == 0 {
+                    return Err(
+                        "invalid breakglass summary: remaining TTL/expiry requires active_count > 0"
+                            .to_owned(),
+                    );
+                }
+                if ttl == 0 || ttl > MAX_BREAKGLASS_TTL_SECS {
+                    return Err(format!(
+                        "invalid breakglass summary: min_remaining_ttl_secs ({ttl}) must be in 1..={MAX_BREAKGLASS_TTL_SECS}s"
+                    ));
+                }
+                if max_exp <= snapshot.generated_at_unix {
+                    return Err(format!(
+                        "invalid breakglass summary: max_expires_at_unix ({max_exp}) must be > generated_at_unix ({})",
+                        snapshot.generated_at_unix
+                    ));
+                }
+                let max_allowed_exp = snapshot
+                    .generated_at_unix
+                    .saturating_add(MAX_BREAKGLASS_TTL_SECS);
+                if max_exp > max_allowed_exp {
+                    return Err(format!(
+                        "invalid breakglass summary: max_expires_at_unix ({max_exp}) exceeds generated_at_unix + {MAX_BREAKGLASS_TTL_SECS}s ({max_allowed_exp})"
+                    ));
+                }
+                let min_exp = snapshot.generated_at_unix.saturating_add(ttl);
+                if min_exp > max_exp {
+                    return Err(format!(
+                        "invalid breakglass summary: generated_at_unix ({}) + min_remaining_ttl_secs ({ttl}) exceeds max_expires_at_unix ({max_exp})",
+                        snapshot.generated_at_unix
+                    ));
+                }
+                if bg.active_count == 1 && min_exp != max_exp {
+                    return Err(format!(
+                        "invalid breakglass summary: active_count == 1 requires generated_at_unix ({}) + min_remaining_ttl_secs ({ttl}) == max_expires_at_unix ({max_exp})",
+                        snapshot.generated_at_unix
+                    ));
+                }
+            }
+        }
         if let Some(ab) = &snapshot.ab_deploy {
             if !matches!(ab.active_slot.as_str(), "slot_a" | "slot_b") {
                 return Err(format!(
@@ -2058,6 +2154,8 @@ mod tests {
                 expired_count: 2,
                 revoked_count: 1,
                 chain_valid: true,
+                min_remaining_ttl_secs: None,
+                max_expires_at_unix: None,
             }),
             ab_deploy: Some(BridgeAbDeploySummary {
                 active_slot: "slot_b".to_owned(),
@@ -2269,5 +2367,280 @@ mod tests {
         let mut bad_json = json_with_sc;
         bad_json["defense_scorecard"]["tier1_count"] = json!(50);
         assert!(HomeBridgeSnapshotV1::from_json_value(&bad_json).is_err());
+    }
+
+    #[test]
+    fn lv85_breakglass_ttl_and_v2_scorecard_preserve_backward_compat_and_bind_signature() {
+        let now = 1_800_000_000u64;
+        let sk = SigningKey::from_bytes(&[85u8; 32]);
+        let vk = sk.verifying_key();
+        let summary = sample_summary(now);
+
+        // 1. Legacy BreakGlassSummary without TTL fields omits both keys in JSON.
+        let legacy_snap = export_home_bridge_snapshot_v1_1(
+            &summary,
+            sample_opts(),
+            HomeBridgeTelemetryV1_1 {
+                breakglass: Some(BridgeBreakGlassSummary {
+                    active_count: 1,
+                    expired_count: 0,
+                    revoked_count: 0,
+                    chain_valid: true,
+                    min_remaining_ttl_secs: None,
+                    max_expires_at_unix: None,
+                }),
+                ..Default::default()
+            },
+            Some(&sk),
+        )
+        .unwrap();
+        let legacy_json = legacy_snap.to_json_value();
+        assert!(
+            legacy_json["breakglass"]
+                .get("min_remaining_ttl_secs")
+                .is_none()
+        );
+        assert!(
+            legacy_json["breakglass"]
+                .get("max_expires_at_unix")
+                .is_none()
+        );
+
+        // 2. Populated Break-Glass remaining TTL + v2 62-threat scorecard (61/62 = 98.39%).
+        let ttl_snap = export_home_bridge_snapshot_v1_1(
+            &summary,
+            sample_opts(),
+            HomeBridgeTelemetryV1_1 {
+                breakglass: Some(BridgeBreakGlassSummary {
+                    active_count: 2,
+                    expired_count: 0,
+                    revoked_count: 1,
+                    chain_valid: true,
+                    min_remaining_ttl_secs: Some(420),
+                    max_expires_at_unix: Some(now + 600),
+                }),
+                defense_scorecard: Some(BridgeDefenseScorecardSummary {
+                    coverage_pct_x100: 9839,
+                    covered_threats: 61,
+                    total_threats: 62,
+                    tier1_count: 21,
+                    tier2_count: 20,
+                    tier3_count: 20,
+                    out_of_scope_count: 1,
+                    recent_locks: 2,
+                    recent_unlocks: 0,
+                    scorecard_sha256: "d".repeat(64),
+                }),
+                ..Default::default()
+            },
+            Some(&sk),
+        )
+        .unwrap();
+        let ttl_json = ttl_snap.to_json_value();
+        assert_eq!(ttl_json["breakglass"]["min_remaining_ttl_secs"], 420);
+        assert_eq!(ttl_json["breakglass"]["max_expires_at_unix"], now + 600);
+        assert_eq!(ttl_json["defense_scorecard"]["total_threats"], 62);
+        assert_eq!(ttl_json["defense_scorecard"]["coverage_pct_x100"], 9839);
+
+        let parsed = HomeBridgeSnapshotV1::from_json_value(&ttl_json).unwrap();
+        assert_eq!(parsed, ttl_snap);
+        validate_home_bridge_snapshot(&parsed, Some(&vk), now + 10, Some(300)).unwrap();
+
+        // 3. Tampering min_remaining_ttl_secs breaks payload_sha256 & Ed25519 signature.
+        let mut tampered = parsed;
+        tampered.breakglass.as_mut().unwrap().min_remaining_ttl_secs = Some(900);
+        assert!(validate_home_bridge_snapshot(&tampered, Some(&vk), now + 10, Some(300)).is_err());
+
+        // 4. Forging min_remaining_ttl_secs when active_count == 0 fails closed.
+        let bad_bg = export_home_bridge_snapshot_v1_1(
+            &summary,
+            sample_opts(),
+            HomeBridgeTelemetryV1_1 {
+                breakglass: Some(BridgeBreakGlassSummary {
+                    active_count: 0,
+                    expired_count: 1,
+                    revoked_count: 0,
+                    chain_valid: true,
+                    min_remaining_ttl_secs: Some(60),
+                    max_expires_at_unix: Some(now + 60),
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(bad_bg.is_err());
+    }
+
+    #[test]
+    fn r1_16_breakglass_cross_field_ttl_invariants_enforced_fail_closed() {
+        let now = 1_800_000_000u64;
+        let summary = sample_summary(now);
+
+        let export_bg = |bg: BridgeBreakGlassSummary| {
+            export_home_bridge_snapshot_v1_1(
+                &summary,
+                sample_opts(),
+                HomeBridgeTelemetryV1_1 {
+                    breakglass: Some(bg),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+
+        // Valid boundary: ttl == 900, max_exp == now + 900, active_count == 1 -> Ok.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(MAX_BREAKGLASS_TTL_SECS),
+                max_expires_at_unix: Some(now + MAX_BREAKGLASS_TTL_SECS),
+            })
+            .is_ok()
+        );
+
+        // Violation 1: asymmetric presence (only one of min_remaining_ttl_secs / max_expires_at_unix).
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(60),
+                max_expires_at_unix: None,
+            })
+            .is_err()
+        );
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: None,
+                max_expires_at_unix: Some(now + 60),
+            })
+            .is_err()
+        );
+
+        // Violation 2: active_count == 0 with TTL/expiry set.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 0,
+                expired_count: 1,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(60),
+                max_expires_at_unix: Some(now + 60),
+            })
+            .is_err()
+        );
+
+        // Violation 3: min_remaining_ttl_secs > 900 (MAX_BREAKGLASS_TTL_SECS).
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(MAX_BREAKGLASS_TTL_SECS + 1),
+                max_expires_at_unix: Some(now + MAX_BREAKGLASS_TTL_SECS + 1),
+            })
+            .is_err()
+        );
+
+        // Violation 4: max_expires_at_unix <= generated_at_unix (already expired or zero).
+        for bad_exp in [0, now - 1, now] {
+            assert!(
+                export_bg(BridgeBreakGlassSummary {
+                    active_count: 1,
+                    expired_count: 0,
+                    revoked_count: 0,
+                    chain_valid: true,
+                    min_remaining_ttl_secs: Some(1),
+                    max_expires_at_unix: Some(bad_exp),
+                })
+                .is_err(),
+                "max_expires_at_unix={bad_exp} must fail closed"
+            );
+        }
+
+        // Violation 5: generated_at_unix + min_remaining_ttl_secs > max_expires_at_unix.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 2,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(600),
+                max_expires_at_unix: Some(now + 300),
+            })
+            .is_err()
+        );
+
+        // Violation 6 (R2A-10): min_remaining_ttl_secs == 0 must fail closed.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(0),
+                max_expires_at_unix: Some(now + 60),
+            })
+            .is_err()
+        );
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 2,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(0),
+                max_expires_at_unix: Some(now + 60),
+            })
+            .is_err()
+        );
+
+        // Violation 7 (R2A-10): max_expires_at_unix > generated_at_unix + MAX_BREAKGLASS_TTL_SECS (900s).
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 2,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(300),
+                max_expires_at_unix: Some(now + MAX_BREAKGLASS_TTL_SECS + 1),
+            })
+            .is_err()
+        );
+
+        // Violation 8 (R2A-10): active_count == 1 requires generated_at_unix + ttl == max_expires_at_unix.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 1,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(300),
+                max_expires_at_unix: Some(now + 600),
+            })
+            .is_err()
+        );
+
+        // Valid multi-grant boundary: active_count == 2 with ttl < (max_exp - now) <= 900 -> Ok.
+        assert!(
+            export_bg(BridgeBreakGlassSummary {
+                active_count: 2,
+                expired_count: 0,
+                revoked_count: 0,
+                chain_valid: true,
+                min_remaining_ttl_secs: Some(300),
+                max_expires_at_unix: Some(now + 600),
+            })
+            .is_ok()
+        );
     }
 }

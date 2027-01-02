@@ -35,6 +35,12 @@ pub const DEFENSE_SCORECARD_SCHEMA_V1: &str = "veil-defense-scorecard.v1";
 pub const DEFENSE_SCORECARD_DOMAIN_V1: &[u8] = b"VEIL_DEFENSE_SCORECARD_V1\0";
 pub const TOTAL_THREAT_CLASSES: usize = 55;
 pub const DEFENDABLE_THREAT_CLASSES: usize = 54;
+
+pub const DEFENSE_SCORECARD_SCHEMA_V2: &str = "veil-defense-scorecard.v2";
+pub const DEFENSE_SCORECARD_DOMAIN_V2: &[u8] = b"VEIL_DEFENSE_SCORECARD_V2\0";
+pub const TOTAL_THREAT_CLASSES_V2: usize = 62;
+pub const DEFENDABLE_THREAT_CLASSES_V2: usize = 61;
+
 const MAX_EVIDENCE_FILES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,6 +520,124 @@ pub const THREAT_CATALOG_V1: [ThreatCatalogEntry; TOTAL_THREAT_CLASSES] = [
     },
 ];
 
+/// Canonical 62-threat Home Defense Catalog v2 (L1:10, L2:7, L3:9, L4:10, L5:9, L6:9, L7:7, Residual:1).
+/// Contains all 54 defendable threats from v1 plus 7 operational resilience & supply-chain threats,
+/// with `RES-01` explicitly out-of-scope at the end (61/62 = 98.39%, residual 1.61%).
+pub const THREAT_CATALOG_V2: [ThreatCatalogEntry; TOTAL_THREAT_CLASSES_V2] = [
+    // L1 (10 threats)
+    THREAT_CATALOG_V1[0],
+    THREAT_CATALOG_V1[1],
+    THREAT_CATALOG_V1[2],
+    THREAT_CATALOG_V1[3],
+    THREAT_CATALOG_V1[4],
+    THREAT_CATALOG_V1[5],
+    THREAT_CATALOG_V1[6],
+    THREAT_CATALOG_V1[7],
+    ThreatCatalogEntry {
+        id: "L1-09",
+        layer: "L1",
+        slug: "tpm2_pcr_unexpected_drift",
+        title: "TPM2 PCR unexpected drift detection & unsigned update rejection",
+        is_out_of_scope_residual: false,
+    },
+    ThreatCatalogEntry {
+        id: "L1-10",
+        layer: "L1",
+        slug: "multinode_key_rotation_convergence",
+        title: "4-node key rotation / revocation convergence & offline stale key block",
+        is_out_of_scope_residual: false,
+    },
+    // L2 (7 threats)
+    THREAT_CATALOG_V1[8],
+    THREAT_CATALOG_V1[9],
+    THREAT_CATALOG_V1[10],
+    THREAT_CATALOG_V1[11],
+    THREAT_CATALOG_V1[12],
+    THREAT_CATALOG_V1[13],
+    THREAT_CATALOG_V1[14],
+    // L3 (9 threats)
+    THREAT_CATALOG_V1[15],
+    THREAT_CATALOG_V1[16],
+    THREAT_CATALOG_V1[17],
+    THREAT_CATALOG_V1[18],
+    THREAT_CATALOG_V1[19],
+    THREAT_CATALOG_V1[20],
+    THREAT_CATALOG_V1[21],
+    THREAT_CATALOG_V1[22],
+    ThreatCatalogEntry {
+        id: "L3-09",
+        layer: "L3",
+        slug: "dhcpv6_prefix_rekey_and_link_switch",
+        title: "DHCPv6-PD prefix renumbering, DHCP renewal & link switch resilience",
+        is_out_of_scope_residual: false,
+    },
+    // L4 (10 threats)
+    THREAT_CATALOG_V1[23],
+    THREAT_CATALOG_V1[24],
+    THREAT_CATALOG_V1[25],
+    THREAT_CATALOG_V1[26],
+    THREAT_CATALOG_V1[27],
+    THREAT_CATALOG_V1[28],
+    THREAT_CATALOG_V1[29],
+    THREAT_CATALOG_V1[30],
+    ThreatCatalogEntry {
+        id: "L4-09",
+        layer: "L4",
+        slug: "clock_rollback_and_sleep_wake_resilience",
+        title: "Wall-clock rollback replay/TTL block & legitimate sleep-wake 0% FP",
+        is_out_of_scope_residual: false,
+    },
+    ThreatCatalogEntry {
+        id: "L4-10",
+        layer: "L4",
+        slug: "upstream_transient_disconnect_and_wal_bound",
+        title: "Upstream transient disconnect recovery & byte-bounded WAL auto-compaction",
+        is_out_of_scope_residual: false,
+    },
+    // L5 (9 threats)
+    THREAT_CATALOG_V1[31],
+    THREAT_CATALOG_V1[32],
+    THREAT_CATALOG_V1[33],
+    THREAT_CATALOG_V1[34],
+    THREAT_CATALOG_V1[35],
+    THREAT_CATALOG_V1[36],
+    THREAT_CATALOG_V1[37],
+    THREAT_CATALOG_V1[38],
+    THREAT_CATALOG_V1[39],
+    // L6 (9 threats)
+    THREAT_CATALOG_V1[40],
+    THREAT_CATALOG_V1[41],
+    THREAT_CATALOG_V1[42],
+    THREAT_CATALOG_V1[43],
+    THREAT_CATALOG_V1[44],
+    THREAT_CATALOG_V1[45],
+    THREAT_CATALOG_V1[46],
+    ThreatCatalogEntry {
+        id: "L6-08",
+        layer: "L6",
+        slug: "installed_binary_slsa_sha256_drift",
+        title: "Installed binary SHA-256 / SLSA provenance 1-byte tamper drift detection",
+        is_out_of_scope_residual: false,
+    },
+    ThreatCatalogEntry {
+        id: "L6-09",
+        layer: "L6",
+        slug: "backup_recovery_manifest_tamper",
+        title: "Offline backup / recovery manifest tamper rejection",
+        is_out_of_scope_residual: false,
+    },
+    // L7 (7 threats)
+    THREAT_CATALOG_V1[47],
+    THREAT_CATALOG_V1[48],
+    THREAT_CATALOG_V1[49],
+    THREAT_CATALOG_V1[50],
+    THREAT_CATALOG_V1[51],
+    THREAT_CATALOG_V1[52],
+    THREAT_CATALOG_V1[53],
+    // Out-of-scope residual (1 threat class, explicitly excluded from covered)
+    THREAT_CATALOG_V1[54],
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreatCoverageEntry {
     pub id: String,
@@ -783,6 +907,44 @@ fn evaluate_primary_check_object(
     })
 }
 
+fn merge_supplemental_binding(
+    bindings: &mut BTreeMap<String, PrimaryEvidenceBinding>,
+    threat_id: &str,
+    candidate: PrimaryEvidenceBinding,
+) {
+    match bindings.get(threat_id) {
+        None => {
+            bindings.insert(threat_id.to_owned(), candidate);
+        }
+        Some(existing) => {
+            if candidate.status == ThreatStatus::Failed && existing.status != ThreatStatus::Failed {
+                let mut detail = format!(
+                    "supplemental_conflict_fail_closed: {} (overrode {}:{})",
+                    candidate.detail,
+                    existing.source_artifact,
+                    existing.status.as_str()
+                );
+                if detail.len() > 256 {
+                    let mut end = 256;
+                    while end > 0 && !detail.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    detail.truncate(end);
+                }
+                bindings.insert(
+                    threat_id.to_owned(),
+                    PrimaryEvidenceBinding {
+                        status: ThreatStatus::Failed,
+                        tier: candidate.tier,
+                        source_artifact: candidate.source_artifact,
+                        detail,
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn ingest_supplemental_artifact(
     filename: &str,
     val: &Value,
@@ -806,9 +968,10 @@ fn ingest_supplemental_artifact(
                 && obj.get("key_reconstruction_valid").and_then(Value::as_bool) == Some(true)
                 && obj.get("live_challenge_verified").and_then(Value::as_bool) == Some(true)
                 && obj.get("secret_leaked_bytes").and_then(Value::as_u64) == Some(0);
-            bindings
-                .entry("L1-08".to_owned())
-                .or_insert_with(|| PrimaryEvidenceBinding {
+            merge_supplemental_binding(
+                bindings,
+                "L1-08",
+                PrimaryEvidenceBinding {
                     status: if ok {
                         ThreatStatus::Covered
                     } else {
@@ -821,7 +984,8 @@ fn ingest_supplemental_artifact(
                     } else {
                         "offline_recovery_kit_verification_failed".to_owned()
                     },
-                });
+                },
+            );
         }
         "veil-lan-inspect.v1" => {
             let readonly_ok = obj.get("readonly_enforced").and_then(Value::as_bool) == Some(true)
@@ -831,9 +995,10 @@ fn ingest_supplemental_artifact(
                     .and_then(Value::as_bool)
                     == Some(false);
             let clean = obj.get("lockout_risk_detected").and_then(Value::as_bool) == Some(false);
-            bindings
-                .entry("L3-08".to_owned())
-                .or_insert_with(|| PrimaryEvidenceBinding {
+            merge_supplemental_binding(
+                bindings,
+                "L3-08",
+                PrimaryEvidenceBinding {
                     status: if readonly_ok && clean {
                         ThreatStatus::Covered
                     } else {
@@ -846,7 +1011,8 @@ fn ingest_supplemental_artifact(
                     } else {
                         "readonly_lan_self_lockout_risk_or_violation".to_owned()
                     },
-                });
+                },
+            );
         }
         "veil-dr-drill-report.v1" => {
             let zero_leak = obj.get("secret_leaked_bytes").and_then(Value::as_u64) == Some(0);
@@ -857,9 +1023,10 @@ fn ingest_supplemental_artifact(
             let chain_ok = obj.get("audit_chain_intact").and_then(Value::as_bool) == Some(true)
                 && obj.get("audit_entries_lost").and_then(Value::as_u64) == Some(0)
                 && zero_leak;
-            bindings
-                .entry("L6-06".to_owned())
-                .or_insert_with(|| PrimaryEvidenceBinding {
+            merge_supplemental_binding(
+                bindings,
+                "L6-06",
+                PrimaryEvidenceBinding {
                     status: if lost_rejected {
                         ThreatStatus::Covered
                     } else {
@@ -872,10 +1039,12 @@ fn ingest_supplemental_artifact(
                     } else {
                         "dr_drill_lost_key_rejection_failed".to_owned()
                     },
-                });
-            bindings
-                .entry("L6-07".to_owned())
-                .or_insert_with(|| PrimaryEvidenceBinding {
+                },
+            );
+            merge_supplemental_binding(
+                bindings,
+                "L6-07",
+                PrimaryEvidenceBinding {
                     status: if chain_ok {
                         ThreatStatus::Covered
                     } else {
@@ -888,7 +1057,8 @@ fn ingest_supplemental_artifact(
                     } else {
                         "dr_drill_audit_chain_integrity_failed".to_owned()
                     },
-                });
+                },
+            );
         }
         "veil-lan-boundary.v1" if obj.contains_key("total_cases") => {
             let mode = obj
@@ -902,9 +1072,10 @@ fn ingest_supplemental_artifact(
                 && obj.get("false_denies").and_then(Value::as_u64) == Some(0)
                 && obj.get("total_cases").and_then(Value::as_u64).unwrap_or(0) >= 28;
             for tid in ["L3-01", "L3-02", "L3-03", "L3-04"] {
-                bindings
-                    .entry(tid.to_owned())
-                    .or_insert_with(|| PrimaryEvidenceBinding {
+                merge_supplemental_binding(
+                    bindings,
+                    tid,
+                    PrimaryEvidenceBinding {
                         status: if ok {
                             ThreatStatus::Covered
                         } else {
@@ -917,19 +1088,81 @@ fn ingest_supplemental_artifact(
                         } else {
                             "lan_boundary_matrix_failed".to_owned()
                         },
-                    });
+                    },
+                );
             }
+        }
+        "veil-binary-drift-report.v1" => {
+            let ok = obj.get("passed").and_then(Value::as_bool) == Some(true)
+                && obj.get("drift_count").and_then(Value::as_u64) == Some(0)
+                && obj
+                    .get("checked_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    >= 1;
+            let sums_sig_verified = obj
+                .get("sums_signature_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let declared_tier = obj
+                .get("evidence_tier")
+                .and_then(Value::as_str)
+                .and_then(|s| EvidenceTier::parse_str(s).ok())
+                .filter(|&t| t != EvidenceTier::OutOfScopeResidual)
+                .unwrap_or(EvidenceTier::Tier3FormalUnit);
+            // Never inflate an unsigned binary-drift report to Tier 1 physical hardware evidence.
+            let tier = if declared_tier == EvidenceTier::Tier1PhysicalHardware && !sums_sig_verified
+            {
+                EvidenceTier::Tier3FormalUnit
+            } else {
+                declared_tier
+            };
+            merge_supplemental_binding(
+                bindings,
+                "L6-08",
+                PrimaryEvidenceBinding {
+                    status: if ok {
+                        ThreatStatus::Covered
+                    } else {
+                        ThreatStatus::Failed
+                    },
+                    tier,
+                    source_artifact: source,
+                    detail: if ok {
+                        "binary_slsa_sha256_drift_clean".to_owned()
+                    } else {
+                        "binary_slsa_sha256_drift_detected".to_owned()
+                    },
+                },
+            );
         }
         _ => {}
     }
     Ok(())
 }
 
-pub fn build_defense_scorecard(
+fn build_defense_scorecard_internal(
     evidence_dir: &Path,
     signing_key: Option<&SigningKey>,
     now_unix: u64,
+    schema_v2: bool,
 ) -> Result<HomeDefenseScorecardV1, String> {
+    let (schema_version, catalog, total_classes, defendable_classes) = if schema_v2 {
+        (
+            DEFENSE_SCORECARD_SCHEMA_V2,
+            &THREAT_CATALOG_V2[..],
+            TOTAL_THREAT_CLASSES_V2,
+            DEFENDABLE_THREAT_CLASSES_V2,
+        )
+    } else {
+        (
+            DEFENSE_SCORECARD_SCHEMA_V1,
+            &THREAT_CATALOG_V1[..],
+            TOTAL_THREAT_CLASSES,
+            DEFENDABLE_THREAT_CLASSES,
+        )
+    };
+
     if now_unix == 0 {
         return Err("now_unix must be > 0".to_owned());
     }
@@ -972,9 +1205,9 @@ pub fn build_defense_scorecard(
         .filter(|&ts| ts > 0)
         .unwrap_or(now_unix);
 
-    // Map both threat ID and canonical slug -> threat ID.
+    // Map both threat ID and canonical slug -> threat ID for the selected schema catalog.
     let mut id_lookup: BTreeMap<&str, &str> = BTreeMap::new();
-    for entry in &THREAT_CATALOG_V1 {
+    for entry in catalog {
         id_lookup.insert(entry.id, entry.id);
         id_lookup.insert(entry.slug, entry.id);
     }
@@ -1054,8 +1287,8 @@ pub fn build_defense_scorecard(
         ingest_supplemental_artifact(&fname, &val, &mut bindings)?;
     }
 
-    // Build all 55 entries strictly from catalog + primary evidence bindings.
-    let mut threats = Vec::with_capacity(TOTAL_THREAT_CLASSES);
+    // Build all entries strictly from catalog + primary evidence bindings.
+    let mut threats = Vec::with_capacity(total_classes);
     let mut covered_threats = 0u32;
     let mut unverified_threats = 0u32;
     let mut failed_threats = 0u32;
@@ -1080,7 +1313,7 @@ pub fn build_defense_scorecard(
         );
     }
 
-    for item in &THREAT_CATALOG_V1 {
+    for item in catalog {
         let entry = if item.is_out_of_scope_residual {
             out_of_scope_threats += 1;
             ThreatCoverageEntry {
@@ -1144,8 +1377,8 @@ pub fn build_defense_scorecard(
         threats.push(entry);
     }
 
-    let total_threats = TOTAL_THREAT_CLASSES as u32;
-    let defendable_threats = DEFENDABLE_THREAT_CLASSES as u32;
+    let total_threats = total_classes as u32;
+    let defendable_threats = defendable_classes as u32;
     let coverage_pct_x100 =
         ((covered_threats as f64 / total_threats as f64) * 10_000.0).round() as u64;
     let coverage_pct = (coverage_pct_x100 as f64) / 100.0;
@@ -1158,7 +1391,7 @@ pub fn build_defense_scorecard(
         .collect();
 
     let mut scorecard = HomeDefenseScorecardV1 {
-        schema_version: DEFENSE_SCORECARD_SCHEMA_V1.to_owned(),
+        schema_version: schema_version.to_owned(),
         generated_at_unix,
         release_version,
         total_threats,
@@ -1184,7 +1417,8 @@ pub fn build_defense_scorecard(
     let canon_body = canonical_scorecard_body_json(&scorecard);
     scorecard.content_sha256 = encode_hex_lower(&Sha256::digest(canon_body.as_bytes()));
     if let Some(sk) = signing_key {
-        let sign_bytes = scorecard_signing_bytes(&canon_body);
+        let sign_bytes =
+            scorecard_signing_bytes_for_schema(&scorecard.schema_version, &canon_body)?;
         let sig = sk.sign(&sign_bytes);
         scorecard.signature_hex = Some(encode_hex_lower(&sig.to_bytes()));
     }
@@ -1192,6 +1426,22 @@ pub fn build_defense_scorecard(
     let vk = signing_key.map(SigningKey::verifying_key);
     verify_defense_scorecard(&scorecard, vk.as_ref())?;
     Ok(scorecard)
+}
+
+pub fn build_defense_scorecard(
+    evidence_dir: &Path,
+    signing_key: Option<&SigningKey>,
+    now_unix: u64,
+) -> Result<HomeDefenseScorecardV1, String> {
+    build_defense_scorecard_internal(evidence_dir, signing_key, now_unix, false)
+}
+
+pub fn build_defense_scorecard_v2(
+    evidence_dir: &Path,
+    signing_key: Option<&SigningKey>,
+    now_unix: u64,
+) -> Result<HomeDefenseScorecardV1, String> {
+    build_defense_scorecard_internal(evidence_dir, signing_key, now_unix, true)
 }
 
 pub fn canonical_scorecard_body_json(sc: &HomeDefenseScorecardV1) -> String {
@@ -1256,26 +1506,56 @@ pub fn scorecard_signing_bytes(canonical_body: &str) -> Vec<u8> {
     out
 }
 
+pub fn scorecard_signing_bytes_for_schema(
+    schema_version: &str,
+    canonical_body: &str,
+) -> Result<Vec<u8>, String> {
+    let domain = match schema_version {
+        DEFENSE_SCORECARD_SCHEMA_V1 => DEFENSE_SCORECARD_DOMAIN_V1,
+        DEFENSE_SCORECARD_SCHEMA_V2 => DEFENSE_SCORECARD_DOMAIN_V2,
+        other => {
+            return Err(format!(
+                "unsupported defense scorecard schema_version `{other}`"
+            ));
+        }
+    };
+    let mut out = Vec::with_capacity(domain.len() + canonical_body.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(canonical_body.as_bytes());
+    Ok(out)
+}
+
 pub fn verify_defense_scorecard(
     sc: &HomeDefenseScorecardV1,
     verifying_key: Option<&VerifyingKey>,
 ) -> Result<(), String> {
-    if sc.schema_version != DEFENSE_SCORECARD_SCHEMA_V1 {
-        return Err(format!(
-            "unsupported defense scorecard schema_version `{}`",
-            sc.schema_version
-        ));
-    }
+    let (catalog, expected_total, expected_defendable) = match sc.schema_version.as_str() {
+        DEFENSE_SCORECARD_SCHEMA_V1 => (
+            &THREAT_CATALOG_V1[..],
+            TOTAL_THREAT_CLASSES,
+            DEFENDABLE_THREAT_CLASSES,
+        ),
+        DEFENSE_SCORECARD_SCHEMA_V2 => (
+            &THREAT_CATALOG_V2[..],
+            TOTAL_THREAT_CLASSES_V2,
+            DEFENDABLE_THREAT_CLASSES_V2,
+        ),
+        other => {
+            return Err(format!(
+                "unsupported defense scorecard schema_version `{other}`"
+            ));
+        }
+    };
     if sc.generated_at_unix == 0 {
         return Err("generated_at_unix must be > 0".to_owned());
     }
     validate_clean_field("release_version", &sc.release_version, 64)?;
-    if sc.total_threats as usize != TOTAL_THREAT_CLASSES
-        || sc.defendable_threats as usize != DEFENDABLE_THREAT_CLASSES
-        || sc.threats.len() != TOTAL_THREAT_CLASSES
+    if sc.total_threats as usize != expected_total
+        || sc.defendable_threats as usize != expected_defendable
+        || sc.threats.len() != expected_total
     {
         return Err(format!(
-            "defense scorecard must contain exactly {TOTAL_THREAT_CLASSES} threats ({DEFENDABLE_THREAT_CLASSES} defendable)"
+            "defense scorecard must contain exactly {expected_total} threats ({expected_defendable} defendable)"
         ));
     }
 
@@ -1304,7 +1584,7 @@ pub fn verify_defense_scorecard(
     }
 
     for (idx, t) in sc.threats.iter().enumerate() {
-        let expected = &THREAT_CATALOG_V1[idx];
+        let expected = &catalog[idx];
         if t.id != expected.id || t.layer != expected.layer || t.slug != expected.slug {
             return Err(format!(
                 "threat catalog mismatch at index {idx}: expected {}, got {}",
@@ -1393,14 +1673,14 @@ pub fn verify_defense_scorecard(
         ));
     }
     if !sc.coverage_pct.is_finite()
-        || (sc.coverage_pct - (sc.coverage_pct_x100 as f64) / 100.0).abs() > 1e-9
+        || sc.coverage_pct.to_bits() != ((sc.coverage_pct_x100 as f64) / 100.0).to_bits()
     {
         return Err("coverage_pct does not match coverage_pct_x100".to_owned());
     }
     let expected_res_x100 = 10_000u64.saturating_sub(expected_cov_x100);
     if sc.residual_pct_x100 != expected_res_x100
         || !sc.residual_pct.is_finite()
-        || (sc.residual_pct - (sc.residual_pct_x100 as f64) / 100.0).abs() > 1e-9
+        || sc.residual_pct.to_bits() != ((sc.residual_pct_x100 as f64) / 100.0).to_bits()
     {
         return Err("residual_pct does not match residual_pct_x100".to_owned());
     }
@@ -1427,7 +1707,7 @@ pub fn verify_defense_scorecard(
             }
             let sig_bytes = decode_hex_fixed::<64>(sig_hex)?;
             let sig = Signature::from_bytes(&sig_bytes);
-            let sign_bytes = scorecard_signing_bytes(&canon_body);
+            let sign_bytes = scorecard_signing_bytes_for_schema(&sc.schema_version, &canon_body)?;
             vk.verify_strict(&sign_bytes, &sig)
                 .map_err(|_| "defense scorecard Ed25519 signature invalid".to_owned())?;
         }
@@ -1679,7 +1959,14 @@ impl HomeDefenseScorecardV1 {
 
 pub fn render_defense_scorecard_markdown(sc: &HomeDefenseScorecardV1) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str("# Veil Home Defense Scorecard v1\n\n");
+    let version_label = if sc.schema_version == DEFENSE_SCORECARD_SCHEMA_V2 {
+        "v2"
+    } else {
+        "v1"
+    };
+    out.push_str(&format!(
+        "# Veil Home Defense Scorecard {version_label}\n\n"
+    ));
     out.push_str("## Summary\n\n");
     out.push_str("| Metric | Value |\n");
     out.push_str("| --- | --- |\n");
@@ -1743,7 +2030,10 @@ pub fn render_defense_scorecard_markdown(sc: &HomeDefenseScorecardV1) -> String 
     }
     out.push('\n');
 
-    out.push_str("## 55-Threat Primary Evidence Matrix\n\n");
+    out.push_str(&format!(
+        "## {}-Threat Primary Evidence Matrix\n\n",
+        sc.total_threats
+    ));
     out.push_str(
         "| ID | Layer | Threat Class | Status | Evidence Tier | Source Artifact | Detail |\n",
     );
@@ -1762,9 +2052,16 @@ pub fn render_defense_scorecard_markdown(sc: &HomeDefenseScorecardV1) -> String 
     }
     out.push('\n');
 
+    let max_cov_x100 =
+        ((sc.defendable_threats as f64 / sc.total_threats as f64) * 10_000.0).round() as u64;
+    let max_cov_pct = (max_cov_x100 as f64) / 100.0;
+    let min_res_pct = (10_000u64.saturating_sub(max_cov_x100) as f64) / 100.0;
     out.push_str("## Honest Out-of-Scope Residual Boundary\n\n");
     out.push_str("- **`RES-01`** (Host OS kernel 0-day / pre-existing root compromise / physical theft of unlocked hardware) is explicitly marked `out_of_scope_residual` and excluded from `covered_threats`.\n");
-    out.push_str("- Maximum honest coverage across all 55 modeled threat classes is therefore `54/55 = 98.18%`, with `1.82%` residual risk transparently reported rather than concealed.\n");
+    out.push_str(&format!(
+        "- Maximum honest coverage across all {} modeled threat classes is therefore `{}/{} = {:.2}%`, with `{:.2}%` residual risk transparently reported rather than concealed.\n",
+        sc.total_threats, sc.defendable_threats, sc.total_threats, max_cov_pct, min_res_pct
+    ));
     out
 }
 
@@ -2155,6 +2452,291 @@ mod tests {
             res_err.contains("residual_pct"),
             "unexpected residual_pct err: {res_err}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lv84_builds_verifies_62_threat_scorecard_v2_at_98_39_pct_with_binary_drift_and_tamper_checks()
+     {
+        let base =
+            std::env::temp_dir().join(format!("veil-defense-scorecard-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut threats_map = Map::new();
+        for (idx, item) in THREAT_CATALOG_V2.iter().enumerate() {
+            if item.is_out_of_scope_residual || item.id == "L6-08" {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            threats_map.insert(
+                item.id.to_owned(),
+                json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": format!("probe-{}.json", item.id.to_ascii_lowercase()),
+                    "false_allows": 0,
+                    "secret_leaked_bytes": 0,
+                    "detail": "verified_by_primary_run"
+                }),
+            );
+        }
+        // Attempt to override RES-01 in evidence.json -> must stay out_of_scope_residual!
+        threats_map.insert(
+            "RES-01".to_owned(),
+            json!({
+                "passed": true,
+                "evidence_tier": "tier1_physical_hardware",
+                "source_artifact": "forged.json"
+            }),
+        );
+        fs::write(
+            base.join("evidence.json"),
+            serde_json::to_string_pretty(&json!({
+                "generated_at_unix": 1_800_002_000u64,
+                "release_version": "0.26.0",
+                "threats": threats_map,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Bind L6-08 strictly via supplemental `veil-binary-drift-report.v1` artifact!
+        fs::write(
+            base.join("binary-drift-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "veil-binary-drift-report.v1",
+                "checked_at_unix": 1_800_002_000u64,
+                "host_os": "macos",
+                "host_arch": "aarch64",
+                "evidence_tier": "tier1_physical_hardware",
+                "sums_signature_verified": true,
+                "slsa_signatures_verified": false,
+                "passed": true,
+                "checked_count": 4,
+                "drift_count": 0,
+                "entries": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sk = SigningKey::from_bytes(&[84u8; 32]);
+        let vk = sk.verifying_key();
+        let sc = build_defense_scorecard_v2(&base, Some(&sk), 1_800_002_000).unwrap();
+
+        assert_eq!(sc.schema_version, DEFENSE_SCORECARD_SCHEMA_V2);
+        assert_eq!(sc.total_threats, 62);
+        assert_eq!(sc.defendable_threats, 61);
+        assert_eq!(sc.covered_threats, 61);
+        assert_eq!(sc.unverified_threats, 0);
+        assert_eq!(sc.failed_threats, 0);
+        assert_eq!(sc.out_of_scope_threats, 1);
+        assert_eq!(sc.coverage_pct_x100, 9839);
+        assert!((sc.coverage_pct - 98.39).abs() < 1e-9);
+        assert!(sc.coverage_pct >= 98.3);
+        assert_eq!(sc.residual_pct_x100, 161);
+        assert!((sc.residual_pct - 1.61).abs() < 1e-9);
+        assert_eq!(sc.tier1_count + sc.tier2_count + sc.tier3_count, 61);
+
+        let l6_08 = sc.threats.iter().find(|t| t.id == "L6-08").unwrap();
+        assert_eq!(l6_08.status, ThreatStatus::Covered);
+        assert_eq!(l6_08.source_artifact, "binary-drift-report.json");
+        let res01 = sc.threats.iter().find(|t| t.id == "RES-01").unwrap();
+        assert_eq!(res01.status, ThreatStatus::OutOfScopeResidual);
+
+        // Roundtrip JSON + Ed25519 signature verification (domain-separated v2!).
+        let val = sc.to_json_value();
+        let parsed = HomeDefenseScorecardV1::from_json_value(&val).unwrap();
+        verify_defense_scorecard(&parsed, Some(&vk)).unwrap();
+
+        // Cross-version domain separation check: signing v2 body with v1 domain MUST fail verification.
+        let mut wrong_domain = parsed.clone();
+        let canon = canonical_scorecard_body_json(&wrong_domain);
+        wrong_domain.signature_hex = Some(encode_hex_lower(
+            &sk.sign(&scorecard_signing_bytes(&canon)).to_bytes(),
+        ));
+        assert!(verify_defense_scorecard(&wrong_domain, Some(&vk)).is_err());
+
+        // 1-byte tamper and float malleability must fail closed on v2.
+        let mut float_tamper_json = val.clone();
+        float_tamper_json["coverage_pct"] = json!(98.394);
+        let float_tamper = HomeDefenseScorecardV1::from_json_value(&float_tamper_json).unwrap();
+        assert!(verify_defense_scorecard(&float_tamper, Some(&vk)).is_err());
+
+        let mut detail_tamper = parsed;
+        detail_tamper.threats[0].detail.push('x');
+        assert!(verify_defense_scorecard(&detail_tamper, Some(&vk)).is_err());
+
+        // Markdown v2 check
+        let md = render_defense_scorecard_markdown(&sc);
+        assert!(md.contains("# Veil Home Defense Scorecard v2"));
+        assert!(md.contains("61/62 (98.39%)"));
+        assert!(md.contains("61/62 = 98.39%"));
+        assert!(md.contains("1.61%"));
+        assert!(!contains_secret_like_token(&md));
+        assert!(!contains_local_path_leak(&md));
+
+        // Failed binary drift report marks L6-08 as Failed!
+        fs::write(
+            base.join("binary-drift-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "veil-binary-drift-report.v1",
+                "passed": false,
+                "checked_count": 4,
+                "drift_count": 1,
+                "evidence_tier": "tier1_physical_hardware",
+                "entries": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let drifted = build_defense_scorecard_v2(&base, None, 1_800_002_001).unwrap();
+        assert_eq!(drifted.covered_threats, 60);
+        assert_eq!(drifted.failed_threats, 1);
+        assert_eq!(
+            drifted
+                .threats
+                .iter()
+                .find(|t| t.id == "L6-08")
+                .unwrap()
+                .status,
+            ThreatStatus::Failed
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_11_r1_14_exact_float_bits_unsigned_drift_tier_cap_and_supplemental_conflict_fail_closed()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "veil-defense-scorecard-r1-14-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut threats_map = Map::new();
+        for item in THREAT_CATALOG_V2.iter() {
+            if item.is_out_of_scope_residual || item.id == "L6-08" {
+                continue;
+            }
+            threats_map.insert(
+                item.id.to_owned(),
+                json!({
+                    "passed": true,
+                    "evidence_tier": "tier1_physical_hardware",
+                    "source_artifact": "primary.json",
+                    "secret_leaked_bytes": 0
+                }),
+            );
+        }
+        fs::write(
+            base.join("evidence.json"),
+            serde_json::to_string_pretty(&json!({
+                "generated_at_unix": 1_800_003_000u64,
+                "release_version": "0.26.0",
+                "threats": threats_map,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Unsigned binary-drift report MUST NOT inflate to Tier1PhysicalHardware even if it claims tier1.
+        fs::write(
+            base.join("binary-drift-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "veil-binary-drift-report.v1",
+                "evidence_tier": "tier1_physical_hardware",
+                "sums_signature_verified": false,
+                "passed": true,
+                "checked_count": 2,
+                "drift_count": 0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sk = SigningKey::from_bytes(&[94u8; 32]);
+        let vk = sk.verifying_key();
+        let sc = build_defense_scorecard_v2(&base, Some(&sk), 1_800_003_000).unwrap();
+        let l6_08 = sc.threats.iter().find(|t| t.id == "L6-08").unwrap();
+        assert_eq!(l6_08.status, ThreatStatus::Covered);
+        assert_eq!(l6_08.evidence_tier, EvidenceTier::Tier3FormalUnit);
+
+        // 2. Exact IEEE-754 bit equality rejects ±1e-10 float malleability on both coverage_pct and residual_pct!
+        for delta in [1e-10_f64, -1e-10_f64] {
+            let mut cov_mut = sc.clone();
+            cov_mut.coverage_pct = ((sc.coverage_pct_x100 as f64) / 100.0) + delta;
+            let err = verify_defense_scorecard(&cov_mut, Some(&vk)).unwrap_err();
+            assert!(
+                err.contains("coverage_pct"),
+                "expected coverage_pct bit mismatch for delta={delta}, got: {err}"
+            );
+
+            let mut res_mut = sc.clone();
+            res_mut.residual_pct = ((sc.residual_pct_x100 as f64) / 100.0) + delta;
+            let err = verify_defense_scorecard(&res_mut, Some(&vk)).unwrap_err();
+            assert!(
+                err.contains("residual_pct"),
+                "expected residual_pct bit mismatch for delta={delta}, got: {err}"
+            );
+        }
+
+        // 3. Supplemental Failed artifact MUST override evidence.json Covered fail-closed!
+        threats_map.insert(
+            "L6-08".to_owned(),
+            json!({
+                "passed": true,
+                "evidence_tier": "tier1_physical_hardware",
+                "source_artifact": "claimed-covered.json",
+                "secret_leaked_bytes": 0
+            }),
+        );
+        fs::write(
+            base.join("evidence.json"),
+            serde_json::to_string_pretty(&json!({
+                "generated_at_unix": 1_800_003_001u64,
+                "release_version": "0.26.0",
+                "threats": threats_map,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            base.join("binary-drift-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "veil-binary-drift-report.v1",
+                "evidence_tier": "tier3_formal_unit",
+                "sums_signature_verified": false,
+                "passed": false,
+                "checked_count": 2,
+                "drift_count": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conflict_sc = build_defense_scorecard_v2(&base, None, 1_800_003_001).unwrap();
+        let l6_08_conflict = conflict_sc
+            .threats
+            .iter()
+            .find(|t| t.id == "L6-08")
+            .unwrap();
+        assert_eq!(l6_08_conflict.status, ThreatStatus::Failed);
+        assert!(
+            l6_08_conflict
+                .detail
+                .contains("supplemental_conflict_fail_closed"),
+            "unexpected detail: {}",
+            l6_08_conflict.detail
+        );
+        assert_eq!(conflict_sc.failed_threats, 1);
+        assert_eq!(conflict_sc.covered_threats, 60);
 
         let _ = fs::remove_dir_all(&base);
     }

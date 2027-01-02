@@ -2,6 +2,8 @@
 pub mod ab_deploy_ops;
 pub mod audit_pack;
 #[allow(dead_code)]
+pub mod binary_drift;
+#[allow(dead_code)]
 pub mod breakglass_ops;
 pub mod crypto;
 #[allow(dead_code)]

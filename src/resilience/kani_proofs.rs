@@ -1,4 +1,5 @@
-//! Lv 61 — Production-direct Kani formal verification harnesses for `lan_boundary` and `deadman_ops`.
+//! Lv 61 / Lv 81 — Production-direct Kani formal verification harnesses for `lan_boundary`,
+//! `deadman_ops`, and `systemd_ops`.
 //!
 //! Kani 0.69.0 fast-convergence discipline:
 //! - Calls production helper functions directly (zero shadow models).
@@ -14,6 +15,11 @@ use super::lan_boundary::{
     TransportProto, decide_deadman_rollback_action, forward_chain_schedule, input_chain_schedule,
     policy_allows_flow, validate_ifname_bytes, verify_forward_phase_order,
     verify_input_phase_order,
+};
+use super::systemd_ops::{
+    MAX_MEMORY_MAX_MIB, MAX_TASKS_MAX, MAX_WATCHDOG_SECS, MIN_MEMORY_MAX_MIB, MIN_TASKS_MAX,
+    MIN_WATCHDOG_SECS, validate_dynamic_user_state_dir_consistency,
+    validate_systemd_resource_bounds,
 };
 
 fn any_security_zone() -> SecurityZone {
@@ -400,4 +406,209 @@ fn kani_deadman_flap_capacity_bounds() {
     if max_queue_len >= 1 && max_queue_len <= MAX_FLAP_QUEUE_HARD_CAP {
         assert!(q_next_len <= max_queue_len);
     }
+}
+
+#[kani::proof]
+#[kani::unwind(38)]
+fn kani_systemd_dynamic_user_state_dir_no_symlink_conflict() {
+    let dynamic_user: bool = kani::any();
+    let state_dir_raw: [u8; 36] = kani::any();
+    let state_dir_len: usize = kani::any();
+    kani::assume(state_dir_len <= 36);
+
+    let sd_name_raw: [u8; 16] = kani::any();
+    let sd_name_len: usize = kani::any();
+    kani::assume(sd_name_len <= 16);
+
+    let svc_raw: [u8; 16] = kani::any();
+    let svc_len: usize = kani::any();
+    kani::assume(svc_len <= 16);
+
+    let state_dir = &state_dir_raw[..state_dir_len];
+    let sd_name = &sd_name_raw[..sd_name_len];
+    let svc = &svc_raw[..svc_len];
+
+    let res = validate_dynamic_user_state_dir_consistency(dynamic_user, state_dir, sd_name, svc);
+
+    // 1. Any non-empty StateDirectory containing `/` or `..` MUST be rejected regardless of dynamic_user.
+    let mut sd_has_slash_or_dotdot = false;
+    let mut i = 0;
+    while i < sd_name_len {
+        if sd_name_raw[i] == b'/'
+            || (sd_name_raw[i] == b'.' && i + 1 < sd_name_len && sd_name_raw[i + 1] == b'.')
+        {
+            sd_has_slash_or_dotdot = true;
+        }
+        i += 1;
+    }
+    if sd_has_slash_or_dotdot {
+        assert!(res.is_err());
+    }
+
+    // 2. Under DynamicUser=true, `/var/lib/<...>` outside `/var/lib/private/<service>` MUST be rejected.
+    let is_var_lib_prefix = state_dir_len >= 9
+        && state_dir_raw[0] == b'/'
+        && state_dir_raw[1] == b'v'
+        && state_dir_raw[2] == b'a'
+        && state_dir_raw[3] == b'r'
+        && state_dir_raw[4] == b'/'
+        && state_dir_raw[5] == b'l'
+        && state_dir_raw[6] == b'i'
+        && state_dir_raw[7] == b'b'
+        && state_dir_raw[8] == b'/';
+    let is_var_lib_private_prefix = is_var_lib_prefix
+        && state_dir_len >= 17
+        && state_dir_raw[9] == b'p'
+        && state_dir_raw[10] == b'r'
+        && state_dir_raw[11] == b'i'
+        && state_dir_raw[12] == b'v'
+        && state_dir_raw[13] == b'a'
+        && state_dir_raw[14] == b't'
+        && state_dir_raw[15] == b'e'
+        && state_dir_raw[16] == b'/';
+
+    if dynamic_user && is_var_lib_prefix && !is_var_lib_private_prefix {
+        assert!(res.is_err());
+    }
+
+    // 3. Under DynamicUser=true with `/var/lib/private/...`, Ok implies StateDirectory is non-empty
+    //    and matches the exact service slug.
+    if dynamic_user && is_var_lib_private_prefix && res.is_ok() {
+        assert!(sd_name_len >= 1);
+        assert!(sd_name_len == svc_len);
+        assert!(state_dir_len == 17 + svc_len);
+        let mut k = 0;
+        while k < svc_len {
+            assert!(sd_name_raw[k] == svc_raw[k]);
+            assert!(state_dir_raw[17 + k] == svc_raw[k]);
+            k += 1;
+        }
+    }
+
+    // 4. Whenever StateDirectory is non-empty and validation succeeds (under BOTH DynamicUser=true
+    //    and DynamicUser=false, regardless of state_dir), StateDirectory MUST equal service name.
+    if res.is_ok() && sd_name_len > 0 {
+        assert!(sd_name_len == svc_len);
+        let mut m = 0;
+        while m < svc_len {
+            assert!(sd_name_raw[m] == svc_raw[m]);
+            m += 1;
+        }
+    }
+
+    // Concrete boundary checks.
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/var/lib/veil-proxy",
+            b"veil-proxy",
+            b"veil-proxy"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/var/lib/private/veil-proxy",
+            b"veil-proxy",
+            b"veil-proxy"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/var/lib/private/veil-proxy",
+            b"",
+            b"veil-proxy"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(true, b"/run/veil-proxy", b"", b"veil-proxy")
+            .is_ok()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/run/veil-proxy",
+            b"veil-warden",
+            b"veil-proxy"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            false,
+            b"/var/lib/veil-proxy",
+            b"veil-warden",
+            b"veil-proxy"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            false,
+            b"/var/lib/veil-proxy",
+            b"apt",
+            b"veil-proxy"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            false,
+            b"/var/lib/veil-proxy",
+            b"veil-proxy",
+            b"veil-proxy"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(false, b"/var/lib/veil-proxy", b"", b"")
+            .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/var/lib/private/veil-blackhole",
+            b"veil-blackhole",
+            b"veil-blackhole"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            b"/var/lib/veil-blackhole",
+            b"veil-blackhole",
+            b"veil-blackhole"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_dynamic_user_state_dir_consistency(
+            false,
+            b"/var/lib/veil-proxy",
+            b"",
+            b"veil-proxy"
+        )
+        .is_ok()
+    );
+}
+
+#[kani::proof]
+fn kani_systemd_resource_bounds_fail_closed() {
+    let memory_max_mib: u32 = kani::any();
+    let tasks_max: u32 = kani::any();
+    let watchdog_secs: u64 = kani::any();
+
+    let res = validate_systemd_resource_bounds(memory_max_mib, tasks_max, watchdog_secs);
+    let expected = memory_max_mib >= MIN_MEMORY_MAX_MIB
+        && memory_max_mib <= MAX_MEMORY_MAX_MIB
+        && tasks_max >= MIN_TASKS_MAX
+        && tasks_max <= MAX_TASKS_MAX
+        && watchdog_secs >= MIN_WATCHDOG_SECS
+        && watchdog_secs <= MAX_WATCHDOG_SECS;
+    assert!(res.is_ok() == expected);
 }
