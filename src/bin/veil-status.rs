@@ -3,6 +3,9 @@
 #[allow(dead_code)]
 #[path = "../resilience/ab_deploy_ops.rs"]
 mod ab_deploy_ops;
+#[allow(dead_code)]
+#[path = "../resilience/binary_drift.rs"]
+mod binary_drift;
 #[path = "../resilience/breakglass_ops.rs"]
 mod breakglass_ops;
 #[path = "../resilience/deadman_ops.rs"]
@@ -15,10 +18,17 @@ mod defense_scorecard;
 mod dr_ops;
 #[path = "../resilience/home_bridge.rs"]
 mod home_bridge;
+#[allow(dead_code)]
+#[path = "../resilience/provenance.rs"]
+mod provenance;
 #[path = "../resilience/status_ops.rs"]
 mod status_ops;
 
 use ab_deploy_ops::AbDeployStateV1;
+use binary_drift::{
+    BinaryDriftCheckRequest, check_binary_drift, reject_symlink_ancestors_and_parent_traversal,
+    sign_sums_manifest_file, write_binary_drift_report_file,
+};
 use breakglass_ops::{
     BREAKGLASS_AUDIT_SCHEMA_V1, BREAKGLASS_STATUS_SCHEMA_V1, BreakGlassGrantV1,
     BreakGlassOpenRequest, BreakGlassRevokeRequest, evaluate_breakglass_state_with_pin,
@@ -54,10 +64,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 
 const MAX_KEY_FILE_BYTES: u64 = 1024;
 const MAX_GRANT_FILE_BYTES: u64 = 64 * 1024;
@@ -80,10 +92,15 @@ Usage:
                         [--max-age-secs SECS] [--now-unix TS] [--json]
   veil-status home-check --node PATH [--node PATH ...] (--public-hex-file PATH | --allow-unsigned)
                         [--max-age-secs SECS] [--now-unix TS] [--json]
-  veil-status notify --input PATH (--public-hex-file PATH | --allow-unsigned)
+  veil-status notify (--input PATH | --node PATH [--node PATH ...]) (--public-hex-file PATH | --allow-unsigned)
                         --channel loopback-webhook|macos-dry-run|macos-live
+                        [--state-file PATH] [--cooldown-secs SECS]
                         [--webhook-addr 127.0.0.1:PORT] [--webhook-path PATH]
                         [--alert-secret-hex-file PATH] [--max-age-secs SECS] [--now-unix TS] [--json]
+  veil-status binary-drift [check] --bin-dir DIR [--sums-file PATH]...
+                        [--sums-sig-file PATH --sums-public-hex-file PATH]
+                        [--slsa-bundle PATH]... [--binary NAME]... [--out PATH] [--now-unix TS] [--json]
+  veil-status binary-drift sign-sums --sums-file PATH --secret-hex-file PATH --out PATH [--json]
   veil-status deadman beat --subject ID --host-id ID --pid PID --seq N --max-interval-secs SECS
                         --state-sha256 HEX64 --secret-hex-file PATH --out PATH [--now-unix TS]
   veil-status deadman check --subject ID --heartbeat PATH (--public-hex-file PATH | --allow-unsigned)
@@ -125,6 +142,7 @@ fn read_regular_bytes_strict(
     max_bytes: u64,
     require_mode_0600: bool,
 ) -> Result<Vec<u8>, String> {
+    reject_symlink_ancestors_and_parent_traversal(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
@@ -193,6 +211,7 @@ fn load_secret_signing_key(path: &Path) -> Result<SigningKey, String> {
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_ancestors_and_parent_traversal(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -545,12 +564,26 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                         breakglass_expected_tip.as_deref(),
                                     )
                                 }) {
-                                    Ok(st) => Some(BridgeBreakGlassSummary {
-                                        active_count: st.active_count,
-                                        expired_count: st.expired_count,
-                                        revoked_count: st.revoked_count,
-                                        chain_valid: true,
-                                    }),
+                                    Ok(st) => {
+                                        let min_remaining_ttl_secs = st
+                                            .active_grants
+                                            .iter()
+                                            .map(|g| g.remaining_ttl_secs)
+                                            .min();
+                                        let max_expires_at_unix = st
+                                            .active_grants
+                                            .iter()
+                                            .map(|g| g.expires_at_unix)
+                                            .max();
+                                        Some(BridgeBreakGlassSummary {
+                                            active_count: st.active_count,
+                                            expired_count: st.expired_count,
+                                            revoked_count: st.revoked_count,
+                                            chain_valid: true,
+                                            min_remaining_ttl_secs,
+                                            max_expires_at_unix,
+                                        })
+                                    }
                                     Err(e)
                                         if breakglass_min_seq.is_some()
                                             || breakglass_expected_tip.is_some() =>
@@ -564,6 +597,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                                         expired_count: 0,
                                         revoked_count: 0,
                                         chain_valid: false,
+                                        min_remaining_ttl_secs: None,
+                                        max_expires_at_unix: None,
                                     }),
                                 }
                             }
@@ -1652,13 +1687,16 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
         "home-check" => run_home_check(&args[1..]),
         "notify" => run_notify(&args[1..]),
+        "binary-drift" => run_binary_drift(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`. Run --help.")),
     }
 }
 
 const MAX_COCKPIT_NODES: usize = 64;
+const MAX_NOTIFY_COOLDOWN_SECS: u64 = 86_400;
 const HOME_COCKPIT_SCHEMA_V1: &str = "veil-home-cockpit.v1";
 const HOME_NOTIFICATION_SCHEMA_V1: &str = "veil-home-notification.v1";
+const HOME_NOTIFY_STATE_SCHEMA_V1: &str = "veil-home-notify-state.v1";
 const HOME_NOTIFICATION_DOMAIN_V1: &[u8] = b"VEIL_HOME_NOTIFICATION_V1\0";
 
 fn contains_pii_pattern(text: &str) -> bool {
@@ -1865,6 +1903,7 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
     let mut degraded_nodes = 0usize;
     let mut missing_nodes = 0usize;
     let mut breakglass_active_total = 0usize;
+    let mut breakglass_min_remaining_ttl_secs: Option<u64> = None;
     let mut any_invalid_breakglass_chain = false;
 
     let mut sc_nodes_reporting = 0usize;
@@ -1888,17 +1927,28 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
             LayerHealth::Degraded => degraded_nodes += 1,
             LayerHealth::Missing => missing_nodes += 1,
         }
-        let bg_active = snap
+        let (bg_active, bg_node_min_ttl) = snap
             .breakglass
             .as_ref()
             .map(|b| {
                 if !b.chain_valid {
                     any_invalid_breakglass_chain = true;
                 }
-                b.active_count
+                let node_min = if b.active_count > 0 {
+                    b.min_remaining_ttl_secs
+                } else {
+                    None
+                };
+                (b.active_count, node_min)
             })
-            .unwrap_or(0);
+            .unwrap_or((0, None));
         breakglass_active_total = breakglass_active_total.saturating_add(bg_active);
+        if let Some(ttl) = bg_node_min_ttl {
+            breakglass_min_remaining_ttl_secs = Some(match breakglass_min_remaining_ttl_secs {
+                Some(prev) => prev.min(ttl),
+                None => ttl,
+            });
+        }
 
         if let Some(sc) = &snap.defense_scorecard {
             sc_nodes_reporting += 1;
@@ -1939,6 +1989,7 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
             "layers": layers_map,
             "l2_recent_alerts": snap.l2_recent_alerts,
             "breakglass_active": bg_active,
+            "breakglass_min_remaining_ttl_secs": bg_node_min_ttl,
             "defense_scorecard": snap.defense_scorecard.as_ref().map(BridgeDefenseScorecardSummary::to_json_value),
         }));
     }
@@ -1985,6 +2036,7 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
         "degraded_nodes": degraded_nodes,
         "missing_nodes": missing_nodes,
         "breakglass_active_total": breakglass_active_total,
+        "breakglass_min_remaining_ttl_secs": breakglass_min_remaining_ttl_secs,
         "defense_scorecard": scorecard_summary,
         "nodes": nodes_json,
         "recovery_actions": recovery_actions,
@@ -1997,8 +2049,12 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
     if json_out {
         println!("{serialized}");
     } else {
+        let ttl_suffix = match breakglass_min_remaining_ttl_secs {
+            Some(secs) => format!(" breakglass_min_ttl_secs={secs}"),
+            None => String::new(),
+        };
         println!(
-            "VEIL_HOME_COCKPIT nodes={} overall={} healthy={} warn={} degraded={} missing={} breakglass_active={} actions={}",
+            "VEIL_HOME_COCKPIT nodes={} overall={} healthy={} warn={} degraded={} missing={} breakglass_active={}{} actions={}",
             snapshots.len(),
             overall_health.as_str(),
             healthy_nodes,
@@ -2006,6 +2062,7 @@ fn run_home_check(args: &[String]) -> Result<i32, String> {
             degraded_nodes,
             missing_nodes,
             breakglass_active_total,
+            ttl_suffix,
             recovery_actions.len()
         );
     }
@@ -2109,8 +2166,505 @@ fn post_home_notification_loopback(
     Ok(code)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FleetNodeNotifyStatus {
+    overall_health: LayerHealth,
+    unhealthy_layers: usize,
+    breakglass_active: usize,
+    breakglass_chain_invalid: bool,
+    ab_boot_loop_unhealthy: bool,
+    dr_failed: bool,
+}
+
+impl FleetNodeNotifyStatus {
+    fn has_telemetry_critical(&self) -> bool {
+        self.breakglass_chain_invalid || self.ab_boot_loop_unhealthy || self.dr_failed
+    }
+
+    fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "overall_health": self.overall_health.as_str(),
+            "unhealthy_layers": self.unhealthy_layers,
+            "breakglass_active": self.breakglass_active,
+            "breakglass_chain_invalid": self.breakglass_chain_invalid,
+            "ab_boot_loop_unhealthy": self.ab_boot_loop_unhealthy,
+            "dr_failed": self.dr_failed,
+        })
+    }
+
+    fn from_json_value(v: &serde_json::Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "notify state node entry must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "overall_health"
+                    | "unhealthy_layers"
+                    | "breakglass_active"
+                    | "breakglass_chain_invalid"
+                    | "ab_boot_loop_unhealthy"
+                    | "dr_failed"
+            ) {
+                return Err(format!("unexpected notify state node field `{k}`"));
+            }
+        }
+        let health_str = obj
+            .get("overall_health")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "missing notify state overall_health".to_owned())?;
+        let unhealthy_layers = usize::try_from(
+            obj.get("unhealthy_layers")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "missing notify state unhealthy_layers".to_owned())?,
+        )
+        .map_err(|_| "unhealthy_layers overflow".to_owned())?;
+        let breakglass_active = usize::try_from(
+            obj.get("breakglass_active")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "missing notify state breakglass_active".to_owned())?,
+        )
+        .map_err(|_| "breakglass_active overflow".to_owned())?;
+        let get_opt_bool = |k: &str| -> Result<bool, String> {
+            match obj.get(k) {
+                None => Ok(false),
+                Some(val) => val
+                    .as_bool()
+                    .ok_or_else(|| format!("notify state {k} must be bool")),
+            }
+        };
+        Ok(Self {
+            overall_health: LayerHealth::parse_str(health_str)?,
+            unhealthy_layers,
+            breakglass_active,
+            breakglass_chain_invalid: get_opt_bool("breakglass_chain_invalid")?,
+            ab_boot_loop_unhealthy: get_opt_bool("ab_boot_loop_unhealthy")?,
+            dr_failed: get_opt_bool("dr_failed")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FleetNotifyStateV1 {
+    schema_version: String,
+    updated_at_unix: u64,
+    last_notified_unix: Option<u64>,
+    overall_health: LayerHealth,
+    nodes: BTreeMap<String, FleetNodeNotifyStatus>,
+}
+
+impl FleetNotifyStateV1 {
+    fn to_json_value(&self) -> serde_json::Value {
+        let mut nodes_obj = serde_json::Map::new();
+        for (host, st) in &self.nodes {
+            nodes_obj.insert(host.clone(), st.to_json_value());
+        }
+        serde_json::json!({
+            "schema_version": self.schema_version,
+            "updated_at_unix": self.updated_at_unix,
+            "last_notified_unix": self.last_notified_unix,
+            "overall_health": self.overall_health.as_str(),
+            "nodes": nodes_obj,
+        })
+    }
+
+    fn from_json_value(v: &serde_json::Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "notify state file must be a JSON object".to_owned())?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "schema_version"
+                    | "updated_at_unix"
+                    | "last_notified_unix"
+                    | "overall_health"
+                    | "nodes"
+            ) {
+                return Err(format!("unexpected notify state field `{k}`"));
+            }
+        }
+        let schema_version = obj
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "missing notify state schema_version".to_owned())?
+            .to_owned();
+        if schema_version != HOME_NOTIFY_STATE_SCHEMA_V1 {
+            return Err(format!(
+                "unsupported notify state schema_version `{schema_version}`"
+            ));
+        }
+        let updated_at_unix = obj
+            .get("updated_at_unix")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "missing notify state updated_at_unix".to_owned())?;
+        let last_notified_unix =
+            match obj.get("last_notified_unix") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(val) => Some(val.as_u64().ok_or_else(|| {
+                    "notify state last_notified_unix must be u64 or null".to_owned()
+                })?),
+            };
+        let overall_health = LayerHealth::parse_str(
+            obj.get("overall_health")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "missing notify state overall_health".to_owned())?,
+        )?;
+        let nodes_obj = obj
+            .get("nodes")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| "missing notify state nodes object".to_owned())?;
+        if nodes_obj.len() > MAX_COCKPIT_NODES {
+            return Err("notify state exceeds max cockpit nodes".to_owned());
+        }
+        let mut nodes = BTreeMap::new();
+        for (host, val) in nodes_obj {
+            nodes.insert(host.clone(), FleetNodeNotifyStatus::from_json_value(val)?);
+        }
+        Ok(Self {
+            schema_version,
+            updated_at_unix,
+            last_notified_unix,
+            overall_health,
+            nodes,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FleetNotifyDiffDecision {
+    state_changed: bool,
+    should_dispatch: bool,
+    suppressed_reason: Option<&'static str>,
+    tamper_warning: Option<&'static str>,
+    changes: Vec<String>,
+}
+
+fn evaluate_fleet_notify_diff(
+    prev: Option<&FleetNotifyStateV1>,
+    current_nodes: &BTreeMap<String, FleetNodeNotifyStatus>,
+    overall_health: LayerHealth,
+    breakglass_active_total: usize,
+    now_unix: u64,
+    cooldown_secs: u64,
+) -> FleetNotifyDiffDecision {
+    let mut changes: Vec<String> = Vec::new();
+    let tamper_warning = prev.and_then(|p| {
+        if p.updated_at_unix > now_unix || p.last_notified_unix.is_some_and(|t| t > now_unix) {
+            Some("notify_state_clock_rollback_or_future_timestamp_tamper_detected")
+        } else {
+            None
+        }
+    });
+    if tamper_warning.is_some() {
+        changes.push("state_file:clock_rollback_or_tamper_detected".to_owned());
+    }
+    for (host, cur) in current_nodes {
+        match prev {
+            Some(p) => match p.nodes.get(host) {
+                None => {
+                    if cur.has_telemetry_critical() {
+                        let mut flags = Vec::new();
+                        if cur.breakglass_chain_invalid {
+                            flags.push("breakglass_chain_invalid");
+                        }
+                        if cur.ab_boot_loop_unhealthy {
+                            flags.push("ab_boot_loop_unhealthy");
+                        }
+                        if cur.dr_failed {
+                            flags.push("dr_failed");
+                        }
+                        changes.push(format!(
+                            "{host}:added->{}({})",
+                            cur.overall_health.as_str(),
+                            flags.join("+")
+                        ));
+                    } else {
+                        changes.push(format!("{host}:added->{}", cur.overall_health.as_str()));
+                    }
+                }
+                Some(old) if old != cur => {
+                    if old.overall_health != cur.overall_health {
+                        changes.push(format!(
+                            "{host}:{}->{}",
+                            old.overall_health.as_str(),
+                            cur.overall_health.as_str()
+                        ));
+                    } else if old.unhealthy_layers != cur.unhealthy_layers
+                        || old.breakglass_active != cur.breakglass_active
+                    {
+                        changes.push(format!(
+                            "{host}:layers({}->{})/bg({}->{})",
+                            old.unhealthy_layers,
+                            cur.unhealthy_layers,
+                            old.breakglass_active,
+                            cur.breakglass_active
+                        ));
+                    }
+                    if old.breakglass_chain_invalid != cur.breakglass_chain_invalid {
+                        changes.push(format!(
+                            "{host}:breakglass_chain({}->{})",
+                            if old.breakglass_chain_invalid {
+                                "invalid"
+                            } else {
+                                "valid"
+                            },
+                            if cur.breakglass_chain_invalid {
+                                "invalid"
+                            } else {
+                                "valid"
+                            }
+                        ));
+                    }
+                    if old.ab_boot_loop_unhealthy != cur.ab_boot_loop_unhealthy {
+                        changes.push(format!(
+                            "{host}:ab_boot_loop({}->{})",
+                            if old.ab_boot_loop_unhealthy {
+                                "unhealthy"
+                            } else {
+                                "guarded"
+                            },
+                            if cur.ab_boot_loop_unhealthy {
+                                "unhealthy"
+                            } else {
+                                "guarded"
+                            }
+                        ));
+                    }
+                    if old.dr_failed != cur.dr_failed {
+                        changes.push(format!(
+                            "{host}:dr({}->{})",
+                            if old.dr_failed { "failed" } else { "ok" },
+                            if cur.dr_failed { "failed" } else { "ok" }
+                        ));
+                    }
+                }
+                Some(_) => {}
+            },
+            None => {
+                if cur.overall_health != LayerHealth::Healthy
+                    || cur.breakglass_active > 0
+                    || cur.has_telemetry_critical()
+                {
+                    if cur.has_telemetry_critical() {
+                        let mut flags = Vec::new();
+                        if cur.breakglass_chain_invalid {
+                            flags.push("breakglass_chain_invalid");
+                        }
+                        if cur.ab_boot_loop_unhealthy {
+                            flags.push("ab_boot_loop_unhealthy");
+                        }
+                        if cur.dr_failed {
+                            flags.push("dr_failed");
+                        }
+                        changes.push(format!(
+                            "{host}:initial->{}({})",
+                            cur.overall_health.as_str(),
+                            flags.join("+")
+                        ));
+                    } else {
+                        changes.push(format!("{host}:initial->{}", cur.overall_health.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = prev {
+        for host in p.nodes.keys() {
+            if !current_nodes.contains_key(host) {
+                changes.push(format!("{host}:removed"));
+            }
+        }
+    }
+
+    let any_telemetry_critical = current_nodes
+        .values()
+        .any(FleetNodeNotifyStatus::has_telemetry_critical);
+    let is_all_healthy = overall_health == LayerHealth::Healthy
+        && breakglass_active_total == 0
+        && !any_telemetry_critical;
+    let state_changed = !changes.is_empty();
+
+    if tamper_warning.is_some() {
+        return FleetNotifyDiffDecision {
+            state_changed: true,
+            should_dispatch: true,
+            suppressed_reason: None,
+            tamper_warning,
+            changes,
+        };
+    }
+    if state_changed {
+        return FleetNotifyDiffDecision {
+            state_changed: true,
+            should_dispatch: true,
+            suppressed_reason: None,
+            tamper_warning: None,
+            changes,
+        };
+    }
+    if is_all_healthy {
+        return FleetNotifyDiffDecision {
+            state_changed: false,
+            should_dispatch: false,
+            suppressed_reason: Some("all_healthy_no_change"),
+            tamper_warning: None,
+            changes,
+        };
+    }
+    if let Some(last) = prev.and_then(|p| p.last_notified_unix)
+        && now_unix >= last
+        && (now_unix - last) < cooldown_secs
+    {
+        return FleetNotifyDiffDecision {
+            state_changed: false,
+            should_dispatch: false,
+            suppressed_reason: Some("cooldown_active"),
+            tamper_warning: None,
+            changes,
+        };
+    }
+    FleetNotifyDiffDecision {
+        state_changed: false,
+        should_dispatch: true,
+        suppressed_reason: None,
+        tamper_warning: None,
+        changes,
+    }
+}
+
+#[derive(Debug)]
+struct NotifyStateLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl NotifyStateLock {
+    fn lock_path_for(state_file: &Path) -> PathBuf {
+        let mut os = state_file.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    fn acquire(state_file: &Path) -> Result<Self, String> {
+        reject_symlink_ancestors_and_parent_traversal(state_file)?;
+        let lock_path = Self::lock_path_for(state_file);
+        reject_symlink_ancestors_and_parent_traversal(&lock_path)?;
+        let parent = lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pmeta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("stat notify lock parent {}: {e}", parent.display()))?;
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            return Err(format!(
+                "refusing symlink or non-directory notify lock parent {}",
+                parent.display()
+            ));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(format!(
+                "refusing symlink or non-regular notify lock file {}",
+                lock_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let mut opts = OpenOptions::new();
+            opts.read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = opts
+                .open(&lock_path)
+                .map_err(|e| format!("open notify lock {}: {e}", lock_path.display()))?;
+            let fmeta = file
+                .metadata()
+                .map_err(|e| format!("fstat notify lock {}: {e}", lock_path.display()))?;
+            if !fmeta.is_file() {
+                return Err(format!(
+                    "refusing non-regular notify lock file {}",
+                    lock_path.display()
+                ));
+            }
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                // SAFETY: `file` owns this live file descriptor; `flock` does not take ownership,
+                // and dropping `file` releases the advisory exclusive lock cleanly.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Self { _file: file });
+                }
+                let err = std::io::Error::last_os_error();
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                );
+                if retryable && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(format!(
+                    "acquire exclusive notify state lock {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+fn load_fleet_notify_state(path: &Path) -> Result<Option<FleetNotifyStateV1>, String> {
+    reject_symlink_ancestors_and_parent_traversal(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let raw = read_regular_string_strict(path, MAX_STATE_FILE_BYTES)?;
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("parse notify state file: {e}"))?;
+            Ok(Some(FleetNotifyStateV1::from_json_value(&val)?))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat notify state file: {e}")),
+    }
+}
+
+fn save_fleet_notify_state(path: &Path, state: &FleetNotifyStateV1) -> Result<(), String> {
+    let serialized =
+        serde_json::to_string_pretty(&state.to_json_value()).map_err(|e| e.to_string())?;
+    if contains_secret_like_token(&serialized)
+        || contains_local_path_leak(&serialized)
+        || contains_pii_pattern(&serialized)
+    {
+        return Err("refusing notify state containing secret, local host path, or PII".to_owned());
+    }
+    write_atomic_0600(path, format!("{serialized}\n").as_bytes())
+}
+
+fn truncate_ascii_bytes(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        return s.to_owned();
+    }
+    let mut end = max_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 fn run_notify(args: &[String]) -> Result<i32, String> {
     let mut input: Option<PathBuf> = None;
+    let mut node_paths: Vec<PathBuf> = Vec::new();
+    let mut state_file: Option<PathBuf> = None;
+    let mut cooldown_secs: u64 = 300;
+    let mut cooldown_secs_explicit = false;
     let mut pub_hex_file: Option<PathBuf> = None;
     let mut allow_unsigned = false;
     let mut channel: Option<String> = None;
@@ -2125,6 +2679,21 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--input" => input = Some(PathBuf::from(next_arg(args, &mut i, "--input")?)),
+            "--node" => node_paths.push(PathBuf::from(next_arg(args, &mut i, "--node")?)),
+            "--state-file" => {
+                state_file = Some(PathBuf::from(next_arg(args, &mut i, "--state-file")?));
+            }
+            "--cooldown-secs" => {
+                cooldown_secs = next_arg(args, &mut i, "--cooldown-secs")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --cooldown-secs".to_owned())?;
+                if cooldown_secs > MAX_NOTIFY_COOLDOWN_SECS {
+                    return Err(format!(
+                        "--cooldown-secs must be in 0..={MAX_NOTIFY_COOLDOWN_SECS}"
+                    ));
+                }
+                cooldown_secs_explicit = true;
+            }
             "--public-hex-file" => {
                 pub_hex_file = Some(PathBuf::from(next_arg(args, &mut i, "--public-hex-file")?));
             }
@@ -2165,7 +2734,20 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    let in_path = input.ok_or_else(|| "--input is required".to_owned())?;
+    if input.is_some() && !node_paths.is_empty() {
+        return Err("specify either --input PATH or --node PATH..., not both".to_owned());
+    }
+    if input.is_none() && node_paths.is_empty() {
+        return Err("notify requires --input PATH or at least one --node PATH".to_owned());
+    }
+    if input.is_some() && (state_file.is_some() || cooldown_secs_explicit) {
+        return Err("--state-file and --cooldown-secs require multi-node --node mode".to_owned());
+    }
+    if node_paths.len() > MAX_COCKPIT_NODES {
+        return Err(format!(
+            "notify supports at most {MAX_COCKPIT_NODES} --node inputs"
+        ));
+    }
     let channel = channel.ok_or_else(|| {
         "--channel is required (loopback-webhook|macos-dry-run|macos-live)".to_owned()
     })?;
@@ -2178,7 +2760,6 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
         ));
     }
 
-    let raw = read_regular_string_strict(&in_path, MAX_STATE_FILE_BYTES)?;
     let vk = match pub_hex_file {
         Some(pp) => {
             let pk_raw = read_regular_string_strict(&pp, MAX_KEY_FILE_BYTES)?;
@@ -2195,6 +2776,400 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
         }
     };
     let now = now_unix.unwrap_or_else(now_unix_secs);
+
+    // Multi-node fleet diff mode (`--node ...`).
+    if !node_paths.is_empty() {
+        let mut snapshots: Vec<HomeBridgeSnapshotV1> = Vec::with_capacity(node_paths.len());
+        let mut seen_hosts: BTreeSet<String> = BTreeSet::new();
+        for path in &node_paths {
+            let raw = read_regular_string_strict(path, MAX_STATE_FILE_BYTES)?;
+            let snap = serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("parse fleet bridge JSON: {e}"))
+                .and_then(|v| HomeBridgeSnapshotV1::from_json_value(&v))
+                .and_then(|s| {
+                    validate_home_bridge_snapshot(&s, vk.as_ref(), now, max_age_secs).map(|()| s)
+                })?;
+            if !seen_hosts.insert(snap.host_id.clone()) {
+                return Err("duplicate host_id in fleet notify inputs".to_owned());
+            }
+            snapshots.push(snap);
+        }
+        snapshots.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+
+        let mut overall_health = LayerHealth::Healthy;
+        let mut current_nodes: BTreeMap<String, FleetNodeNotifyStatus> = BTreeMap::new();
+        let mut breakglass_active_total = 0usize;
+        let mut breakglass_min_ttl: Option<u64> = None;
+        let mut sc_min_cov_x100: Option<u64> = None;
+        let mut degraded_count = 0usize;
+        let mut fleet_hash_input = String::new();
+
+        for snap in &snapshots {
+            overall_health = combine_health(overall_health, snap.overall_health);
+            let breakglass_chain_invalid = snap.breakglass.as_ref().is_some_and(|b| !b.chain_valid);
+            let ab_boot_loop_unhealthy = snap
+                .ab_deploy
+                .as_ref()
+                .is_some_and(|a| !a.boot_loop_guarded);
+            let dr_failed = snap
+                .dr
+                .as_ref()
+                .is_some_and(|d| !d.revoked_lost_key_rejected);
+            if snap.overall_health != LayerHealth::Healthy
+                || breakglass_chain_invalid
+                || ab_boot_loop_unhealthy
+                || dr_failed
+            {
+                degraded_count += 1;
+            }
+            let unhealthy_layers = snap
+                .layers
+                .iter()
+                .filter(|l| l.health != LayerHealth::Healthy)
+                .count();
+            let bg_active = snap
+                .breakglass
+                .as_ref()
+                .map(|b| {
+                    if b.active_count > 0
+                        && let Some(ttl) = b.min_remaining_ttl_secs
+                    {
+                        breakglass_min_ttl = Some(match breakglass_min_ttl {
+                            Some(prev) => prev.min(ttl),
+                            None => ttl,
+                        });
+                    }
+                    b.active_count
+                })
+                .unwrap_or(0);
+            breakglass_active_total = breakglass_active_total.saturating_add(bg_active);
+            if let Some(sc) = &snap.defense_scorecard {
+                sc_min_cov_x100 = Some(match sc_min_cov_x100 {
+                    Some(prev) => prev.min(sc.coverage_pct_x100),
+                    None => sc.coverage_pct_x100,
+                });
+            }
+            current_nodes.insert(
+                snap.host_id.clone(),
+                FleetNodeNotifyStatus {
+                    overall_health: snap.overall_health,
+                    unhealthy_layers,
+                    breakglass_active: bg_active,
+                    breakglass_chain_invalid,
+                    ab_boot_loop_unhealthy,
+                    dr_failed,
+                },
+            );
+            fleet_hash_input.push_str(&snap.host_id);
+            fleet_hash_input.push(':');
+            fleet_hash_input.push_str(&snap.payload_sha256);
+            fleet_hash_input.push('\n');
+        }
+
+        let _state_lock = match &state_file {
+            Some(sf) => Some(NotifyStateLock::acquire(sf)?),
+            None => None,
+        };
+        let prev_state = match &state_file {
+            Some(sf) => load_fleet_notify_state(sf)?,
+            None => None,
+        };
+        let decision = evaluate_fleet_notify_diff(
+            prev_state.as_ref(),
+            &current_nodes,
+            overall_health,
+            breakglass_active_total,
+            now,
+            cooldown_secs,
+        );
+
+        if !decision.should_dispatch {
+            if let Some(sf) = &state_file {
+                let next_state = FleetNotifyStateV1 {
+                    schema_version: HOME_NOTIFY_STATE_SCHEMA_V1.to_owned(),
+                    updated_at_unix: now,
+                    last_notified_unix: prev_state.as_ref().and_then(|p| p.last_notified_unix),
+                    overall_health,
+                    nodes: current_nodes,
+                };
+                save_fleet_notify_state(sf, &next_state)?;
+            }
+            let reason = decision.suppressed_reason.unwrap_or("suppressed");
+            let out = serde_json::json!({
+                "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+                "fleet_mode": true,
+                "node_count": snapshots.len(),
+                "overall_health": overall_health.as_str(),
+                "channel": channel,
+                "state_changed": decision.state_changed,
+                "dispatched": false,
+                "suppressed_reason": reason,
+                "tamper_warning": decision.tamper_warning,
+                "cooldown_secs": cooldown_secs,
+                "changes": decision.changes,
+                "breakglass_active_total": breakglass_active_total,
+                "breakglass_min_remaining_ttl_secs": breakglass_min_ttl,
+                "secret_leaked_bytes": 0,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "NOTIFY_FLEET_SUPPRESSED nodes={} overall={} reason={reason}",
+                    snapshots.len(),
+                    overall_health.as_str()
+                );
+            }
+            return Ok(0);
+        }
+
+        let any_breakglass_chain_invalid =
+            current_nodes.values().any(|n| n.breakglass_chain_invalid);
+        let any_ab_boot_loop_unhealthy = current_nodes.values().any(|n| n.ab_boot_loop_unhealthy);
+        let any_dr_failed = current_nodes.values().any(|n| n.dr_failed);
+        let any_telemetry_critical =
+            any_breakglass_chain_invalid || any_ab_boot_loop_unhealthy || any_dr_failed;
+        let severity = if any_telemetry_critical
+            || matches!(overall_health, LayerHealth::Degraded | LayerHealth::Missing)
+        {
+            "critical"
+        } else if overall_health == LayerHealth::Warn {
+            "warning"
+        } else {
+            "info"
+        };
+        let host_id = format!("fleet-{}nodes", snapshots.len());
+        let title = truncate_ascii_bytes(
+            &format!(
+                "Veil Home Fleet ({} nodes): {}",
+                snapshots.len(),
+                overall_health.as_str()
+            ),
+            128,
+        );
+        let mut body_parts: Vec<String> = Vec::new();
+        if !decision.changes.is_empty() {
+            body_parts.push(format!("Changes: {}", decision.changes.join(", ")));
+        } else {
+            body_parts.push(format!("Reminder: {degraded_count} node(s) non-healthy"));
+        }
+        if any_breakglass_chain_invalid {
+            body_parts.push("Break-Glass audit chain INVALID".to_owned());
+        }
+        if any_ab_boot_loop_unhealthy {
+            body_parts.push("A/B boot-loop guard UNHEALTHY".to_owned());
+        }
+        if any_dr_failed {
+            body_parts.push("DR verification FAILED".to_owned());
+        }
+        if breakglass_active_total > 0 {
+            if let Some(min_ttl) = breakglass_min_ttl {
+                body_parts.push(format!(
+                    "Break-Glass active={breakglass_active_total} min_ttl={min_ttl}s"
+                ));
+            } else {
+                body_parts.push(format!("Break-Glass active={breakglass_active_total}"));
+            }
+        }
+        if let Some(min_cov) = sc_min_cov_x100 {
+            body_parts.push(format!("MinScorecard={:.2}%", (min_cov as f64) / 100.0));
+        }
+        let body = truncate_ascii_bytes(&body_parts.join(", "), 512);
+        validate_clean_notification_text("notification title", &title, 128)?;
+        validate_clean_notification_text("notification body", &body, 512)?;
+
+        let fleet_payload_sha = encode_hex_lower(&Sha256::digest(fleet_hash_input.as_bytes()));
+        let nid_hash = Sha256::digest(
+            format!(
+                "{host_id}:{}:{now}:{fleet_payload_sha}",
+                overall_health.as_str()
+            )
+            .as_bytes(),
+        );
+        let notification_id = format!("vhn-{}", &encode_hex_lower(&nid_hash)[..16]);
+
+        let sig_hex = match alert_secret_file {
+            Some(sk_path) => {
+                let sk = load_secret_signing_key(&sk_path)?;
+                let mut msg = Vec::with_capacity(256);
+                msg.extend_from_slice(HOME_NOTIFICATION_DOMAIN_V1);
+                push_len_prefixed_bytes(&mut msg, HOME_NOTIFICATION_SCHEMA_V1.as_bytes());
+                push_len_prefixed_bytes(&mut msg, notification_id.as_bytes());
+                push_len_prefixed_bytes(&mut msg, host_id.as_bytes());
+                push_len_prefixed_bytes(&mut msg, overall_health.as_str().as_bytes());
+                push_len_prefixed_bytes(&mut msg, severity.as_bytes());
+                msg.extend_from_slice(&now.to_be_bytes());
+                push_len_prefixed_bytes(&mut msg, title.as_bytes());
+                push_len_prefixed_bytes(&mut msg, body.as_bytes());
+                push_len_prefixed_bytes(&mut msg, fleet_payload_sha.as_bytes());
+                Some(encode_hex_lower(&sk.sign(&msg).to_bytes()))
+            }
+            None => None,
+        };
+
+        let notification_payload = serde_json::json!({
+            "schema_version": HOME_NOTIFICATION_SCHEMA_V1,
+            "notification_id": notification_id,
+            "host_id": host_id,
+            "overall_health": overall_health.as_str(),
+            "severity": severity,
+            "emitted_at_unix": now,
+            "title": title,
+            "body": body,
+            "snapshot_payload_sha256": fleet_payload_sha,
+            "signature_hex": sig_hex,
+        });
+        let payload_str =
+            serde_json::to_string(&notification_payload).map_err(|e| e.to_string())?;
+        if contains_secret_like_token(&payload_str)
+            || contains_local_path_leak(&payload_str)
+            || contains_pii_pattern(&payload_str)
+        {
+            return Err(
+                "refusing fleet notification payload containing secret, host path, or PII"
+                    .to_owned(),
+            );
+        }
+
+        let (dispatched, exit_code, channel_extra) = match channel.as_str() {
+            "loopback-webhook" => {
+                let addr = webhook_addr.ok_or_else(|| {
+                    "--webhook-addr 127.0.0.1:PORT is required for --channel loopback-webhook"
+                        .to_owned()
+                })?;
+                let status = post_home_notification_loopback(
+                    addr,
+                    &webhook_path,
+                    &payload_str,
+                    sig_hex.as_deref(),
+                    2000,
+                )?;
+                let ok = (200..300).contains(&status);
+                (
+                    ok,
+                    if ok { 0 } else { 1 },
+                    serde_json::json!({ "http_status": status }),
+                )
+            }
+            "macos-dry-run" => {
+                let osascript_args = vec![
+                    "-e".to_owned(),
+                    "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run".to_owned(),
+                    "--".to_owned(),
+                    title.clone(),
+                    body.clone(),
+                ];
+                (
+                    true,
+                    0,
+                    serde_json::json!({
+                        "executed": false,
+                        "osascript_program": "/usr/bin/osascript",
+                        "osascript_args": osascript_args,
+                    }),
+                )
+            }
+            "macos-live" => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Err("macos-live notification channel requires macOS".to_owned());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let osascript_args = vec![
+                        "-e".to_owned(),
+                        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run".to_owned(),
+                        "--".to_owned(),
+                        title.clone(),
+                        body.clone(),
+                    ];
+                    let status = Command::new("/usr/bin/osascript")
+                        .args(&osascript_args)
+                        .status()
+                        .map_err(|e| format!("spawn /usr/bin/osascript: {e}"))?;
+                    let ok = status.success();
+                    (
+                        ok,
+                        if ok { 0 } else { 1 },
+                        serde_json::json!({ "executed": true }),
+                    )
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        if dispatched && let Some(sf) = &state_file {
+            let next_state = FleetNotifyStateV1 {
+                schema_version: HOME_NOTIFY_STATE_SCHEMA_V1.to_owned(),
+                updated_at_unix: now,
+                last_notified_unix: Some(now),
+                overall_health,
+                nodes: current_nodes,
+            };
+            save_fleet_notify_state(sf, &next_state)?;
+        }
+
+        let mut out = serde_json::Map::new();
+        out.insert(
+            "schema_version".to_owned(),
+            serde_json::json!(HOME_NOTIFICATION_SCHEMA_V1),
+        );
+        out.insert("fleet_mode".to_owned(), serde_json::json!(true));
+        out.insert("node_count".to_owned(), serde_json::json!(snapshots.len()));
+        out.insert(
+            "overall_health".to_owned(),
+            serde_json::json!(overall_health.as_str()),
+        );
+        out.insert("channel".to_owned(), serde_json::json!(channel));
+        out.insert(
+            "state_changed".to_owned(),
+            serde_json::json!(decision.state_changed),
+        );
+        out.insert("dispatched".to_owned(), serde_json::json!(dispatched));
+        out.insert("suppressed_reason".to_owned(), serde_json::Value::Null);
+        out.insert(
+            "tamper_warning".to_owned(),
+            serde_json::json!(decision.tamper_warning),
+        );
+        out.insert("cooldown_secs".to_owned(), serde_json::json!(cooldown_secs));
+        out.insert("changes".to_owned(), serde_json::json!(decision.changes));
+        out.insert(
+            "breakglass_active_total".to_owned(),
+            serde_json::json!(breakglass_active_total),
+        );
+        out.insert(
+            "breakglass_min_remaining_ttl_secs".to_owned(),
+            serde_json::json!(breakglass_min_ttl),
+        );
+        out.insert("secret_leaked_bytes".to_owned(), serde_json::json!(0));
+        out.insert("notification".to_owned(), notification_payload);
+        if let Some(extra_obj) = channel_extra.as_object() {
+            for (k, v) in extra_obj {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Object(out))
+                    .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "NOTIFY_FLEET dispatched={dispatched} nodes={} overall={} title={title}",
+                snapshots.len(),
+                overall_health.as_str()
+            );
+        }
+        return Ok(exit_code);
+    }
+
+    // Legacy single `--input <PATH>` mode (100% backward compatible).
+    let in_path = input.ok_or_else(|| "--input is required".to_owned())?;
+    let raw = read_regular_string_strict(&in_path, MAX_STATE_FILE_BYTES)?;
     let snap = serde_json::from_str::<serde_json::Value>(&raw)
         .map_err(|e| format!("parse bridge JSON: {e}"))
         .and_then(|v| HomeBridgeSnapshotV1::from_json_value(&v))
@@ -2202,10 +3177,26 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
             validate_home_bridge_snapshot(&s, vk.as_ref(), now, max_age_secs).map(|()| s)
         })?;
 
-    let severity = match snap.overall_health {
-        LayerHealth::Degraded | LayerHealth::Missing => "critical",
-        LayerHealth::Warn => "warning",
-        LayerHealth::Healthy => "info",
+    let breakglass_chain_invalid = snap.breakglass.as_ref().is_some_and(|b| !b.chain_valid);
+    let ab_boot_loop_unhealthy = snap
+        .ab_deploy
+        .as_ref()
+        .is_some_and(|a| !a.boot_loop_guarded);
+    let dr_failed = snap
+        .dr
+        .as_ref()
+        .is_some_and(|d| !d.revoked_lost_key_rejected);
+    let any_telemetry_critical = breakglass_chain_invalid || ab_boot_loop_unhealthy || dr_failed;
+    let severity = if any_telemetry_critical
+        || matches!(
+            snap.overall_health,
+            LayerHealth::Degraded | LayerHealth::Missing
+        ) {
+        "critical"
+    } else if snap.overall_health == LayerHealth::Warn {
+        "warning"
+    } else {
+        "info"
     };
     let affected_layers: Vec<&str> = snap
         .layers
@@ -2219,10 +3210,19 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
         snap.overall_health.as_str()
     );
     let mut body_parts: Vec<String> = Vec::new();
-    if affected_layers.is_empty() {
-        body_parts.push("All L1-L7 layers healthy".to_owned());
-    } else {
+    if !affected_layers.is_empty() {
         body_parts.push(format!("Attention layers: {}", affected_layers.join(",")));
+    } else if !any_telemetry_critical {
+        body_parts.push("All L1-L7 layers healthy".to_owned());
+    }
+    if breakglass_chain_invalid {
+        body_parts.push("Break-Glass audit chain INVALID".to_owned());
+    }
+    if ab_boot_loop_unhealthy {
+        body_parts.push("A/B boot-loop guard UNHEALTHY".to_owned());
+    }
+    if dr_failed {
+        body_parts.push("DR verification FAILED".to_owned());
     }
     if snap.l2_recent_alerts > 0 {
         body_parts.push(format!("L2 alerts={}", snap.l2_recent_alerts));
@@ -2230,7 +3230,14 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
     if let Some(bg) = &snap.breakglass
         && bg.active_count > 0
     {
-        body_parts.push(format!("Break-Glass active={}", bg.active_count));
+        if let Some(min_ttl) = bg.min_remaining_ttl_secs {
+            body_parts.push(format!(
+                "Break-Glass active={} min_ttl={}s",
+                bg.active_count, min_ttl
+            ));
+        } else {
+            body_parts.push(format!("Break-Glass active={}", bg.active_count));
+        }
     }
     if let Some(sc) = &snap.defense_scorecard {
         body_parts.push(format!(
@@ -2397,6 +3404,138 @@ fn run_notify(args: &[String]) -> Result<i32, String> {
         }
         _ => unreachable!(),
     }
+}
+
+fn run_binary_drift(args: &[String]) -> Result<i32, String> {
+    if args.first().map(String::as_str) == Some("sign-sums") {
+        let rest = &args[1..];
+        let mut sums_file: Option<PathBuf> = None;
+        let mut secret_hex_file: Option<PathBuf> = None;
+        let mut out_path: Option<PathBuf> = None;
+        let mut json_out = false;
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--sums-file" => {
+                    sums_file = Some(PathBuf::from(next_arg(rest, &mut i, "--sums-file")?));
+                }
+                "--secret-hex-file" => {
+                    secret_hex_file =
+                        Some(PathBuf::from(next_arg(rest, &mut i, "--secret-hex-file")?));
+                }
+                "--out" => out_path = Some(PathBuf::from(next_arg(rest, &mut i, "--out")?)),
+                "--json" => json_out = true,
+                other => return Err(format!("unknown binary-drift sign-sums flag: {other}")),
+            }
+            i += 1;
+        }
+        let sums = sums_file
+            .ok_or_else(|| "binary-drift sign-sums requires --sums-file PATH".to_owned())?;
+        let sk_path = secret_hex_file
+            .ok_or_else(|| "binary-drift sign-sums requires --secret-hex-file PATH".to_owned())?;
+        let out =
+            out_path.ok_or_else(|| "binary-drift sign-sums requires --out PATH".to_owned())?;
+        let sk = load_secret_signing_key(&sk_path)?;
+        let sig_hex = sign_sums_manifest_file(&sums, &sk, &out)?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "signed": true,
+                    "domain": "VEIL_BINARY_SUMS_V1",
+                    "signature_hex": sig_hex,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("BINARY_SUMS_SIGNED signature_hex={sig_hex}");
+        }
+        return Ok(0);
+    }
+
+    let rest = match args.first().map(String::as_str) {
+        Some("check") => &args[1..],
+        _ => args,
+    };
+    let mut bin_dir: Option<PathBuf> = None;
+    let mut sums_files: Vec<PathBuf> = Vec::new();
+    let mut sums_sig_file: Option<PathBuf> = None;
+    let mut sums_public_hex_file: Option<PathBuf> = None;
+    let mut slsa_bundles: Vec<PathBuf> = Vec::new();
+    let mut binaries: Vec<String> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut now_unix: Option<u64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--bin-dir" => bin_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--bin-dir")?)),
+            "--sums-file" => {
+                sums_files.push(PathBuf::from(next_arg(rest, &mut i, "--sums-file")?));
+            }
+            "--sums-sig-file" => {
+                sums_sig_file = Some(PathBuf::from(next_arg(rest, &mut i, "--sums-sig-file")?));
+            }
+            "--sums-public-hex-file" => {
+                sums_public_hex_file = Some(PathBuf::from(next_arg(
+                    rest,
+                    &mut i,
+                    "--sums-public-hex-file",
+                )?));
+            }
+            "--slsa-bundle" => {
+                slsa_bundles.push(PathBuf::from(next_arg(rest, &mut i, "--slsa-bundle")?));
+            }
+            "--binary" => binaries.push(next_arg(rest, &mut i, "--binary")?),
+            "--out" => out_path = Some(PathBuf::from(next_arg(rest, &mut i, "--out")?)),
+            "--now-unix" => {
+                now_unix = Some(
+                    next_arg(rest, &mut i, "--now-unix")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --now-unix".to_owned())?,
+                );
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown binary-drift flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let bin_dir = bin_dir.ok_or_else(|| "binary-drift requires --bin-dir DIR".to_owned())?;
+    if sums_files.is_empty() && slsa_bundles.is_empty() {
+        return Err(
+            "binary-drift requires at least one --sums-file PATH or --slsa-bundle PATH".to_owned(),
+        );
+    }
+    let report = check_binary_drift(&BinaryDriftCheckRequest {
+        bin_dir,
+        sums_files,
+        sums_sig_file,
+        sums_public_hex_file,
+        slsa_bundles,
+        binaries,
+        now_unix: now_unix.unwrap_or_else(now_unix_secs),
+    })?;
+    if let Some(out) = &out_path {
+        write_binary_drift_report_file(&report, out)?;
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json_value()).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "BINARY_DRIFT passed={} checked={} drift={} sums_sig_verified={} tier={}",
+            report.passed,
+            report.checked_count,
+            report.drift_count,
+            report.sums_signature_verified,
+            report.evidence_tier
+        );
+    }
+    Ok(if report.passed { 0 } else { 1 })
 }
 
 fn main() -> ExitCode {
@@ -3767,6 +4906,985 @@ mod tests {
         ]);
         assert_eq!(run(args).unwrap(), 0);
         assert!(out_unsigned_ok.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lv84_lv85_four_node_home_check_breakglass_ttl_fleet_diff_cooldown_and_binary_drift() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let base =
+            std::env::temp_dir().join(format!("veil-status-lv84-85-fleet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sk_bytes = [85u8; 32];
+        let sk = SigningKey::from_bytes(&sk_bytes);
+        let sk_file = base.join("fleet.sk.hex");
+        let pk_file = base.join("fleet.pk.hex");
+        write_atomic_0600(&sk_file, format!("{}\n", hex_encode(&sk_bytes)).as_bytes()).unwrap();
+        fs::write(
+            &pk_file,
+            format!("{}\n", hex_encode(&sk.verifying_key().to_bytes())),
+        )
+        .unwrap();
+
+        // Build a signed v2 62-threat defense scorecard (`61/62 = 98.39%`).
+        let ev_v2_dir = base.join("ev-v2");
+        fs::create_dir_all(&ev_v2_dir).unwrap();
+        let mut tmap_v2 = serde_json::Map::new();
+        for (idx, item) in defense_scorecard::THREAT_CATALOG_V2.iter().enumerate() {
+            if item.is_out_of_scope_residual {
+                continue;
+            }
+            let tier = match idx % 3 {
+                0 => "tier1_physical_hardware",
+                1 => "tier2_isolated_vm",
+                _ => "tier3_formal_unit",
+            };
+            tmap_v2.insert(
+                item.id.to_owned(),
+                serde_json::json!({
+                    "passed": true,
+                    "evidence_tier": tier,
+                    "source_artifact": "primary-v2.json",
+                    "secret_leaked_bytes": 0,
+                }),
+            );
+        }
+        fs::write(
+            ev_v2_dir.join("evidence.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "generated_at_unix": 1_800_000_000u64,
+                "threats": tmap_v2,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sc_v2 =
+            defense_scorecard::build_defense_scorecard_v2(&ev_v2_dir, Some(&sk), 1_800_000_000)
+                .unwrap();
+        let sc_v2_file = base.join("scorecard-v2.json");
+        fs::write(
+            &sc_v2_file,
+            serde_json::to_string_pretty(&sc_v2.to_json_value()).unwrap(),
+        )
+        .unwrap();
+
+        // Helper to create a clean state_dir (either healthy or L2-degraded).
+        let write_state = |dir: &Path, degraded_l2: bool| {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join(".metadata_never_index"), b"").unwrap();
+            fs::write(
+                dir.join("trust-bundle.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "bundle_epoch": 5,
+                    "active_keys": [{"key_id": "k1", "not_after_unix": 1805000000u64}],
+                    "revocations": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let alerts = if degraded_l2 { 3 } else { 0 };
+            fs::write(
+                dir.join("l2-alerts-status.json"),
+                format!("{{\"received_count\":{alerts},\"rejected_count\":0}}"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("l3-pf-status.json"),
+                b"{\"mode\":\"audit_only\",\"healthy\":true}",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("ready.json"),
+                b"{\"status\":\"ready\",\"listen\":\"127.0.0.1:18080\"}",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("l5-runtime-status.json"),
+                b"{\"seatbelt_enforced\":true,\"sql_guard_enforced\":true}",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("hygiene-status.json"),
+                b"{\"macos_hygiene_eligible\":true}",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("bft-quorum-status.json"),
+                b"{\"nodes_online\":4,\"quorum_required\":3,\"wal_tip_consistent\":true}",
+            )
+            .unwrap();
+        };
+
+        // Open Break-Glass grants on node-1 (TTL 600s) and node-2 (TTL 240s) -> fleet min remaining TTL == 240s!
+        let bg_ledger_1 = base.join("bg1.jsonl");
+        let bg_ledger_2 = base.join("bg2.jsonl");
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-n1".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy-restart".into(),
+                "--reason".into(),
+                "Emergency L4 proxy maintenance window".into(),
+                "--ttl-secs".into(),
+                "600".into(),
+                "--key-id".into(),
+                "ops-k1".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger_1.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "breakglass".into(),
+                "open".into(),
+                "--id".into(),
+                "bg-n2".into(),
+                "--layer".into(),
+                "L4".into(),
+                "--scope".into(),
+                "proxy-restart".into(),
+                "--reason".into(),
+                "Emergency L4 diagnostic inspection".into(),
+                "--ttl-secs".into(),
+                "240".into(),
+                "--key-id".into(),
+                "ops-k1".into(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--ledger".into(),
+                bg_ledger_2.display().to_string(),
+                "--now-unix".into(),
+                "1800000000".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        let export_node =
+            |host_id: &str, st_dir: &Path, bg_ledger: Option<&Path>, out_path: &Path, ts: u64| {
+                let mut cmd = vec![
+                    "bridge".into(),
+                    "export".into(),
+                    "--schema-v1-1".into(),
+                    "--state-dir".into(),
+                    st_dir.display().to_string(),
+                    "--host-id".into(),
+                    host_id.to_owned(),
+                    "--release-version".into(),
+                    "0.26.0".into(),
+                    "--binary-sha256".into(),
+                    "b".repeat(64),
+                    "--defense-scorecard".into(),
+                    sc_v2_file.display().to_string(),
+                    "--secret-hex-file".into(),
+                    sk_file.display().to_string(),
+                    "--out".into(),
+                    out_path.display().to_string(),
+                    "--now-unix".into(),
+                    ts.to_string(),
+                ];
+                if let Some(bg) = bg_ledger {
+                    cmd.extend(["--breakglass-ledger".into(), bg.display().to_string()]);
+                }
+                let code = run(cmd).unwrap();
+                assert!(code == 0 || code == 1);
+            };
+
+        // 1. Export 4 nodes: node-1 (BG 600s -> 590s at +10), node-2 (BG 240s -> 230s at +10), node-3 & node-4 healthy.
+        let mut node_dirs = Vec::new();
+        let mut node_snaps = Vec::new();
+        for idx in 1..=4 {
+            let sd = base.join(format!("st-node-{idx}"));
+            write_state(&sd, false);
+            let sn = base.join(format!("snap-node-{idx}.json"));
+            let bg = match idx {
+                1 => Some(bg_ledger_1.as_path()),
+                2 => Some(bg_ledger_2.as_path()),
+                _ => None,
+            };
+            export_node(&format!("home-node-{idx}"), &sd, bg, &sn, 1_800_000_010);
+            node_dirs.push(sd);
+            node_snaps.push(sn);
+        }
+
+        // Verify v2 scorecard + Break-Glass remaining TTL fields in exported bridge v1.1 JSON.
+        let snap2_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&node_snaps[1]).unwrap()).unwrap();
+        assert_eq!(snap2_json["defense_scorecard"]["total_threats"], 62);
+        assert_eq!(snap2_json["defense_scorecard"]["coverage_pct_x100"], 9839);
+        assert_eq!(snap2_json["breakglass"]["min_remaining_ttl_secs"], 230);
+        assert_eq!(
+            snap2_json["breakglass"]["max_expires_at_unix"],
+            1_800_000_240u64
+        );
+
+        // 4-node `home-check` succeeds with active Break-Glass TTLs.
+        assert_eq!(
+            run(vec![
+                "home-check".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800000020".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+
+        // 2. Test 4-node `notify` fleet diff + cooldown suppression + recovery immediate dispatch!
+        // Re-export all 4 nodes cleanly without Break-Glass first for pure Healthy baseline.
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_001_000,
+            );
+        }
+        let state_file = base.join("fleet-notify-state.json");
+
+        // Step A: Initial all-healthy 4-node run -> suppressed (`all_healthy_no_change`), no webhook sent!
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "macos-dry-run".into(),
+                "--now-unix".into(),
+                "1800001005".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let st_after_a = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(st_after_a.last_notified_unix, None);
+
+        // Step B: node-3 degrades -> immediate signed `loopback-webhook` dispatch!
+        write_state(&node_dirs[2], true);
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_001_050,
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr.to_string(),
+                "--alert-secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800001060".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let received = handle.join().unwrap();
+        assert!(received.contains("X-Veil-Signature-Hex:"));
+        assert!(received.contains("home-node-3:healthy->degraded"));
+        assert!(!contains_secret_like_token(&received));
+        assert!(!contains_local_path_leak(&received));
+        assert!(!contains_pii_pattern(&received));
+        let st_after_b = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(st_after_b.last_notified_unix, Some(1_800_001_060));
+
+        // Step C: Unchanged degraded at +100s (< 300s cooldown) -> suppressed (`cooldown_active`)!
+        // Notice even with an unreachable loopback port, suppression must NOT attempt a network call!
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_001_150,
+            );
+        }
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                "127.0.0.1:1".into(),
+                "--now-unix".into(),
+                "1800001160".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let st_after_c = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(st_after_c.last_notified_unix, Some(1_800_001_060));
+
+        // Step D: Unchanged degraded at +310s (>= 300s cooldown) -> reminder dispatched!
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_001_360,
+            );
+        }
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "macos-dry-run".into(),
+                "--now-unix".into(),
+                "1800001370".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let st_after_d = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(st_after_d.last_notified_unix, Some(1_800_001_370));
+
+        // Step E: Recovery `Degraded -> Healthy` at +20s (inside cooldown!) -> immediate dispatch!
+        write_state(&node_dirs[2], false);
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_001_385,
+            );
+        }
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let handle2 = thread::spawn(move || {
+            let (mut conn, _) = listener2.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr2.to_string(),
+                "--alert-secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--now-unix".into(),
+                "1800001390".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let rec_body = handle2.join().unwrap();
+        assert!(rec_body.contains("home-node-3:degraded->healthy"));
+        let st_after_e = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(st_after_e.last_notified_unix, Some(1_800_001_390));
+
+        // 3. `veil-status binary-drift` thin wrapper PASS and 1-byte tamper FAIL-CLOSED.
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let test_bin = bin_dir.join("veil-status");
+        fs::write(&test_bin, b"veil-status-release-bin").unwrap();
+        let sha = encode_hex_lower(&Sha256::digest(b"veil-status-release-bin"));
+        let sums = base.join("SHA256SUMS");
+        fs::write(&sums, format!("{sha}  veil-status\n")).unwrap();
+        assert_eq!(
+            run(vec![
+                "binary-drift".into(),
+                "check".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--sums-file".into(),
+                sums.display().to_string(),
+                "--binary".into(),
+                "veil-status".into(),
+                "--now-unix".into(),
+                "1800001400".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        fs::write(&test_bin, b"veil-status-release-biX").unwrap();
+        assert_eq!(
+            run(vec![
+                "binary-drift".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--sums-file".into(),
+                sums.display().to_string(),
+                "--binary".into(),
+                "veil-status".into(),
+                "--now-unix".into(),
+                "1800001401".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            1
+        );
+
+        // 4. R1-11 CLI: `veil-status binary-drift sign-sums` + signed `check` -> Tier 1!
+        fs::write(&test_bin, b"veil-status-release-bin").unwrap();
+        let sig_file = base.join("SHA256SUMS.sig");
+        let drift_out = base.join("signed-drift-report.json");
+        assert_eq!(
+            run(vec![
+                "binary-drift".into(),
+                "sign-sums".into(),
+                "--sums-file".into(),
+                sums.display().to_string(),
+                "--secret-hex-file".into(),
+                sk_file.display().to_string(),
+                "--out".into(),
+                sig_file.display().to_string(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run(vec![
+                "binary-drift".into(),
+                "check".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--sums-file".into(),
+                sums.display().to_string(),
+                "--sums-sig-file".into(),
+                sig_file.display().to_string(),
+                "--sums-public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--binary".into(),
+                "veil-status".into(),
+                "--out".into(),
+                drift_out.display().to_string(),
+                "--now-unix".into(),
+                "1800001402".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let drift_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&drift_out).unwrap()).unwrap();
+        assert_eq!(drift_json["sums_signature_verified"], true);
+        assert_eq!(drift_json["slsa_signatures_verified"], false);
+        assert_eq!(drift_json["evidence_tier"], "tier1_physical_hardware");
+        assert!(drift_json["signature_warning"].is_null());
+
+        // 5. R1-17: Future-timestamp tampered notify state file MUST NOT suppress degraded alert,
+        //    and exclusive flock on `<state-file>.lock` prevents concurrent state corruption!
+        write_state(&node_dirs[2], true);
+        for idx in 1..=4 {
+            export_node(
+                &format!("home-node-{idx}"),
+                &node_dirs[idx - 1],
+                None,
+                &node_snaps[idx - 1],
+                1_800_002_000,
+            );
+        }
+        let mut poisoned_nodes = BTreeMap::new();
+        for idx in 1..=4 {
+            poisoned_nodes.insert(
+                format!("home-node-{idx}"),
+                FleetNodeNotifyStatus {
+                    overall_health: if idx == 3 {
+                        LayerHealth::Degraded
+                    } else {
+                        LayerHealth::Healthy
+                    },
+                    unhealthy_layers: if idx == 3 { 1 } else { 0 },
+                    breakglass_active: 0,
+                    breakglass_chain_invalid: false,
+                    ab_boot_loop_unhealthy: false,
+                    dr_failed: false,
+                },
+            );
+        }
+        let poisoned_state = FleetNotifyStateV1 {
+            schema_version: HOME_NOTIFY_STATE_SCHEMA_V1.to_owned(),
+            updated_at_unix: 1_800_009_999,
+            last_notified_unix: Some(1_800_009_999),
+            overall_health: LayerHealth::Degraded,
+            nodes: poisoned_nodes.clone(),
+        };
+        save_fleet_notify_state(&state_file, &poisoned_state).unwrap();
+
+        // Pure diff evaluator must detect tamper and force immediate dispatch.
+        let tamper_dec = evaluate_fleet_notify_diff(
+            Some(&poisoned_state),
+            &poisoned_nodes,
+            LayerHealth::Degraded,
+            0,
+            1_800_002_010,
+            300,
+        );
+        assert!(tamper_dec.should_dispatch);
+        assert_eq!(tamper_dec.suppressed_reason, None);
+        assert!(tamper_dec.tamper_warning.is_some());
+
+        // End-to-end CLI notify with poisoned state MUST dispatch webhook (cannot be suppressed!).
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let handle3 = thread::spawn(move || {
+            let (mut conn, _) = listener3.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                node_snaps[0].display().to_string(),
+                "--node".into(),
+                node_snaps[1].display().to_string(),
+                "--node".into(),
+                node_snaps[2].display().to_string(),
+                "--node".into(),
+                node_snaps[3].display().to_string(),
+                "--state-file".into(),
+                state_file.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr3.to_string(),
+                "--now-unix".into(),
+                "1800002010".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let tamper_req = handle3.join().unwrap();
+        assert!(
+            tamper_req.contains("state_file:clock_rollback_or_tamper_detected"),
+            "webhook body missing tamper indicator: {tamper_req}"
+        );
+        let healed_state = load_fleet_notify_state(&state_file).unwrap().unwrap();
+        assert_eq!(healed_state.updated_at_unix, 1_800_002_010);
+        assert_eq!(healed_state.last_notified_unix, Some(1_800_002_010));
+
+        // Exclusive advisory flock contention check: while held, second acquire fails after bounded timeout.
+        let held_lock = NotifyStateLock::acquire(&state_file).unwrap();
+        let contended = NotifyStateLock::acquire(&state_file);
+        assert!(contended.is_err());
+        drop(held_lock);
+        assert!(NotifyStateLock::acquire(&state_file).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2a_02_r2a_07_r2a_12_breakglass_chain_invalid_alerts_symlink_ancestors_and_cli_mode_guard() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let base =
+            std::env::temp_dir().join(format!("veil-status-r2-remediation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sk_bytes = [77u8; 32];
+        let sk = SigningKey::from_bytes(&sk_bytes);
+        let sk_file = base.join("r2.sk.hex");
+        let pk_file = base.join("r2.pk.hex");
+        write_atomic_0600(&sk_file, format!("{}\n", hex_encode(&sk_bytes)).as_bytes()).unwrap();
+        fs::write(
+            &pk_file,
+            format!("{}\n", hex_encode(&sk.verifying_key().to_bytes())),
+        )
+        .unwrap();
+
+        let st_dir = base.join("state-healthy");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::set_permissions(&st_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(st_dir.join(".metadata_never_index"), b"").unwrap();
+        fs::write(
+            st_dir.join("trust-bundle.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bundle_epoch": 5,
+                "active_keys": [{"key_id": "k1", "not_after_unix": 1805000000u64}],
+                "revocations": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l2-alerts-status.json"),
+            b"{\"received_count\":0,\"rejected_count\":0}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l3-pf-status.json"),
+            b"{\"mode\":\"audit_only\",\"healthy\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("ready.json"),
+            b"{\"status\":\"ready\",\"listen\":\"127.0.0.1:18080\"}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("l5-runtime-status.json"),
+            b"{\"seatbelt_enforced\":true,\"sql_guard_enforced\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("hygiene-status.json"),
+            b"{\"macos_hygiene_eligible\":true}",
+        )
+        .unwrap();
+        fs::write(
+            st_dir.join("bft-quorum-status.json"),
+            b"{\"nodes_online\":4,\"quorum_required\":3,\"wal_tip_consistent\":true}",
+        )
+        .unwrap();
+
+        // Build a signed v1.1 snapshot where ALL L1-L7 layers are Healthy, but Break-Glass audit
+        // chain is tampered (`chain_valid: false`).
+        let now = 1_800_005_000u64;
+        let summary = inspect_stack_status(&st_dir, now).unwrap();
+        assert_eq!(summary.overall_health, LayerHealth::Healthy);
+        let tampered_bg_snap = export_home_bridge_snapshot_v1_1(
+            &summary,
+            HomeBridgeExportOptions {
+                host_id: "node-tampered-bg".to_owned(),
+                host_os: env::consts::OS.to_owned(),
+                host_arch: env::consts::ARCH.to_owned(),
+                release_version: "0.26.0".to_owned(),
+                binary_sha256: "a".repeat(64),
+            },
+            HomeBridgeTelemetryV1_1 {
+                breakglass: Some(BridgeBreakGlassSummary {
+                    active_count: 0,
+                    expired_count: 0,
+                    revoked_count: 0,
+                    chain_valid: false,
+                    min_remaining_ttl_secs: None,
+                    max_expires_at_unix: None,
+                }),
+                ..Default::default()
+            },
+            Some(&sk),
+        )
+        .unwrap();
+        let snap_path = base.join("node-tampered-bg.v1.1.json");
+        write_atomic_0600(
+            &snap_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&tampered_bg_snap.to_json_value()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // R2A-02 (1): Pure `evaluate_fleet_notify_diff` never suppresses `breakglass_chain_invalid`,
+        // `ab_boot_loop_unhealthy`, or `dr_failed` as `all_healthy_no_change`.
+        let mut nodes_bg_bad = BTreeMap::new();
+        nodes_bg_bad.insert(
+            "node-tampered-bg".to_owned(),
+            FleetNodeNotifyStatus {
+                overall_health: LayerHealth::Healthy,
+                unhealthy_layers: 0,
+                breakglass_active: 0,
+                breakglass_chain_invalid: true,
+                ab_boot_loop_unhealthy: false,
+                dr_failed: false,
+            },
+        );
+        let dec_initial =
+            evaluate_fleet_notify_diff(None, &nodes_bg_bad, LayerHealth::Healthy, 0, now + 5, 300);
+        assert!(dec_initial.should_dispatch);
+        assert_eq!(dec_initial.suppressed_reason, None);
+        assert!(
+            dec_initial
+                .changes
+                .iter()
+                .any(|c| c.contains("breakglass_chain_invalid")),
+            "expected breakglass_chain_invalid in changes: {:?}",
+            dec_initial.changes
+        );
+
+        // R2A-02 (2): Fleet `--node` mode dispatches immediate critical alert over webhook with
+        // `"Break-Glass audit chain INVALID"` even though L1-L7 are all Healthy!
+        let fleet_state = base.join("r2a02-fleet-state.json");
+        let listener_fleet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_fleet = listener_fleet.local_addr().unwrap();
+        let handle_fleet = thread::spawn(move || {
+            let (mut conn, _) = listener_fleet.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--node".into(),
+                snap_path.display().to_string(),
+                "--state-file".into(),
+                fleet_state.display().to_string(),
+                "--cooldown-secs".into(),
+                "300".into(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr_fleet.to_string(),
+                "--now-unix".into(),
+                (now + 10).to_string(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let fleet_req = handle_fleet.join().unwrap();
+        assert!(
+            fleet_req.contains("\"severity\":\"critical\""),
+            "fleet alert must be critical: {fleet_req}"
+        );
+        assert!(
+            fleet_req.contains("Break-Glass audit chain INVALID"),
+            "fleet alert body must mention Break-Glass audit chain INVALID: {fleet_req}"
+        );
+
+        // R2A-02 (3): Single `--input` mode also emits immediate critical alert with
+        // `"Break-Glass audit chain INVALID"` when L1-L7 are Healthy!
+        let listener_single = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_single = listener_single.local_addr().unwrap();
+        let handle_single = thread::spawn(move || {
+            let (mut conn, _) = listener_single.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(
+            run(vec![
+                "notify".into(),
+                "--input".into(),
+                snap_path.display().to_string(),
+                "--public-hex-file".into(),
+                pk_file.display().to_string(),
+                "--channel".into(),
+                "loopback-webhook".into(),
+                "--webhook-addr".into(),
+                addr_single.to_string(),
+                "--now-unix".into(),
+                (now + 15).to_string(),
+                "--json".into(),
+            ])
+            .unwrap(),
+            0
+        );
+        let single_req = handle_single.join().unwrap();
+        assert!(
+            single_req.contains("\"severity\":\"critical\""),
+            "single-node alert must be critical: {single_req}"
+        );
+        assert!(
+            single_req.contains("Break-Glass audit chain INVALID"),
+            "single-node alert body must mention Break-Glass audit chain INVALID: {single_req}"
+        );
+
+        // R2A-02 (4): Legacy state JSON without new boolean fields still parses cleanly (default false).
+        let legacy_node_val = serde_json::json!({
+            "overall_health": "healthy",
+            "unhealthy_layers": 0,
+            "breakglass_active": 0
+        });
+        let legacy_parsed = FleetNodeNotifyStatus::from_json_value(&legacy_node_val).unwrap();
+        assert!(!legacy_parsed.breakglass_chain_invalid);
+        assert!(!legacy_parsed.ab_boot_loop_unhealthy);
+        assert!(!legacy_parsed.dr_failed);
+
+        // R2A-07: Symlinked ancestor directory must fail closed in `read_regular_bytes_strict`,
+        // `write_atomic_0600`, and `NotifyStateLock::acquire`.
+        let real_sub = base.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let real_file = real_sub.join("data.txt");
+        fs::write(&real_file, b"ok").unwrap();
+        let link_sub = base.join("link_sub");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+
+        assert!(
+            read_regular_bytes_strict(&link_sub.join("data.txt"), 1024, false)
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert!(
+            write_atomic_0600(&link_sub.join("new.txt"), b"x")
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert!(
+            NotifyStateLock::acquire(&link_sub.join("state.json"))
+                .unwrap_err()
+                .contains("symlink")
+        );
+
+        // R2A-12: `--state-file` or `--cooldown-secs` in single `--input` mode must fail closed.
+        let err_sf = run(vec![
+            "notify".into(),
+            "--input".into(),
+            snap_path.display().to_string(),
+            "--state-file".into(),
+            fleet_state.display().to_string(),
+            "--public-hex-file".into(),
+            pk_file.display().to_string(),
+            "--channel".into(),
+            "macos-dry-run".into(),
+            "--now-unix".into(),
+            (now + 20).to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err_sf.contains("--state-file and --cooldown-secs require multi-node --node mode"),
+            "unexpected error for --state-file with --input: {err_sf}"
+        );
+
+        let err_cd = run(vec![
+            "notify".into(),
+            "--input".into(),
+            snap_path.display().to_string(),
+            "--cooldown-secs".into(),
+            "60".into(),
+            "--public-hex-file".into(),
+            pk_file.display().to_string(),
+            "--channel".into(),
+            "macos-dry-run".into(),
+            "--now-unix".into(),
+            (now + 20).to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err_cd.contains("--state-file and --cooldown-secs require multi-node --node mode"),
+            "unexpected error for --cooldown-secs with --input: {err_cd}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

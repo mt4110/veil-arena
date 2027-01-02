@@ -81,14 +81,36 @@ pub struct ReleaseSumsManifest {
     by_basename: BTreeMap<String, Vec<(String, String)>>,
 }
 
+const OTHER_PLATFORM_TOKENS: &[&str] = &[
+    "macos-arm64",
+    "macos-aarch64",
+    "macos-x86_64",
+    "apple-darwin",
+    "linux-x86_64",
+    "linux-aarch64",
+    "linux-arm64",
+    "unknown-linux",
+    "windows",
+];
+
 fn current_host_platform_tokens() -> &'static [&'static str] {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => &["macos-arm64", "aarch64-apple-darwin"],
+        ("macos", "aarch64") => &["macos-arm64", "macos-aarch64", "aarch64-apple-darwin"],
         ("macos", "x86_64") => &["macos-x86_64", "x86_64-apple-darwin"],
-        ("linux", "aarch64") => &["linux-aarch64", "aarch64-unknown-linux"],
+        ("linux", "aarch64") => &["linux-aarch64", "linux-arm64", "aarch64-unknown-linux"],
         ("linux", "x86_64") => &["linux-x86_64", "x86_64-unknown-linux"],
         _ => &[],
     }
+}
+
+fn is_foreign_platform_entry(entry_name: &str) -> bool {
+    let host_tokens = current_host_platform_tokens();
+    if host_tokens.iter().any(|tok| entry_name.contains(tok)) {
+        return false;
+    }
+    OTHER_PLATFORM_TOKENS
+        .iter()
+        .any(|tok| entry_name.contains(tok))
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -201,21 +223,10 @@ impl ReleaseSumsManifest {
         Err(format!("release sums path not found: {}", path.display()))
     }
 
-    pub fn verify_hash(&self, lookup_name: &str, actual_sha256: &str) -> Result<(), String> {
-        if !is_valid_sha256_hex(actual_sha256) {
-            return Err(format!(
-                "invalid actual sha256 for `{lookup_name}`: `{actual_sha256}`"
-            ));
-        }
-        let actual_lower = actual_sha256.to_ascii_lowercase();
+    pub fn resolve_expected_hash(&self, lookup_name: &str) -> Result<String, String> {
         let norm = lookup_name.strip_prefix("./").unwrap_or(lookup_name);
         if let Some(expected) = self.by_entry.get(norm) {
-            if expected == &actual_lower {
-                return Ok(());
-            }
-            return Err(format!(
-                "SHA-256 mismatch for `{norm}`: expected {expected}, got {actual_lower}"
-            ));
+            return Ok(expected.clone());
         }
         let base = Path::new(norm)
             .file_name()
@@ -226,19 +237,22 @@ impl ReleaseSumsManifest {
                 "binary `{base}` is not listed in release SHA256SUMS manifest"
             ));
         };
-        let unique_hashes: std::collections::BTreeSet<&str> =
-            entries.iter().map(|(_, h)| h.as_str()).collect();
-        if unique_hashes.len() == 1 {
-            let expected = *unique_hashes.iter().next().unwrap();
-            if expected == actual_lower {
-                return Ok(());
-            }
+        let applicable: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(entry_name, _)| !is_foreign_platform_entry(entry_name))
+            .collect();
+        if applicable.is_empty() {
             return Err(format!(
-                "SHA-256 mismatch for `{base}`: expected {expected}, got {actual_lower}"
+                "binary `{base}` has only foreign-platform entries in release SHA256SUMS manifest"
             ));
         }
+        let unique_hashes: std::collections::BTreeSet<&str> =
+            applicable.iter().map(|(_, h)| h.as_str()).collect();
+        if unique_hashes.len() == 1 {
+            return Ok((*unique_hashes.iter().next().unwrap()).to_owned());
+        }
         let tokens = current_host_platform_tokens();
-        let host_matches: Vec<&str> = entries
+        let host_matches: Vec<&str> = applicable
             .iter()
             .filter(|(entry_name, _)| tokens.iter().any(|tok| entry_name.contains(tok)))
             .map(|(_, h)| h.as_str())
@@ -246,16 +260,72 @@ impl ReleaseSumsManifest {
             .into_iter()
             .collect();
         if host_matches.len() == 1 {
-            let expected = host_matches[0];
-            if expected == actual_lower {
-                return Ok(());
-            }
-            return Err(format!(
-                "SHA-256 mismatch for `{base}` (host platform): expected {expected}, got {actual_lower}"
-            ));
+            return Ok(host_matches[0].to_owned());
         }
         Err(format!(
             "ambiguous SHA256SUMS entries for basename `{base}`; cannot verify fail-closed"
+        ))
+    }
+
+    /// Return sorted `(basename, expected_sha256)` pairs applicable to the current host OS/arch.
+    /// Entries tagged exclusively for other platforms are skipped; untagged or host-matching
+    /// entries are returned fail-closed, returning `Err` on any ambiguous/conflicting hashes.
+    pub fn host_expected_binaries(&self) -> Result<Vec<(String, String)>, String> {
+        let host_tokens = current_host_platform_tokens();
+        let mut out = Vec::new();
+        for (base, entries) in &self.by_basename {
+            let host_hashes: std::collections::BTreeSet<&str> = entries
+                .iter()
+                .filter(|(entry_name, _)| host_tokens.iter().any(|tok| entry_name.contains(tok)))
+                .map(|(_, h)| h.as_str())
+                .collect();
+            if host_hashes.len() == 1 {
+                out.push((
+                    base.clone(),
+                    (*host_hashes.iter().next().unwrap()).to_owned(),
+                ));
+                continue;
+            }
+            if host_hashes.len() > 1 {
+                return Err(format!(
+                    "conflicting host-platform SHA256SUMS entries for basename `{base}` ({} distinct hashes)",
+                    host_hashes.len()
+                ));
+            }
+            let any_platform_tagged = entries.iter().any(|(entry_name, _)| {
+                OTHER_PLATFORM_TOKENS
+                    .iter()
+                    .any(|tok| entry_name.contains(tok))
+            });
+            if !any_platform_tagged {
+                let unique: std::collections::BTreeSet<&str> =
+                    entries.iter().map(|(_, h)| h.as_str()).collect();
+                if unique.len() == 1 {
+                    out.push((base.clone(), (*unique.iter().next().unwrap()).to_owned()));
+                } else if unique.len() > 1 {
+                    return Err(format!(
+                        "conflicting untagged SHA256SUMS entries for basename `{base}` ({} distinct hashes)",
+                        unique.len()
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn verify_hash(&self, lookup_name: &str, actual_sha256: &str) -> Result<(), String> {
+        if !is_valid_sha256_hex(actual_sha256) {
+            return Err(format!(
+                "invalid actual sha256 for `{lookup_name}`: `{actual_sha256}`"
+            ));
+        }
+        let actual_lower = actual_sha256.to_ascii_lowercase();
+        let expected = self.resolve_expected_hash(lookup_name)?;
+        if expected == actual_lower {
+            return Ok(());
+        }
+        Err(format!(
+            "SHA-256 mismatch for `{lookup_name}`: expected {expected}, got {actual_lower}"
         ))
     }
 
@@ -518,5 +588,60 @@ mod tests {
         assert!(err.contains("scripts/untracked.py"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r1_12_host_expected_binaries_fails_closed_on_conflicting_hashes() {
+        let h1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h2 = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        // 1. Conflicting untagged entries sharing the same basename must return Err (not skip).
+        let raw_untagged = format!("{h1}  dir-a/veil-proxy\n{h2}  dir-b/veil-proxy\n");
+        let manifest_untagged =
+            ReleaseSumsManifest::parse_str(&raw_untagged, "BINARIES.SHA256SUMS").unwrap();
+        let err = manifest_untagged.host_expected_binaries().unwrap_err();
+        assert!(
+            err.contains("conflicting untagged SHA256SUMS entries") && err.contains("veil-proxy"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Conflicting host-platform entries sharing the same basename must return Err.
+        if let Some(&host_tok) = current_host_platform_tokens().first() {
+            let raw_host = format!(
+                "{h1}  release-a-{host_tok}/veil-proxy\n{h2}  release-b-{host_tok}/veil-proxy\n"
+            );
+            let manifest_host =
+                ReleaseSumsManifest::parse_str(&raw_host, "BINARIES.SHA256SUMS").unwrap();
+            let err_host = manifest_host.host_expected_binaries().unwrap_err();
+            assert!(
+                err_host.contains("conflicting host-platform SHA256SUMS entries")
+                    && err_host.contains("veil-proxy"),
+                "unexpected host conflict error: {err_host}"
+            );
+        }
+    }
+
+    #[test]
+    fn r2a_08_foreign_platform_only_manifest_entries_fail_closed() {
+        let foreign_hash = "4444444444444444444444444444444444444444444444444444444444444444";
+        let foreign_tag = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", _) => "linux-x86_64",
+            _ => "macos-arm64",
+        };
+        let raw = format!("{foreign_hash}  veil-arena-0.26.0-{foreign_tag}/veil-proxy\n");
+        let manifest = ReleaseSumsManifest::parse_str(&raw, "BINARIES.SHA256SUMS").unwrap();
+
+        let resolve_err = manifest.resolve_expected_hash("veil-proxy").unwrap_err();
+        assert!(
+            resolve_err.contains("foreign-platform"),
+            "expected foreign-platform rejection, got: {resolve_err}"
+        );
+        let verify_err = manifest
+            .verify_hash("veil-proxy", foreign_hash)
+            .unwrap_err();
+        assert!(
+            verify_err.contains("foreign-platform"),
+            "expected foreign-platform verify rejection, got: {verify_err}"
+        );
     }
 }

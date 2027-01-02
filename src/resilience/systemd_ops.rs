@@ -202,6 +202,196 @@ impl SystemdUnitSpec {
             watchdog_secs: 30,
         }
     }
+
+    /// Standardize `state_dir` and any default `--state-dir` argument to `/var/lib/private/<service>`
+    /// when `DynamicUser=true` is enabled, avoiding systemd's `/var/lib/<service>` symlink path.
+    pub fn apply_dynamic_user_defaults(&mut self) {
+        self.dynamic_user = true;
+        let name = self.service.as_str();
+        let legacy_state = format!("/var/lib/{name}");
+        let private_state = format!("/var/lib/private/{name}");
+        if self.state_dir == legacy_state {
+            self.state_dir = private_state.clone();
+        }
+        let mut prev_was_state_dir_flag = false;
+        for arg in &mut self.exec_start_args {
+            if prev_was_state_dir_flag {
+                if *arg == legacy_state {
+                    *arg = private_state.clone();
+                }
+                prev_was_state_dir_flag = false;
+            } else if arg == "--state-dir" {
+                prev_was_state_dir_flag = true;
+            } else if let Some(rhs) = arg.strip_prefix("--state-dir=")
+                && rhs == legacy_state
+            {
+                *arg = format!("--state-dir={private_state}");
+            }
+        }
+    }
+}
+
+fn bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_valid_state_directory_slug_bytes(slug: &[u8]) -> bool {
+    if slug.is_empty() || slug.len() > 32 {
+        return false;
+    }
+    let mut i = 0;
+    while i < slug.len() {
+        let b = slug[i];
+        if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bytes_contain_dotdot_or_ctrl(path: &[u8]) -> bool {
+    let mut i = 0;
+    while i < path.len() {
+        let b = path[i];
+        if b <= 0x20 || b >= 0x7f {
+            return true;
+        }
+        if b == b'.' && i + 1 < path.len() && path[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Pure Kani-verifiable systemd resource bounds check (zero heap allocations).
+pub fn validate_systemd_resource_bounds(
+    memory_max_mib: u32,
+    tasks_max: u32,
+    watchdog_secs: u64,
+) -> Result<(), &'static str> {
+    if !(MIN_MEMORY_MAX_MIB..=MAX_MEMORY_MAX_MIB).contains(&memory_max_mib) {
+        return Err("memory_max_mib out of bounds");
+    }
+    if !(MIN_TASKS_MAX..=MAX_TASKS_MAX).contains(&tasks_max) {
+        return Err("tasks_max out of bounds");
+    }
+    if !(MIN_WATCHDOG_SECS..=MAX_WATCHDOG_SECS).contains(&watchdog_secs) {
+        return Err("watchdog_secs out of bounds");
+    }
+    Ok(())
+}
+
+/// Pure Kani-verifiable consistency check between `DynamicUser=true`, `state_dir`, and
+/// `StateDirectory=<service>` (zero heap allocations).
+///
+/// Under `DynamicUser=true`, systemd creates `/var/lib/<service>` as a symlink to
+/// `/var/lib/private/<service>`, which conflicts with strict anti-symlink directory validation.
+/// Therefore:
+/// - `service_name_bytes` must always match `[a-z0-9-]+` (1..=32 bytes).
+/// - Whenever `state_directory_name_bytes` is non-empty, it must be a valid `[a-z0-9-]+` slug
+///   and must match `service_name_bytes` for BOTH `dynamic_user == true` AND `dynamic_user == false`,
+///   regardless of `state_dir_bytes` (preventing cross-service `StateDirectory=` hijacking).
+/// - When `dynamic_user == true`:
+///   - Any `/var/lib` or `/var/lib/<...>` path outside `/var/lib/private/<service>` is rejected.
+///   - `/var/lib/private/<service>` requires non-empty `StateDirectory=<service>`.
+///   - Non-`/var/lib/` private staging paths (such as `/run/...` or `/tmp/...`) are permitted as long
+///     as they are clean absolute paths.
+/// - When `dynamic_user == false`, static-user `/var/lib/<service>` remains 100% compatible when
+///   `StateDirectory=` is omitted or equals `service_name_bytes`.
+pub fn validate_dynamic_user_state_dir_consistency(
+    dynamic_user: bool,
+    state_dir_bytes: &[u8],
+    state_directory_name_bytes: &[u8],
+    service_name_bytes: &[u8],
+) -> Result<(), &'static str> {
+    if !is_valid_state_directory_slug_bytes(service_name_bytes) {
+        return Err("service name must match [a-z0-9-]+");
+    }
+    if !state_directory_name_bytes.is_empty() {
+        if !is_valid_state_directory_slug_bytes(state_directory_name_bytes) {
+            return Err("StateDirectory must match [a-z0-9-]+ (1..=32 bytes, no / or ..)");
+        }
+        if !bytes_eq(state_directory_name_bytes, service_name_bytes) {
+            return Err("StateDirectory must exactly match service name");
+        }
+    }
+    if !dynamic_user {
+        return Ok(());
+    }
+    if state_dir_bytes.len() < 2
+        || state_dir_bytes[0] != b'/'
+        || bytes_contain_dotdot_or_ctrl(state_dir_bytes)
+    {
+        return Err("DynamicUser=true requires a valid non-root absolute state_dir");
+    }
+
+    const PRIVATE_PREFIX: &[u8] = b"/var/lib/private/";
+    const VAR_LIB_PREFIX: &[u8] = b"/var/lib/";
+    const VAR_LIB_EXACT: &[u8] = b"/var/lib";
+
+    if bytes_starts_with(state_dir_bytes, PRIVATE_PREFIX) {
+        let rest = &state_dir_bytes[PRIVATE_PREFIX.len()..];
+        if !is_valid_state_directory_slug_bytes(rest) || !bytes_eq(rest, service_name_bytes) {
+            return Err(
+                "DynamicUser=true /var/lib/private/<service> must exactly match service name",
+            );
+        }
+        if state_directory_name_bytes.is_empty()
+            || !bytes_eq(state_directory_name_bytes, service_name_bytes)
+        {
+            return Err(
+                "DynamicUser=true with /var/lib/private/<service> requires matching StateDirectory=<service>",
+            );
+        }
+        return Ok(());
+    }
+
+    if bytes_starts_with(state_dir_bytes, VAR_LIB_PREFIX)
+        || bytes_eq(state_dir_bytes, VAR_LIB_EXACT)
+    {
+        return Err(
+            "DynamicUser=true forbids /var/lib/<service> symlink path; use /var/lib/private/<service> with StateDirectory=<service>",
+        );
+    }
+
+    Ok(())
+}
+
+fn is_dynamic_user_var_lib_symlink_conflict(path: &str, service_name: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/var/lib" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("/var/lib/") {
+        return rest != format!("private/{service_name}");
+    }
+    false
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -326,6 +516,18 @@ fn is_forbidden_writable_system_root(path_str: &str) -> bool {
             | "/boot"
             | "/root"
             | "/home"
+            | "/var"
+            | "/private/var"
+            | "/var/spool"
+            | "/private/var/spool"
+            | "/var/lib"
+            | "/private/var/lib"
+            | "/var/lib/private"
+            | "/private/var/lib/private"
+            | "/run"
+            | "/var/run"
+            | "/private/var/run"
+            | "/opt"
             | "/var/spool/cron"
             | "/private/var/spool/cron"
             | "/proc"
@@ -624,22 +826,38 @@ pub fn validate_systemd_unit_spec(spec: &SystemdUnitSpec) -> Result<(), String> 
         validate_strict_abs_path("read_write_paths", rw, true)?;
     }
 
-    if !(MIN_MEMORY_MAX_MIB..=MAX_MEMORY_MAX_MIB).contains(&spec.memory_max_mib) {
-        return Err(format!(
-            "memory_max_mib must be in {MIN_MEMORY_MAX_MIB}..={MAX_MEMORY_MAX_MIB} MiB (got {})",
-            spec.memory_max_mib
-        ));
+    if spec.dynamic_user {
+        let svc_name = spec.service.as_str();
+        validate_dynamic_user_state_dir_consistency(
+            true,
+            spec.state_dir.as_bytes(),
+            svc_name.as_bytes(),
+            svc_name.as_bytes(),
+        )
+        .map_err(|e| e.to_owned())?;
+        for rw in &spec.read_write_paths {
+            if is_dynamic_user_var_lib_symlink_conflict(rw, svc_name) {
+                return Err(format!(
+                    "read_write_paths `{rw}` conflicts with DynamicUser=true /var/lib/ symlink path (use /var/lib/private/{svc_name})"
+                ));
+            }
+        }
+        for arg in &spec.exec_start_args {
+            let candidate = arg.strip_prefix("--state-dir=").unwrap_or(arg.as_str());
+            if is_dynamic_user_var_lib_symlink_conflict(candidate, svc_name) {
+                return Err(format!(
+                    "exec_start_args `{arg}` conflicts with DynamicUser=true /var/lib/ symlink path (use /var/lib/private/{svc_name})"
+                ));
+            }
+        }
     }
-    if !(MIN_TASKS_MAX..=MAX_TASKS_MAX).contains(&spec.tasks_max) {
+
+    if let Err(bound_err) =
+        validate_systemd_resource_bounds(spec.memory_max_mib, spec.tasks_max, spec.watchdog_secs)
+    {
         return Err(format!(
-            "tasks_max must be in {MIN_TASKS_MAX}..={MAX_TASKS_MAX} (got {})",
-            spec.tasks_max
-        ));
-    }
-    if !(MIN_WATCHDOG_SECS..=MAX_WATCHDOG_SECS).contains(&spec.watchdog_secs) {
-        return Err(format!(
-            "watchdog_secs must be in {MIN_WATCHDOG_SECS}..={MAX_WATCHDOG_SECS}s (got {})",
-            spec.watchdog_secs
+            "{bound_err} (memory_max_mib={} [{MIN_MEMORY_MAX_MIB}..={MAX_MEMORY_MAX_MIB}], tasks_max={} [{MIN_TASKS_MAX}..={MAX_TASKS_MAX}], watchdog_secs={} [{MIN_WATCHDOG_SECS}..={MAX_WATCHDOG_SECS}])",
+            spec.memory_max_mib, spec.tasks_max, spec.watchdog_secs
         ));
     }
     Ok(())
@@ -683,6 +901,14 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> Result<String, String> {
     }
     if spec.dynamic_user {
         out.push_str("DynamicUser=true\n");
+        let needs_state_dir = spec.state_dir.starts_with("/var/lib/private/")
+            || spec
+                .read_write_paths
+                .iter()
+                .any(|p| p.starts_with("/var/lib/private/"));
+        if needs_state_dir {
+            out.push_str(&format!("StateDirectory={}\n", spec.service.as_str()));
+        }
     }
     if let Some(u) = &spec.user {
         out.push_str(&format!("User={u}\n"));
@@ -712,7 +938,16 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> Result<String, String> {
     // Kernel, memory, syscall & address-family isolation
     out.push_str("ProtectKernelTunables=true\n");
     out.push_str("ProtectKernelModules=true\n");
+    out.push_str("ProtectKernelLogs=true\n");
+    out.push_str("ProtectClock=true\n");
+    out.push_str("ProtectHostname=true\n");
     out.push_str("ProtectControlGroups=true\n");
+    out.push_str("ProtectProc=invisible\n");
+    out.push_str("ProcSubset=pid\n");
+    if spec.service.allowed_capabilities().is_empty() {
+        out.push_str("PrivateUsers=true\n");
+    }
+    out.push_str("RestrictNamespaces=true\n");
     out.push_str("LockPersonality=true\n");
     out.push_str("MemoryDenyWriteExecute=true\n");
     out.push_str("RestrictRealtime=true\n");
@@ -988,6 +1223,7 @@ pub fn validate_systemd_unit_text(
         "NotifyAccess",
         "WatchdogSec",
         "DynamicUser",
+        "StateDirectory",
         "User",
         "Group",
         "WorkingDirectory",
@@ -1007,7 +1243,14 @@ pub fn validate_systemd_unit_text(
         "AmbientCapabilities",
         "ProtectKernelTunables",
         "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectClock",
+        "ProtectHostname",
         "ProtectControlGroups",
+        "ProtectProc",
+        "ProcSubset",
+        "PrivateUsers",
+        "RestrictNamespaces",
         "LockPersonality",
         "MemoryDenyWriteExecute",
         "RestrictRealtime",
@@ -1059,6 +1302,7 @@ pub fn validate_systemd_unit_text(
         "User",
         "Group",
         "DynamicUser",
+        "StateDirectory",
         "WorkingDirectory",
         "ExecStart",
         "ProtectSystem",
@@ -1070,7 +1314,14 @@ pub fn validate_systemd_unit_text(
         "NoNewPrivileges",
         "ProtectKernelTunables",
         "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectClock",
+        "ProtectHostname",
         "ProtectControlGroups",
+        "ProtectProc",
+        "ProcSubset",
+        "PrivateUsers",
+        "RestrictNamespaces",
         "LockPersonality",
         "MemoryDenyWriteExecute",
         "RestrictRealtime",
@@ -1223,6 +1474,17 @@ pub fn validate_systemd_unit_text(
         );
     }
 
+    let state_directory_val = get_svc("StateDirectory").unwrap_or("");
+    let working_dir_val = get_svc("WorkingDirectory").unwrap_or("");
+    if let Err(e) = validate_dynamic_user_state_dir_consistency(
+        dynamic_user,
+        working_dir_val.as_bytes(),
+        state_directory_val.as_bytes(),
+        service.as_str().as_bytes(),
+    ) {
+        errors.push(e.to_owned());
+    }
+
     // ExecStart, paths & non-loopback check
     match get_svc("ExecStart") {
         Some(exec) if !exec.is_empty() => {
@@ -1234,6 +1496,15 @@ pub fn validate_systemd_unit_text(
                 for &arg in &parts[1..] {
                     if let Err(e) = validate_exec_arg(arg) {
                         errors.push(e);
+                    }
+                    if dynamic_user {
+                        let candidate = arg.strip_prefix("--state-dir=").unwrap_or(arg);
+                        if is_dynamic_user_var_lib_symlink_conflict(candidate, service.as_str()) {
+                            errors.push(format!(
+                                "`ExecStart` arg `{arg}` conflicts with DynamicUser=true /var/lib/ symlink path (use /var/lib/private/{})",
+                                service.as_str()
+                            ));
+                        }
                     }
                 }
             }
@@ -1268,6 +1539,23 @@ pub fn validate_systemd_unit_text(
                 if let Err(e) = validate_strict_abs_path("ReadWritePaths", p, true) {
                     errors.push(e);
                 }
+                if dynamic_user {
+                    if is_dynamic_user_var_lib_symlink_conflict(p, service.as_str()) {
+                        errors.push(format!(
+                            "`ReadWritePaths` entry `{p}` conflicts with DynamicUser=true /var/lib/ symlink path (use /var/lib/private/{})",
+                            service.as_str()
+                        ));
+                    } else if p.trim_end_matches('/').starts_with("/var/lib/private/")
+                        && let Err(e) = validate_dynamic_user_state_dir_consistency(
+                            true,
+                            p.trim_end_matches('/').as_bytes(),
+                            state_directory_val.as_bytes(),
+                            service.as_str().as_bytes(),
+                        )
+                    {
+                        errors.push(format!("`ReadWritePaths` `{p}`: {e}"));
+                    }
+                }
             }
         }
         if k == "ReadOnlyPaths" {
@@ -1283,6 +1571,8 @@ pub fn validate_systemd_unit_text(
     for (req_key, expected_val) in [
         ("ProtectSystem", "strict"),
         ("UMask", "0077"),
+        ("ProtectProc", "invisible"),
+        ("ProcSubset", "pid"),
         ("SystemCallArchitectures", "native"),
         ("Restart", "always"),
     ] {
@@ -1312,7 +1602,11 @@ pub fn validate_systemd_unit_text(
         "NoNewPrivileges",
         "ProtectKernelTunables",
         "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectClock",
+        "ProtectHostname",
         "ProtectControlGroups",
+        "RestrictNamespaces",
         "LockPersonality",
         "MemoryDenyWriteExecute",
         "RestrictRealtime",
@@ -1325,6 +1619,24 @@ pub fn validate_systemd_unit_text(
             )),
             None => errors.push(format!("missing mandatory `{bool_key}=true`")),
         }
+    }
+
+    // PrivateUsers=true is mandatory whenever the service requires zero Linux capabilities;
+    // for capability-bearing services (warden/blackhole), fail closed if explicitly weakened.
+    if service.allowed_capabilities().is_empty() {
+        match get_svc("PrivateUsers") {
+            Some(v) if parse_systemd_bool(v) == Some(true) => {}
+            Some(v) => errors.push(format!(
+                "weakened `PrivateUsers={v}` (required `PrivateUsers=true`)"
+            )),
+            None => errors.push("missing mandatory `PrivateUsers=true`".to_owned()),
+        }
+    } else if let Some(v) = get_svc("PrivateUsers")
+        && parse_systemd_bool(v) != Some(true)
+    {
+        errors.push(format!(
+            "weakened `PrivateUsers={v}` (required `PrivateUsers=true`)"
+        ));
     }
 
     // SystemCallFilter check (strictly exact `@system-service`, no extra syscalls or groups)
@@ -2071,10 +2383,15 @@ mod tests {
 
             let mut simple_spec = SystemdUnitSpec::default_for(svc);
             simple_spec.service_type = SystemdServiceType::Simple;
-            simple_spec.dynamic_user = true;
+            simple_spec.apply_dynamic_user_defaults();
             simple_spec.user = None;
             simple_spec.group = None;
             let rendered_simple = render_systemd_unit(&simple_spec).expect("render simple unit");
+            assert!(rendered_simple.contains(&format!("StateDirectory={}", svc.as_str())));
+            assert!(rendered_simple.contains(&format!(
+                "WorkingDirectory=/var/lib/private/{}",
+                svc.as_str()
+            )));
             let report_simple = validate_systemd_unit_text(&rendered_simple, svc);
             assert!(
                 report_simple.passed,
@@ -2085,6 +2402,91 @@ mod tests {
             assert_eq!(report_simple.service_type.as_deref(), Some("simple"));
             assert!(report_simple.dynamic_user);
         }
+    }
+
+    #[test]
+    fn lv81_dynamic_user_standardizes_var_lib_private_and_rejects_symlink_conflict() {
+        for svc in VeilLinuxService::all() {
+            let name = svc.as_str();
+
+            // 1. DynamicUser=true with standardized /var/lib/private/<service> + StateDirectory=<service> passes.
+            let mut dyn_spec = SystemdUnitSpec::default_for(svc);
+            dyn_spec.apply_dynamic_user_defaults();
+            dyn_spec.user = None;
+            dyn_spec.group = None;
+            assert_eq!(dyn_spec.state_dir, format!("/var/lib/private/{name}"));
+            let rendered = render_systemd_unit(&dyn_spec).expect("render dynamic user unit");
+            assert!(rendered.contains("DynamicUser=true\n"));
+            assert!(rendered.contains(&format!("StateDirectory={name}\n")));
+            assert!(rendered.contains(&format!("WorkingDirectory=/var/lib/private/{name}\n")));
+            assert!(rendered.contains(&format!("ReadWritePaths=/var/lib/private/{name}\n")));
+            assert!(validate_systemd_unit_text(&rendered, svc).passed);
+
+            // 2. DynamicUser=true with legacy /var/lib/<service> symlink path is rejected in both spec and text!
+            let mut conflict_spec = SystemdUnitSpec::default_for(svc);
+            conflict_spec.dynamic_user = true;
+            conflict_spec.user = None;
+            conflict_spec.group = None;
+            // state_dir is still /var/lib/<service>
+            assert!(
+                validate_systemd_unit_spec(&conflict_spec).is_err(),
+                "DynamicUser=true with /var/lib/{name} must fail spec validation"
+            );
+
+            let mutated_symlink = rendered.replace(
+                &format!("/var/lib/private/{name}"),
+                &format!("/var/lib/{name}"),
+            );
+            assert!(
+                !validate_systemd_unit_text(&mutated_symlink, svc).passed,
+                "DynamicUser=true with /var/lib/{name} must fail unit text validation"
+            );
+
+            // 3. DynamicUser=true with /var/lib/private/<service> missing StateDirectory= or bad StateDirectory= fails closed.
+            let missing_sd = rendered.replace(&format!("StateDirectory={name}\n"), "");
+            assert!(
+                !validate_systemd_unit_text(&missing_sd, svc).passed,
+                "missing StateDirectory= under DynamicUser=true + /var/lib/private/{name} must fail"
+            );
+            for bad_sd in ["../evil", "a/b", "BAD_CASE", "other-service"] {
+                let mutated_sd = rendered.replace(
+                    &format!("StateDirectory={name}"),
+                    &format!("StateDirectory={bad_sd}"),
+                );
+                assert!(
+                    !validate_systemd_unit_text(&mutated_sd, svc).passed,
+                    "invalid StateDirectory={bad_sd} must fail"
+                );
+            }
+
+            // 4. Non-/var/lib/ private staging path (e.g. /run/<service>) is permitted under DynamicUser=true.
+            let mut run_spec = SystemdUnitSpec::default_for(svc);
+            run_spec.apply_dynamic_user_defaults();
+            run_spec.user = None;
+            run_spec.group = None;
+            run_spec.state_dir = format!("/run/{name}");
+            let rendered_run = render_systemd_unit(&run_spec).expect("render /run dynamic unit");
+            assert!(validate_systemd_unit_text(&rendered_run, svc).passed);
+
+            // 5. Static-user (DynamicUser=false) units using /var/lib/<service> remain 100% backward compatible.
+            let static_spec = SystemdUnitSpec::default_for(svc);
+            assert!(!static_spec.dynamic_user);
+            assert_eq!(static_spec.state_dir, format!("/var/lib/{name}"));
+            let rendered_static = render_systemd_unit(&static_spec).expect("render static unit");
+            assert!(!rendered_static.contains("DynamicUser="));
+            assert!(!rendered_static.contains("StateDirectory="));
+            assert!(validate_systemd_unit_text(&rendered_static, svc).passed);
+        }
+
+        // Pure Kani helper boundary checks
+        assert!(validate_systemd_resource_bounds(16, 8, 5).is_ok());
+        assert!(validate_systemd_resource_bounds(4096, 512, 120).is_ok());
+        assert!(validate_systemd_resource_bounds(15, 64, 30).is_err());
+        assert!(validate_systemd_resource_bounds(4097, 64, 30).is_err());
+        assert!(validate_systemd_resource_bounds(256, 7, 30).is_err());
+        assert!(validate_systemd_resource_bounds(256, 513, 30).is_err());
+        assert!(validate_systemd_resource_bounds(256, 64, 4).is_err());
+        assert!(validate_systemd_resource_bounds(256, 64, 121).is_err());
     }
 
     #[test]
@@ -2689,5 +3091,211 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r1_15_mandatory_extended_hardening_and_conditional_state_directory() {
+        let proxy_unit =
+            render_systemd_unit(&SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy))
+                .unwrap();
+
+        // 1. Omitting ANY of the newly mandatory hardening directives MUST fail validation.
+        for required_line in [
+            "ProtectKernelLogs=true\n",
+            "ProtectClock=true\n",
+            "ProtectHostname=true\n",
+            "RestrictNamespaces=true\n",
+            "ProtectProc=invisible\n",
+            "ProcSubset=pid\n",
+            "PrivateUsers=true\n",
+        ] {
+            assert!(
+                proxy_unit.contains(required_line),
+                "rendered unit missing {required_line:?}"
+            );
+            let omitted = proxy_unit.replace(required_line, "");
+            let rep = validate_systemd_unit_text(&omitted, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep.passed,
+                "omitting `{}` must fail validation",
+                required_line.trim()
+            );
+        }
+
+        // Capability-bearing service (VeilWarden) omits PrivateUsers=true and still validates,
+        // while omitting ProtectKernelLogs=true / RestrictNamespaces=true / ProtectProc=invisible fails.
+        let warden_unit =
+            render_systemd_unit(&SystemdUnitSpec::default_for(VeilLinuxService::VeilWarden))
+                .unwrap();
+        assert!(!warden_unit.contains("PrivateUsers="));
+        assert!(validate_systemd_unit_text(&warden_unit, VeilLinuxService::VeilWarden).passed);
+        assert!(
+            !validate_systemd_unit_text(
+                &warden_unit.replace("ProtectKernelLogs=true\n", ""),
+                VeilLinuxService::VeilWarden
+            )
+            .passed
+        );
+
+        // 2. render_systemd_unit omits StateDirectory= under DynamicUser=true when neither state_dir
+        //    nor read_write_paths targets `/var/lib/private/`.
+        let mut run_only = SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy);
+        run_only.apply_dynamic_user_defaults();
+        run_only.user = None;
+        run_only.group = None;
+        run_only.state_dir = "/run/veil-proxy".to_owned();
+        let rendered_run_only = render_systemd_unit(&run_only).expect("render /run only");
+        assert!(rendered_run_only.contains("DynamicUser=true\n"));
+        assert!(
+            !rendered_run_only.contains("StateDirectory="),
+            "StateDirectory= must NOT be emitted when neither state_dir nor read_write_paths uses /var/lib/private/"
+        );
+        assert!(validate_systemd_unit_text(&rendered_run_only, VeilLinuxService::VeilProxy).passed);
+
+        // 3. When WorkingDirectory is `/run/veil-proxy` but ReadWritePaths includes
+        //    `/var/lib/private/veil-proxy`, render_systemd_unit emits StateDirectory=veil-proxy
+        //    AND validate_systemd_unit_text fails closed if StateDirectory=veil-proxy is removed!
+        let mut rw_private = run_only;
+        rw_private.read_write_paths = vec!["/var/lib/private/veil-proxy".to_owned()];
+        let rendered_rw_private =
+            render_systemd_unit(&rw_private).expect("render /run + rw /var/lib/private");
+        assert!(rendered_rw_private.contains("StateDirectory=veil-proxy\n"));
+        assert!(
+            validate_systemd_unit_text(&rendered_rw_private, VeilLinuxService::VeilProxy).passed
+        );
+        let stripped_sd = rendered_rw_private.replace("StateDirectory=veil-proxy\n", "");
+        assert!(
+            !validate_systemd_unit_text(&stripped_sd, VeilLinuxService::VeilProxy).passed,
+            "missing StateDirectory= when ReadWritePaths targets /var/lib/private/<svc> must fail closed"
+        );
+    }
+
+    #[test]
+    fn r2a_01_r2a_04_cross_service_state_directory_and_broad_writable_system_roots_rejected() {
+        // R2A-01: StateDirectory=veil-warden or StateDirectory=apt on a veil-proxy unit must be
+        // rejected under BOTH DynamicUser=true (even with WorkingDirectory=/run/veil-proxy) AND
+        // DynamicUser=false.
+        let static_proxy =
+            render_systemd_unit(&SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy))
+                .unwrap();
+        let mut dyn_run_spec = SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy);
+        dyn_run_spec.apply_dynamic_user_defaults();
+        dyn_run_spec.user = None;
+        dyn_run_spec.group = None;
+        dyn_run_spec.state_dir = "/run/veil-proxy".to_owned();
+        let dyn_run_proxy = render_systemd_unit(&dyn_run_spec).unwrap();
+        assert!(dyn_run_proxy.contains("WorkingDirectory=/run/veil-proxy\n"));
+
+        for hijack_sd in ["veil-warden", "apt"] {
+            // Static user (DynamicUser=false)
+            let static_hijack = static_proxy.replace(
+                "WorkingDirectory=/var/lib/veil-proxy\n",
+                &format!("StateDirectory={hijack_sd}\nWorkingDirectory=/var/lib/veil-proxy\n"),
+            );
+            let rep_static =
+                validate_systemd_unit_text(&static_hijack, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep_static.passed,
+                "DynamicUser=false with StateDirectory={hijack_sd} on veil-proxy must be rejected"
+            );
+
+            // DynamicUser=true with WorkingDirectory=/run/veil-proxy
+            let dyn_hijack = dyn_run_proxy.replace(
+                "WorkingDirectory=/run/veil-proxy\n",
+                &format!("StateDirectory={hijack_sd}\nWorkingDirectory=/run/veil-proxy\n"),
+            );
+            let rep_dyn = validate_systemd_unit_text(&dyn_hijack, VeilLinuxService::VeilProxy);
+            assert!(
+                !rep_dyn.passed,
+                "DynamicUser=true (/run/veil-proxy) with StateDirectory={hijack_sd} on veil-proxy must be rejected"
+            );
+
+            // Direct pure helper checks
+            assert!(
+                validate_dynamic_user_state_dir_consistency(
+                    false,
+                    b"/var/lib/veil-proxy",
+                    hijack_sd.as_bytes(),
+                    b"veil-proxy"
+                )
+                .is_err()
+            );
+            assert!(
+                validate_dynamic_user_state_dir_consistency(
+                    true,
+                    b"/run/veil-proxy",
+                    hijack_sd.as_bytes(),
+                    b"veil-proxy"
+                )
+                .is_err()
+            );
+        }
+
+        // Unconditional service_name validation even when dynamic_user == false
+        assert!(
+            validate_dynamic_user_state_dir_consistency(false, b"/var/lib/veil-proxy", b"", b"")
+                .is_err()
+        );
+        assert!(
+            validate_dynamic_user_state_dir_consistency(
+                false,
+                b"/var/lib/veil-proxy",
+                b"",
+                b"BAD/SVC"
+            )
+            .is_err()
+        );
+
+        // Matching StateDirectory=veil-proxy on DynamicUser=false remains valid.
+        let static_matching_sd = static_proxy.replace(
+            "WorkingDirectory=/var/lib/veil-proxy\n",
+            "StateDirectory=veil-proxy\nWorkingDirectory=/var/lib/veil-proxy\n",
+        );
+        assert!(
+            validate_systemd_unit_text(&static_matching_sd, VeilLinuxService::VeilProxy).passed
+        );
+
+        // R2A-04: Broad writable parent system roots must be rejected fail-closed while specific
+        // service subdirectories remain permitted.
+        for broad_root in [
+            "/var",
+            "/private/var",
+            "/var/spool",
+            "/private/var/spool",
+            "/var/lib",
+            "/private/var/lib",
+            "/var/lib/private",
+            "/run",
+            "/var/run",
+            "/opt",
+        ] {
+            let mut spec = SystemdUnitSpec::default_for(VeilLinuxService::VeilProxy);
+            spec.read_write_paths = vec![broad_root.to_owned()];
+            assert!(
+                render_systemd_unit(&spec).is_err(),
+                "ReadWritePaths={broad_root} must be rejected in spec"
+            );
+
+            let mutated = static_proxy.replace(
+                "ReadWritePaths=/var/lib/veil-proxy",
+                &format!("ReadWritePaths=/var/lib/veil-proxy {broad_root}"),
+            );
+            assert!(
+                !validate_systemd_unit_text(&mutated, VeilLinuxService::VeilProxy).passed,
+                "ReadWritePaths={broad_root} must be rejected in unit text"
+            );
+        }
+
+        // Specific service subdirectories remain allowed.
+        for allowed_sub in [
+            "/var/lib/veil-proxy",
+            "/var/lib/private/veil-proxy",
+            "/run/veil-proxy",
+        ] {
+            assert!(
+                !is_forbidden_writable_system_root(allowed_sub),
+                "specific service subdir `{allowed_sub}` must remain allowed"
+            );
+        }
     }
 }
